@@ -703,10 +703,9 @@ const scenarios = {
   },
 
   // (r7) a /yolo whose status read is answered "off", then YOLO is turned on
-  // and disabled with the pill (another tab), must not post an enable.
-  // KNOWN GAP, as on master (follow-up issue): /yolo is master's code and
-  // posts unconditionally, so the stale enable lands (server and pill ON).
-  // The server's expected_revision/expected_epoch 409 is ready for it.
+  // and disabled with the pill (another tab), must not turn YOLO back on.
+  // /yolo's enable carries the revision it read, so the server refuses the
+  // stale enable (409 yolo_changed) and the user is told nothing toggled.
   async r7_stale_yolo_read_cannot_undo_later_pill_disable() {
     const server = createServer({ B: {} });
     const tab1 = createTab(server, 'tab1');
@@ -728,8 +727,11 @@ const scenarios = {
     await stale;
     await tick();
     const out = { server: { ...server.yolo }, tab1: tab1.state(), tab1_posts: posts(tab1), toasts: tab1.toasts };
-    check(server.yolo.B === false && !out.tab1.pillVisible && tab1.toasts.some(m => String(m).startsWith('YOLO: ')),
+    check(server.yolo.B === false && !out.tab1.pillVisible && tab1.toasts.includes('yolo_changed_retry'),
       `stale /yolo read re-enabled B after the pill disable: ${JSON.stringify(out)}`, out);
+    const enablePost = out.tab1_posts[0];
+    check(out.tab1_posts.length === 1 && enablePost.enabled === true && enablePost.expected_revision === 0 && enablePost.expected_epoch === 'boot-1',
+      'the /yolo enable was retried or did not carry the revision/epoch of its own status read', out);
     return out;
   },
 
@@ -1787,6 +1789,392 @@ const scenarios = {
     // is the inverse of the real state (so the guard was released too).
     check(Object.entries(out).every(([k, v]) => v.posts.length === 1 && v.posts[0].enabled === !k.startsWith('true')),
       `malformed /yolo reads posted: ${JSON.stringify(out)}`, out);
+    return out;
+  },
+
+  // ── #9101 follow-ups: a /yolo never enables on an outdated read (u1),
+  // feedback for a repeated /yolo (u2) ──
+
+  // (u1) single tab: /yolo's status read (OFF) is slow; meanwhile another
+  // client enables YOLO, this tab reads it and the user turns it off with the
+  // pill. The click stops the older /yolo before it posts anything.
+  async u1_stale_yolo_read_cannot_undo_single_tab_pill_disable() {
+    const server = createServer({ B: {} });
+    const tab = createTab(server, 'tab1');
+    await tab.loadSession('B'); await tick();
+    let n = 0;
+    server.shouldHold = (name, m, p) => m === 'GET' && p === '/api/session/yolo?session_id=B' && n++ === 0;
+    const stale = tab.cmdYolo(); await tick();
+    check(tab.held.length === 1 && tab.held[0].answer.yolo_enabled === false, 'precondition: /yolo status read answered OFF, delivery held', tab.calls);
+    server.shouldHold = null;
+    await server.handle('POST', '/api/session/yolo', { session_id: 'B', enabled: true });
+    await vm.runInContext('_fetchYoloState("B")', tab.ctx); await tick();
+    check(tab.state().pillVisible, 'precondition: this tab shows the ON pill', tab.state());
+    await tab.clickPill(); await tick();
+    check(server.yolo.B === false && !tab.state().pillVisible, 'precondition: the user turned YOLO off with the pill', server.state('B'));
+    const readsBefore = yoloReads(tab, 'B'), toastsBefore = tab.toasts.length;
+    tab.held.shift().release(); try { await stale; } catch (_) {} await tick();
+    const out = { server: server.state('B'), state: tab.state(), posts: posts(tab), toasts: tab.toasts.slice(toastsBefore),
+      readsAfter: yoloReads(tab, 'B') - readsBefore };
+    check(server.yolo.B === false && synced(tab, server, 'B'),
+      'a stale /yolo status read re-enabled auto-approval after the user turned it off with the pill', out);
+    check(out.posts.length === 1 && out.posts[0].enabled === false && out.readsAfter === 0, 'a /yolo older than the pill click still posted or re-read', out);
+    check(out.toasts.length === 1 && out.toasts[0] === 'yolo_changed_retry', 'a refused /yolo did not say that nothing was toggled', out);
+    return out;
+  },
+
+  // (u1) the pill is stale: it shows ON, but another tab already turned YOLO off.
+  // Its click changes nothing on the server, so the revision doesn't move and only
+  // the click itself tells that the user's newest word is OFF. `clickAnswer`: the
+  // click's answer arrives before /yolo's status read does, or after it.
+  async u1_pill_click_on_a_stale_pill_stops_an_older_yolo() {
+    const out = {};
+    for (const clickAnswer of ['before', 'after']) {
+      const server = createServer({ B: {} });
+      server.yolo.B = true;
+      const tab = createTab(server, 'tab1');
+      await tab.loadSession('B'); await tick();
+      await server.handle('POST', '/api/session/yolo', { session_id: 'B', enabled: false });
+      check(tab.state().pillVisible, 'precondition: stale ON pill', tab.state());
+      server.shouldHold = () => true;
+      const cmd = tab.cmdYolo(); await tick();
+      const click = tab.clickPill(); await tick();
+      const [status, disable] = tab.held.splice(0);
+      check(status.answer.yolo_enabled === false && disable.method === 'POST', 'precondition: status OFF and the click both unanswered', tab.calls);
+      server.shouldHold = null;
+      if (clickAnswer === 'before') { disable.release(); await click; }
+      status.release(); await cmd; await tick();
+      if (clickAnswer === 'after') { disable.release(); await click; }
+      await tick();
+      out[clickAnswer] = { server: server.state('B'), after: tab.state(), posts: posts(tab), toasts: tab.toasts.slice() };
+      check(server.yolo.B === false && synced(tab, server, 'B') && tab.toasts.slice().sort().join() === 'yolo_changed_retry,yolo_disabled',
+        'an older /yolo re-enabled auto-approval after the pill click', out);
+    }
+    return out;
+  },
+
+  // (u1) /yolo's status read reaches the server only after the pill's disable (a
+  // slow or retried GET), so it carries the newest revision and the server would
+  // accept the enable.
+  async u1_status_read_newer_than_the_pill_click_does_not_enable() {
+    const server = createServer({ B: {} });
+    server.yolo.B = true;
+    const tab = createTab(server, 'tab1');
+    await tab.loadSession('B'); await tick();
+    const handle = server.handle;
+    let read = null;
+    server.handle = (m, p, b) => {
+      if (!read && m === 'GET' && p === '/api/session/yolo?session_id=B') return new Promise(resolve => { read = () => resolve(handle(m, p, b)); });
+      return handle(m, p, b);
+    };
+    const cmd = tab.cmdYolo(); await tick();
+    check(!!read, 'precondition: /yolo status read on its way', tab.calls);
+    await tab.clickPill(); await tick();
+    read(); await cmd; await tick();
+    const out = { server: server.state('B'), after: tab.state(), posts: posts(tab), toasts: tab.toasts.slice() };
+    check(server.yolo.B === false && synced(tab, server, 'B') && out.toasts.join() === 'yolo_disabled,yolo_changed_retry',
+      'a /yolo typed before the pill click re-enabled auto-approval after it', out);
+    return out;
+  },
+
+  // (u1 control) the pill was clicked BEFORE /yolo: its answer landing during
+  // /yolo's status read must not stop the /yolo, also with an approval card.
+  async u1_yolo_typed_after_a_pill_click_still_enables() {
+    const out = {};
+    for (const card of [false, true]) {
+      const server = createServer({ B: {} });
+      server.yolo.B = true; server.answered = [];
+      const tab = createTab(server, 'tab1', card ? visibleCardOverrides(server, 'B') : undefined);
+      await tab.loadSession('B'); await tick();
+      if (card) tab.ctx.$('approvalCard').classList.add('visible');
+      server.shouldHold = () => true;
+      const click = tab.clickPill(); await tick();
+      const cmd = tab.cmdYolo(); await tick();
+      const [disable, status] = tab.held.splice(0);
+      check(disable.method === 'POST' && status.answer.yolo_enabled === false, 'precondition: click, then /yolo', tab.calls);
+      server.shouldHold = null;
+      disable.release(); await click; status.release(); await cmd; await tick();
+      out[card ? 'card' : 'plain'] = { server: server.state('B'), after: tab.state(), answered: server.answered, toasts: tab.toasts.slice() };
+      check(server.yolo.B === true && server.answered.length === (card ? 1 : 0), 'a /yolo typed after the pill click was refused', out);
+    }
+    return out;
+  },
+
+  // (u1 guard) an enable refused with OFF while a switch to A is pending, or once A
+  // is open, says nothing: "run /yolo again" would then act on A.
+  async u1_refused_enable_after_leaving_the_session_is_silent() {
+    const out = {};
+    for (const when of ['pending', 'open']) {
+      const server = createServer({ A: {}, B: {} });
+      const tab = createTab(server, 'tab1');
+      await tab.loadSession('B'); await tick();
+      const handle = server.handle;
+      let release = null, releaseA = null;
+      server.handle = (m, p, b) => {
+        if (!release && m === 'POST' && p === '/api/session/yolo') return new Promise(resolve => { release = () => resolve(Promise.resolve().then(() => handle(m, p, b))); });
+        if (!releaseA && m === 'GET' && p.startsWith('/api/session?session_id=A&')) return new Promise(resolve => { releaseA = () => resolve(handle(m, p, b)); });
+        return handle(m, p, b);
+      };
+      const cmd = tab.cmdYolo(); await tick();
+      await handle('POST', '/api/session/yolo', { session_id: 'B', enabled: true });
+      await handle('POST', '/api/session/yolo', { session_id: 'B', enabled: false });
+      const switching = tab.loadSession('A'); await tick();
+      check(!!release && !!releaseA && tab.state().loading === 'A', 'precondition: enable in flight, switch to A pending', tab.state());
+      if (when === 'open') { releaseA(); await switching; await tick(); }
+      release(); await cmd; await tick();
+      if (when === 'pending') { releaseA(); await switching; await tick(); }
+      out[when] = { after: tab.state(), server: { ...server.yolo }, toasts: tab.toasts.slice() };
+      check(out[when].after.sid === 'A' && !server.yolo.A && !server.yolo.B, 'precondition: A is open and nothing was enabled', out);
+      check(tab.toasts.length === 0, 'a refused /yolo for B told the user to run /yolo again in A', out);
+    }
+    return out;
+  },
+
+  // (u1 guard) the conflict says YOLO is already ON (another client enabled it
+  // between the read and the POST): the pill shows ON, as with master's
+  // unconditional POST.
+  async u1_conflict_on_payload_shows_pill() {
+    const server = createServer({ B: {} });
+    const tab = createTab(server, 'tab1');
+    await tab.loadSession('B'); await tick();
+    let n = 0;
+    server.shouldHold = (name, m, p) => m === 'GET' && p === '/api/session/yolo?session_id=B' && n++ === 0;
+    const cmd = tab.cmdYolo(); await tick();
+    const status = tab.held.shift();
+    check(status && status.answer.yolo_enabled === false, 'precondition: /yolo status OFF held', tab.calls);
+    server.shouldHold = null;
+    await server.handle('POST', '/api/session/yolo', { session_id: 'B', enabled: true });
+    status.release(); try { await cmd; } catch (_) {} await tick();
+    const out = { after: tab.state(), server: server.state('B'), posts: posts(tab), toasts: tab.toasts.slice() };
+    check(server.yolo.B === true && out.after.pillVisible && synced(tab, server, 'B'), 'YOLO is ON after /yolo but the pill is hidden', out);
+    check(out.toasts.join() === 'yolo_enabled', 'YOLO is already ON, but /yolo told the user to run it again (which would turn it off)', out);
+    return out;
+  },
+
+  // (u1 guard) api() re-sends a POST whose answer was lost: the first enable already
+  // committed, so the re-sent one is refused with an ON payload. YOLO is ON as asked:
+  // the pill shows and stays, also when a read older than the enable answers OFF
+  // afterwards, and the user is not told to run /yolo again. Another session that
+  // was opened meanwhile is left alone.
+  async u1_resent_enable_after_a_lost_answer_is_confirmed() {
+    const out = {};
+    for (const when of ['plain', 'older read', 'other session']) {
+      const server = createServer({ A: {}, B: {} });
+      const tab = createTab(server, 'tab1');
+      if (when === 'older read') server.shouldHold = yoloGet('B');
+      await tab.loadSession('B'); await tick();
+      const older = tab.held.shift();
+      server.shouldHold = null;
+      check(!!older === (when === 'older read'), 'precondition: the load read is held only for the older read', tab.calls);
+      const handle = server.handle;
+      let release = null;
+      server.handle = (m, p, b) => {
+        if (release || m !== 'POST' || p !== '/api/session/yolo') return handle(m, p, b);
+        return new Promise(resolve => { release = () => { handle(m, p, b); resolve(Promise.resolve().then(() => handle(m, p, b))); }; });
+      };
+      const cmd = tab.cmdYolo(); await tick();
+      check(!!release, 'precondition: /yolo enable in flight', tab.calls);
+      if (when === 'other session') { await tab.loadSession('A'); await tick(); }
+      release(); await cmd; await tick();
+      if (older) { older.release(); await tick(); }
+      out[when] = { after: tab.state(), server: { ...server.yolo }, toasts: tab.toasts.slice() };
+      check(server.yolo.B === true, 'precondition: the enable committed', out);
+      if (when === 'other session') {
+        check(!tab.state().pillVisible && tab.toasts.length === 0, "B's re-sent enable painted or announced YOLO on A", out);
+      } else {
+        check(synced(tab, server, 'B') && tab.toasts.join() === 'yolo_enabled',
+          'a re-sent enable that had already committed was reported as not toggled, or left the pill hidden', out);
+      }
+    }
+    return out;
+  },
+
+  // (u1) an enable refused after a same-session refresh still says so.
+  async u1_refused_enable_after_same_session_refresh_says_so() {
+    const server = createServer({ B: {} });
+    const tab = createTab(server, 'tab1');
+    await tab.loadSession('B'); await tick();
+    const handle = server.handle;
+    let release = null;
+    server.handle = (m, p, b) => {
+      if (release || m !== 'POST' || p !== '/api/session/yolo') return handle(m, p, b);
+      return new Promise(resolve => { release = () => resolve(Promise.resolve().then(() => handle(m, p, b))); });
+    };
+    const cmd = tab.cmdYolo(); await tick();
+    check(!!release, 'precondition: /yolo enable in flight', tab.calls);
+    await handle('POST', '/api/session/yolo', { session_id: 'B', enabled: true });
+    await handle('POST', '/api/session/yolo', { session_id: 'B', enabled: false });
+    await tab.loadSession('B', { force: true, externalRefreshReason: 'session-updated', keepStaleUntilLoaded: true }); await tick();
+    release(); await cmd; await tick();
+    const out = { after: tab.state(), server: server.state('B'), toasts: tab.toasts.slice() };
+    check(server.yolo.B === false && synced(tab, server, 'B') && out.toasts.join() === 'yolo_changed_retry', 'a refused /yolo said nothing', out);
+    return out;
+  },
+
+  // (u1) /yolo's status read (OFF) is slow, the user turns YOLO off with the
+  // pill meanwhile, and an approval card appears. The card's YOLO request is
+  // unconditional and approves the shown command, so the stale /yolo must not
+  // reach it.
+  async u1_stale_yolo_read_never_answers_a_new_approval_card() {
+    const server = createServer({ B: {} });
+    const tab = createTab(server, 'tab1', approvalStubs, [...approvalSrc('B'), extractFunction(readStatic('messages.js'), 'toggleYoloFromApproval')]);
+    await tab.loadSession('B'); await tick();
+    let n = 0;
+    server.shouldHold = (name, m, p) => m === 'GET' && p === '/api/session/yolo?session_id=B' && n++ === 0;
+    const stale = tab.cmdYolo(); await tick();
+    check(tab.held.length === 1, 'precondition: /yolo status OFF held', tab.calls);
+    server.shouldHold = null;
+    await server.handle('POST', '/api/session/yolo', { session_id: 'B', enabled: true });
+    await vm.runInContext('_fetchYoloState("B")', tab.ctx); await tick();
+    await tab.clickPill(); await tick();
+    check(server.yolo.B === false, 'precondition: the user turned YOLO off with the pill', server.state('B'));
+    tab.ctx.$('approvalCard').classList.add('visible');
+    const callsBefore = tab.calls.length, toastsBefore = tab.toasts.length;
+    tab.held.shift().release(); await stale; await tick();
+    const out = { server: server.state('B'), after: tab.state(), calls: tab.calls.slice(callsBefore).map(c => c.method + ' ' + c.path), toasts: tab.toasts.slice(toastsBefore) };
+    check(server.yolo.B === false && out.calls.length === 0 && out.toasts.join() === 'yolo_changed_retry',
+      'a stale /yolo answered the approval card', out);
+    return out;
+  },
+
+  // (u1 guard) a 409 OFF answer that lands after a newer read showed ON must
+  // not hide the pill.
+  async u1_late_conflict_off_never_hides_newer_on() {
+    const server = createServer({ B: {} });
+    // The 409 answer is created when the POST is issued and delivered later.
+    const handle = server.handle;
+    server.handle = (m, p, b) => { const a = handle(m, p, b); if (a && a.catch) a.catch(() => {}); return a; };
+    const tab1 = createTab(server, 'tab1');
+    const tab2 = createTab(server, 'tab2');
+    await tab1.loadSession('B'); await tab2.loadSession('B'); await tick();
+    let n = 0;
+    server.shouldHold = (name, m, p) => name === 'tab1' && m === 'GET' && p === '/api/session/yolo?session_id=B' && n++ === 0;
+    const cmd = tab1.cmdYolo(); await tick();
+    const status = tab1.held.shift();
+    check(status && !status.answer.yolo_enabled, 'precondition: tab1 /yolo status OFF held', tab1.calls);
+    server.shouldHold = null;
+    await tab2.cmdYolo(); await tick(); await tab2.clickPill(); await tick();
+    check(server.yolo.B === false, 'precondition: tab2 enabled then disabled', server.state('B'));
+    server.shouldHold = (name, m, p) => name === 'tab1' && m === 'POST';
+    status.release(); await tick();
+    const answer = tab1.held.shift();
+    check(!!answer, 'precondition: tab1 POST answer held', tab1.calls);
+    server.shouldHold = null;
+    await server.handle('POST', '/api/session/yolo', { session_id: 'B', enabled: true });
+    await vm.runInContext('_fetchYoloState("B")', tab1.ctx); await tick();
+    const before = tab1.state();
+    answer.release(); try { await cmd; } catch (_) {} await tick();
+    const out = { before, after: tab1.state(), server: server.state('B'), posts: posts(tab1), toasts: tab1.toasts.slice() };
+    check(server.yolo.B === true && synced(tab1, server, 'B'), 'a late /yolo answer hid or misstated the pill after a newer read', out);
+    return out;
+  },
+
+  // (u1 guard) a /yolo whose status read came from the old process and whose
+  // POST reaches the new one after a restart ends with pill and server agreeing.
+  async u1_enable_straddling_restart_ends_synced() {
+    const server = createServer({ B: {} });
+    const tab = createTab(server, 'tab1');
+    await tab.loadSession('B'); await tick();
+    let n = 0;
+    server.shouldHold = (name, m, p) => m === 'GET' && p === '/api/session/yolo?session_id=B' && n++ === 0;
+    const cmd = tab.cmdYolo(); await tick();
+    const status = tab.held.shift();
+    check(!!status, 'precondition: /yolo status (old process) held', tab.calls);
+    server.shouldHold = null;
+    server.restart();
+    status.release(); try { await cmd; } catch (_) {} await tick();
+    const out = { after: tab.state(), server: server.state('B'), posts: posts(tab), toasts: tab.toasts.slice() };
+    check(synced(tab, server, 'B'), 'pill and server disagree after a /yolo that straddled a restart', out);
+    check(out.toasts.length === 1, 'the /yolo said nothing', out);
+    return out;
+  },
+
+  // (u1 control) a /yolo meant to DISABLE is unconditional: it disables even
+  // though the revision moved (off, then on again) since its read.
+  async u1_disable_is_never_refused() {
+    const server = createServer({ B: {} });
+    server.yolo.B = true;
+    const tab = createTab(server, 'tab1');
+    await tab.loadSession('B'); await tick();
+    let n = 0;
+    server.shouldHold = (name, m, p) => m === 'GET' && p === '/api/session/yolo?session_id=B' && n++ === 0;
+    const cmd = tab.cmdYolo(); await tick();
+    const status = tab.held.shift();
+    check(status && status.answer.yolo_enabled, 'precondition: /yolo status ON held', tab.calls);
+    server.shouldHold = null;
+    await server.handle('POST', '/api/session/yolo', { session_id: 'B', enabled: false });
+    await server.handle('POST', '/api/session/yolo', { session_id: 'B', enabled: true });
+    status.release(); try { await cmd; } catch (_) {} await tick();
+    const out = { after: tab.state(), server: server.state('B'), posts: posts(tab), toasts: tab.toasts.slice() };
+    check(server.yolo.B === false && synced(tab, server, 'B'), 'a /yolo meant to disable left auto-approval ON', out);
+    check(out.posts.length === 1 && out.posts[0].enabled === false && !('expected_revision' in out.posts[0]) && !('expected_epoch' in out.posts[0]),
+      'the /yolo disable was sent conditionally', out);
+    check(out.toasts.length === 1 && out.toasts[0] === 'yolo_disabled', 'the /yolo disable did not confirm', out);
+    return out;
+  },
+
+  // (u1 control) one /yolo at a time, no overlap: enable, then disable, each
+  // with one read, one POST and its confirmation toast.
+  async u1_single_yolo_without_overlap_unchanged() {
+    const server = createServer({ B: {} });
+    const tab = createTab(server, 'tab1');
+    await tab.loadSession('B'); await tick();
+    const readsAtStart = yoloReads(tab, 'B');
+    await tab.cmdYolo(); await tick();
+    const afterEnable = { state: tab.state(), server: server.state('B'), toasts: tab.toasts.slice() };
+    await tab.cmdYolo(); await tick();
+    const out = { afterEnable, after: tab.state(), server: server.state('B'), posts: posts(tab), toasts: tab.toasts.slice(),
+      reads: yoloReads(tab, 'B') - readsAtStart };
+    check(afterEnable.server.yolo_enabled === true && afterEnable.state.pillVisible && afterEnable.toasts.join() === 'yolo_enabled',
+      'a single /yolo did not enable YOLO and show the pill', out);
+    check(server.yolo.B === false && !out.after.pillVisible && out.toasts.join() === 'yolo_enabled,yolo_disabled',
+      'a single /yolo did not disable YOLO and hide the pill', out);
+    check(out.posts.length === 2 && out.posts[0].enabled === true && out.posts[1].enabled === false && out.reads === 2,
+      'one /yolo is one read and one POST', out);
+    check(!('expected_revision' in out.posts[1]), 'the disable was sent conditionally', out);
+    return out;
+  },
+
+  // (u2) a quick undo typed while the enabling /yolo's POST is
+  // in flight is dropped (a double press must not flip twice), with a toast.
+  async u2_repeated_yolo_during_post_says_in_progress() {
+    const server = createServer({ B: {} });
+    const tab = createTab(server, 'tab1');
+    await tab.loadSession('B'); await tick();
+    server.shouldHold = (name, m, p) => m === 'POST' && p === '/api/session/yolo';
+    const first = tab.cmdYolo(); await tick();
+    check(tab.held.length === 1 && server.yolo.B === true, 'precondition: enabling /yolo POST in flight (server already ON)', tab.calls);
+    server.shouldHold = null;
+    const callsBefore = tab.calls.length, toastsBefore = tab.toasts.length;
+    await tab.cmdYolo(); await tick();
+    const repeat = { requests: tab.calls.slice(callsBefore).map(c => c.method + ' ' + c.path), toasts: tab.toasts.slice(toastsBefore) };
+    tab.held.shift().release(); await first; await tick();
+    const out = { repeat, after: tab.state(), server: server.state('B'), posts: posts(tab), toasts: tab.toasts.slice() };
+    check(repeat.requests.length === 0 && out.posts.length === 1, 'the repeated /yolo sent a request (it must be dropped, not queued)', out);
+    check(repeat.toasts.join() === 'yolo_in_progress', 'the repeated /yolo was dropped with no feedback', out);
+    check(server.yolo.B === true && synced(tab, server, 'B') && out.toasts.join() === 'yolo_in_progress,yolo_enabled',
+      'the first /yolo did not settle as an enable', out);
+    return out;
+  },
+
+  // (u2) the same while the first /yolo's status READ is still in flight.
+  async u2_repeated_yolo_during_status_read_says_in_progress() {
+    const server = createServer({ B: {} });
+    const tab = createTab(server, 'tab1');
+    await tab.loadSession('B'); await tick();
+    let n = 0;
+    server.shouldHold = (name, m, p) => m === 'GET' && p === '/api/session/yolo?session_id=B' && n++ === 0;
+    const first = tab.cmdYolo(); await tick();
+    check(tab.held.length === 1, 'precondition: first /yolo status read in flight', tab.calls);
+    server.shouldHold = null;
+    const callsBefore = tab.calls.length, toastsBefore = tab.toasts.length;
+    await tab.cmdYolo(); await tick();
+    const repeat = { requests: tab.calls.slice(callsBefore).map(c => c.method + ' ' + c.path), toasts: tab.toasts.slice(toastsBefore) };
+    tab.held.shift().release(); await first; await tick();
+    const out = { repeat, after: tab.state(), server: server.state('B'), posts: posts(tab), toasts: tab.toasts.slice() };
+    check(repeat.requests.length === 0 && out.posts.length === 1, 'the repeated /yolo sent a request (it must be dropped, not queued)', out);
+    check(repeat.toasts.join() === 'yolo_in_progress', 'a repeated /yolo while the first is in flight was dropped with no feedback', out);
+    check(server.yolo.B === true && synced(tab, server, 'B'), 'the first /yolo did not settle as an enable', out);
     return out;
   },
 };
