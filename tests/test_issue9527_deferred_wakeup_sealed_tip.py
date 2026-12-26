@@ -8,15 +8,14 @@ import pytest
 
 from api import background_process as bp
 from api import config as cfg
-from api import memory_profile_scope as mps
+from api import models, profiles
 
 
 class _FakeCompressionDB:
     """Read-only stand-in for open_compression_reads over a three-generation lineage."""
 
-    def __init__(self, rows: dict[str, dict], lineage_by_id: dict[str, list[str]], tip_by_id: dict[str, str]):
+    def __init__(self, rows: dict[str, dict], tip_by_id: dict[str, str]):
         self._rows = rows
-        self._lineage = lineage_by_id
         self._tip = tip_by_id
         self.closed = False
 
@@ -25,9 +24,6 @@ class _FakeCompressionDB:
 
     def get_compression_tip(self, session_id: str):
         return self._tip.get(session_id)
-
-    def get_compression_lineage(self, session_id: str):
-        return list(self._lineage.get(session_id, []))
 
     def close(self):
         self.closed = True
@@ -58,7 +54,8 @@ def wakeup_env(tmp_path, monkeypatch):
             }
         ),
     )
-    monkeypatch.setattr(mps, "session_owner_profile_home", lambda _sid: str(tmp_path))
+    monkeypatch.setattr(models, "get_session_profile_readonly", lambda _sid: "default")
+    monkeypatch.setattr(profiles, "_DEFAULT_HERMES_HOME", tmp_path)
 
     try:
         yield types.SimpleNamespace(tmp_path=tmp_path, started=started)
@@ -71,7 +68,9 @@ def wakeup_env(tmp_path, monkeypatch):
 
 
 def _install_lineage(monkeypatch, rows, chain):
-    lineage_by_id = {sid: list(chain[: i + 1]) for i, sid in enumerate(chain)}
+    for i, sid in enumerate(chain):
+        rows[sid].setdefault("source", "webui")
+        rows[sid]["parent_session_id"] = chain[i - 1] if i else None
     tip = chain[-1]
     tip_by_id = {sid: tip for sid in chain}
     import api.compression_continuation as cc
@@ -79,7 +78,7 @@ def _install_lineage(monkeypatch, rows, chain):
     monkeypatch.setattr(
         cc,
         "open_compression_reads",
-        lambda _path: _FakeCompressionDB(rows, lineage_by_id, tip_by_id),
+        lambda _path: _FakeCompressionDB(rows, tip_by_id),
     )
 
 
@@ -159,6 +158,16 @@ def test_tip_drain_refuses_explicitly_closed_tip(wakeup_env, monkeypatch):
     assert wakeup_env.started == []
     with cfg.DEFERRED_PROCESS_WAKEUPS_LOCK:
         assert [e["process_id"] for e in cfg.DEFERRED_PROCESS_WAKEUPS.get("childtwo", [])] == ["proc-2"]
+
+
+def test_tip_drain_refuses_unsafe_parent_id(wakeup_env, monkeypatch):
+    rows = _three_gen_rows()
+    rows["../unsafe"] = rows.pop("childtwo")
+    rows["../unsafe"]["id"] = "../unsafe"
+    _install_lineage(monkeypatch, rows, ["../unsafe", "childthree"])
+    assert bp.record_deferred_wakeup("../unsafe", "proc-1", "done")
+    assert bp.drain_deferred_wakeups_for_session("childthree") == 0
+    assert wakeup_env.started == []
 
 
 def test_tip_drain_respects_ancestor_hop_bound(wakeup_env, monkeypatch):

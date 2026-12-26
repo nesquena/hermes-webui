@@ -2337,28 +2337,20 @@ def _sealed_compression_ancestors_for_tip(
     candidate_set = set(candidate_keys)
     db = None
     try:
-        from pathlib import Path
+        from api.compression_continuation import (
+            _is_local_interactive_persisted_source,
+            open_compression_reads,
+        )
+        from api.models import get_session_profile_readonly, is_safe_session_id
+        from api.profiles import _profiles_match, get_hermes_home_for_profile
 
-        from api.compression_continuation import open_compression_reads
-        from api.memory_profile_scope import session_owner_profile_home
-
-        home = session_owner_profile_home(session_id)
-        if not home:
-            return []
-        path = Path(home) / "state.db"
+        owner = get_session_profile_readonly(session_id)
+        path = get_hermes_home_for_profile(owner) / "state.db"
         if not path.is_file():
             return []
         db = open_compression_reads(path)
-        for name in ("get_session", "get_compression_tip", "get_compression_lineage"):
-            if not callable(getattr(db, name, None)):
-                return []
-        lineage = db.get_compression_lineage(session_id)
-        if not lineage or session_id not in lineage:
-            return []
-        if db.get_compression_tip(session_id) != session_id:
-            return []
         tip_row = db.get_session(session_id)
-        if not tip_row:
+        if not tip_row or not _is_local_interactive_persisted_source(tip_row.get("source")):
             return []
         reason = tip_row.get("end_reason")
         if reason not in (None, "", "idle_timeout"):
@@ -2366,24 +2358,39 @@ def _sealed_compression_ancestors_for_tip(
         if tip_row.get("ended_at") is not None and reason != "idle_timeout":
             return []
         tip_profile = tip_row.get("profile_name")
-        if not tip_profile:
+        if not tip_profile or not _profiles_match(tip_profile, owner):
             return []
-        tip_idx = lineage.index(session_id)
+        # A historical lineage can follow a different sibling. Walk the
+        # actual parent links, then verify routing from each parked key.
+        seen = {session_id}
+        row = tip_row
         recoverable: list[str] = []
-        for ancestor_id in list(reversed(lineage[:tip_idx]))[:max_hops]:
+        for _ in range(max_hops):
+            ancestor_id = row.get("parent_session_id")
+            if not is_safe_session_id(ancestor_id) or ancestor_id in seen:
+                break
+            seen.add(ancestor_id)
             row = db.get_session(ancestor_id)
             if not row or row.get("end_reason") != "compression":
                 break
-            if row.get("profile_name") != tip_profile:
+            profile = row.get("profile_name")
+            if not profile or not _profiles_match(profile, owner):
                 break
-            if ancestor_id in candidate_set:
+            if ancestor_id not in candidate_set or _session_has_active_turn(ancestor_id):
+                continue
+            # The queue is keyed by id alone. A sealed session may no longer
+            # have a sidecar, but a known different WebUI owner must win.
+            try:
+                queued_owner = get_session_profile_readonly(ancestor_id)
+            except KeyError:
+                queued_owner = profile
+            if _profiles_match(queued_owner, owner):
                 recoverable.append(ancestor_id)
-        if not recoverable:
-            return []
-        if db.get_compression_tip(session_id) != session_id:
-            return []
-        return recoverable
-    except (ImportError, AttributeError, TypeError, ValueError):
+        # A leaf resolves to itself even when its parent prefers a sibling.
+        return [
+            sid for sid in recoverable if db.get_compression_tip(sid) == session_id
+        ]
+    except (ImportError, AttributeError, KeyError, TypeError, ValueError):
         return []
     except Exception:
         logger.debug(
