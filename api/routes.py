@@ -7326,6 +7326,44 @@ def _merge_new_origin_rows_by_row_frontier(
     return kept
 
 
+def _refresh_marked_cli_origin_rows(session, origin_messages):
+    """Apply truncation-aware admission to one CLI refresh entry point.
+
+    Chat-start and explicit CLI import refresh share this helper so neither
+    path can replace a truncated copy with the full origin transcript.  Returns
+    ``None`` when the session has no truncation marker and the caller should
+    keep its historical unmarked refresh behavior.
+    """
+    current_messages = list(getattr(session, "messages", None) or [])
+    legacy_count = getattr(session, "truncation_state_db_row_count", None)
+    frontier = getattr(session, "truncation_state_db_row_frontier", None)
+    if frontier is None and legacy_count is not None:
+        # Translate a pre-frontier sidecar once and persist the authority.  A
+        # later refresh must not reinterpret an already-advanced count against
+        # a compressed or re-stitched origin.
+        frontier = _state_db_row_frontier_from_count(origin_messages, legacy_count)
+        if frontier is not None:
+            session.truncation_state_db_row_frontier = frontier
+    if frontier is None and legacy_count is None:
+        return None
+
+    merged = _merge_new_origin_rows_by_row_frontier(
+        current_messages,
+        origin_messages,
+        frontier,
+        # Position is only the explicit legacy compatibility fallback when no
+        # row-id frontier could be proven.  Once a frontier exists, an
+        # identity-less origin row cannot be placed safely and fails closed.
+        position_boundary=(legacy_count if frontier is None else None),
+    )
+    admitted = _admitted_origin_row_count(merged, origin_messages)
+    if admitted is not None and (
+        legacy_count is None or int(legacy_count) < int(admitted)
+    ):
+        session.truncation_state_db_row_count = int(admitted)
+    return merged
+
+
 def _read_cli_session_messages_with_row_identity(sid, *, profile=None):
     """Read the origin transcript WITH its durable state.db row ids.
 
@@ -7393,53 +7431,9 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False,
                 profile=getattr(s, "profile", None),
             )
             current_messages = list(getattr(s, "messages", None) or [])
-            legacy_count = getattr(s, "truncation_state_db_row_count", None)
-            frontier = getattr(s, "truncation_state_db_row_frontier", None)
-            if frontier is None and legacy_count is not None:
-                # A sidecar written before the frontier field existed carries
-                # only the legacy row COUNT marker.  Translate that position
-                # into the same row-id frontier, so those sessions keep the
-                # fix instead of falling back to the prefix check that
-                # resurrects the removed rows.
-                frontier = _state_db_row_frontier_from_count(
-                    latest_messages,
-                    legacy_count,
-                )
-                if frontier is not None:
-                    # Persist the translated authority on the session.  Leaving
-                    # it only in this local variable makes the next refresh
-                    # re-translate an already-advanced count against a possibly
-                    # compressed/re-stitched origin, where the same position
-                    # can name a much newer row and swallow genuinely new rows.
-                    s.truncation_state_db_row_frontier = frontier
-            if frontier is not None or legacy_count is not None:
-                # Marked (truncated) copy: admit exactly the origin rows the
-                # copy has not seen yet, judged by row identity.  The frontier
-                # is an absolute row id, so it stays correct when the origin
-                # transcript shrinks (a count would move backwards with it
-                # and re-admit the removed rows).
-                #
-                # Position is only a compatibility fallback when NO row-id
-                # frontier could be proven.  Once a frontier exists, an
-                # identity-less origin row cannot be placed safely: the legacy
-                # count may already have advanced or the origin may have been
-                # compressed, so admitting by position could restore a removed
-                # row.  Unknown identity therefore fails closed.
-                s.messages = _merge_new_origin_rows_by_row_frontier(
-                    current_messages, latest_messages, frontier,
-                    position_boundary=(legacy_count if frontier is None else None),
-                )
-                # Keep the legacy count marker in step with what the copy now
-                # holds, for readers that still consume it.  It only ever
-                # grows: the frontier, not this count, decides what is new.
-                _admitted = _admitted_origin_row_count(
-                    s.messages, latest_messages,
-                )
-                _prev_count = getattr(s, "truncation_state_db_row_count", None)
-                if _admitted is not None and (
-                    _prev_count is None or int(_prev_count) < int(_admitted)
-                ):
-                    s.truncation_state_db_row_count = int(_admitted)
+            marked_messages = _refresh_marked_cli_origin_rows(s, latest_messages)
+            if marked_messages is not None:
+                s.messages = marked_messages
             elif (
                 latest_messages
                 and len(latest_messages) >= len(current_messages)
@@ -38050,7 +38044,23 @@ def _handle_session_import_cli(handler, body):
             profile=(cli_meta or {}).get("profile") or refresh_profile,
         )
         changed = False
-        if fresh_msgs and len(fresh_msgs) > len(existing.messages):
+        before_marker = (
+            getattr(existing, "truncation_state_db_row_frontier", None),
+            getattr(existing, "truncation_state_db_row_count", None),
+        )
+        marked_messages = _refresh_marked_cli_origin_rows(existing, fresh_msgs)
+        if marked_messages is not None:
+            # A truncated claimed copy must use the same admission path as
+            # chat-start.  Replacing it with the full origin here would
+            # restore every removed row even though the frontier is set.
+            after_marker = (
+                getattr(existing, "truncation_state_db_row_frontier", None),
+                getattr(existing, "truncation_state_db_row_count", None),
+            )
+            if marked_messages != existing.messages or after_marker != before_marker:
+                existing.messages = marked_messages
+                changed = True
+        elif fresh_msgs and len(fresh_msgs) > len(existing.messages):
             # Prefix-equality guard: only extend if existing messages are a prefix of
             # the fresh CLI messages. Prevents silently dropping WebUI-added messages
             # on hybrid sessions (user sent messages via WebUI while CLI continued).

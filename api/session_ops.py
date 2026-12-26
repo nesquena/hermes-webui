@@ -19,7 +19,7 @@ from bisect import bisect_left
 from typing import Any
 
 from api.config import LOCK, _get_session_agent_lock
-from api.models import get_session, SESSIONS, _state_db_row_identity
+from api.models import get_session, SESSIONS, _session_message_merge_key, _state_db_row_identity
 from api.agent_sessions import normalize_agent_session_source
 from api.process_event_utils import is_hidden_transcript_row
 
@@ -759,6 +759,25 @@ def _truncation_watermark_for(messages):
         return 0.0
 
 
+def _state_db_rows_for_session(sid, *, profile=None):
+    """Return the origin transcript with durable row identity when available.
+
+    Older integrations may not accept ``include_row_identity``; they retain
+    the historical plain-read fallback.  ``None`` means the origin could not
+    be read at all, while an empty list is a proven empty transcript.
+    """
+    try:
+        import api.models as models
+        try:
+            return models.get_cli_session_messages(
+                sid, profile=profile, include_row_identity=True,
+            )
+        except TypeError:
+            return models.get_cli_session_messages(sid, profile=profile)
+    except Exception:
+        return None
+
+
 def _state_db_row_count_for_session(sid, *, profile=None):
     """Return the number of state.db rows for *sid* at truncation time.
 
@@ -766,43 +785,65 @@ def _state_db_row_count_for_session(sid, *, profile=None):
     chat-start refresh can append only rows after that position.  Returns
     ``None`` when the count cannot be determined.
     """
-    try:
-        import api.models as models
-        rows = models.get_cli_session_messages(sid, profile=profile)
-    except Exception:
-        return None
-    return len(rows)
+    rows = _state_db_rows_for_session(sid, profile=profile)
+    if rows is not None:
+        return len(rows)
+    return None
 
 
-def _truncation_state_db_row_frontier(messages):
+def _truncation_state_db_row_frontier(messages, origin_messages=None):
     """Return the durable state.db row id the copy had reached before the cut.
 
     #9369: the frontier is the boundary the COPY had reached in the origin
     transcript — the last origin row the copy held before the user truncated
     it.  It must be read from the copy's OWN rows before the truncation, not
-    from the origin transcript: the origin may already have moved further
-    ahead than the copy (the origin client keeps adding rows), and reading the
-    origin's tail would push the frontier past genuinely new rows and swallow
-    them.
+    from the origin transcript's tail: the origin may already have moved
+    further ahead than the copy, and the tail would swallow genuinely new
+    rows.
 
-    The rows the user removed sit at or below this frontier, so they are never
-    re-admitted; the rows the origin added afterwards sit above it, so they
-    are admitted exactly once.
+    When the origin transcript is available, match the copy's rows against it
+    in order.  Durable row id is authoritative when present; otherwise the
+    existing message merge key identifies the corresponding origin row.  This
+    handles both historically partial default-reader identities and a trailing
+    WebUI-owned row with no origin identity: the frontier is the last MATCHED
+    origin row, not simply the copy's last row or maximum stamped id.
 
-    Reading the frontier as a row ID — rather than a row COUNT — is what
-    makes the refresh repeatable: the origin transcript keeps growing, so a
-    COUNT keeps pointing at rows the previous refresh had already appended,
-    while a row id keeps naming the same boundary.
-
-    Returns ``None`` when the last copy row has no proven origin identity, in
-    which case the caller falls back to the legacy count-based marker.  An
-    earlier stamped row is not enough: default CLI projections historically
-    attached ids only to native-image/api_content rows, so using the maximum
-    stamped id would record a frontier below rows the copy had already
-    consumed and let the next refresh duplicate or restore them.
+    Returns ``None`` when no origin row can be matched and the copy's last row
+    also has no proven identity, in which case the caller keeps the legacy
+    count-based marker.
     """
     if not messages:
         return None
+    if origin_messages:
+        origin_rows = list(origin_messages)
+        last_row_id = None
+        pointer = 0
+        for copy_message in messages:
+            copy_row_id = _state_db_row_identity(copy_message)
+            matched_index = None
+            for index in range(pointer, len(origin_rows)):
+                origin_message = origin_rows[index]
+                if copy_row_id is not None:
+                    if _state_db_row_identity(origin_message) == copy_row_id:
+                        matched_index = index
+                        break
+                elif _session_message_merge_key(copy_message) == _session_message_merge_key(origin_message):
+                    matched_index = index
+                    break
+            if matched_index is None:
+                # A WebUI-owned row, or an origin row removed by compression,
+                # does not move the boundary.  Keep scanning from the same
+                # origin position so later copy rows can still match.
+                continue
+            pointer = matched_index + 1
+            origin_row_id = _state_db_row_identity(origin_rows[matched_index])
+            if origin_row_id is not None:
+                try:
+                    last_row_id = int(origin_row_id)
+                except (TypeError, ValueError):
+                    pass
+        if last_row_id is not None:
+            return last_row_id
     return _state_db_row_identity(messages[-1])
 
 
@@ -810,9 +851,9 @@ def _merge_truncation_state_db_row_frontier(prior_frontier, cut_frontier):
     """Keep the higher of the previously recorded frontier and this cut's.
 
     #9369 second cut: truncating the same claimed copy again sees an
-    already-shortened transcript, so the max row id of the remaining rows is
-    LOWER than the frontier the first cut recorded.  Replacing the marker
-    with that lower value would move the boundary backwards and let the rows
+    already-shortened transcript, so the last matched origin row can sit
+    BELOW the frontier the first cut recorded.  Replacing the marker with
+    that lower value would move the boundary backwards and let the rows
     removed by the first cut resurrect on the next refresh, so the frontier
     only ever moves forward.  Either side may be ``None`` (no proven origin
     row identity on that cut); the other one still stands.
@@ -1168,9 +1209,18 @@ def truncate_session_at_keep(session, keep: int) -> tuple[int, int]:
     session.truncation_boundary = session.truncation_watermark
     # #9369: record the state.db row count at truncation time, so the next
     # chat-start refresh can append only genuinely newer state.db rows instead
-    # of resurrecting the truncated ones.
-    session.truncation_state_db_row_count = _state_db_row_count_for_session(
+    # of resurrecting the truncated ones.  Read the identity-bearing origin
+    # once: the same snapshot supplies both the legacy count and the evidence
+    # needed to match the copy's last consumed origin row.
+    origin_rows = _state_db_rows_for_session(
         session.session_id, profile=getattr(session, "profile", None),
+    )
+    session.truncation_state_db_row_count = (
+        len(origin_rows)
+        if origin_rows
+        else _state_db_row_count_for_session(
+            session.session_id, profile=getattr(session, "profile", None),
+        )
     )
     # #9369: the durable row id of the last origin row this copy had reached
     # BEFORE the cut.  The REFRESHED copy is no longer a contiguous prefix of
@@ -1190,7 +1240,7 @@ def truncate_session_at_keep(session, keep: int) -> tuple[int, int]:
     session.truncation_state_db_row_frontier = (
         _merge_truncation_state_db_row_frontier(
             getattr(session, "truncation_state_db_row_frontier", None),
-            _truncation_state_db_row_frontier(full_messages),
+            _truncation_state_db_row_frontier(full_messages, origin_rows),
         )
     )
     # Gateway delegation results delivered before this point are cleared away with the transcript.

@@ -106,11 +106,11 @@ def _contents(messages):
 
 def _install_origin_rows(monkeypatch, rows):
     """Serve *rows* as the origin (state.db) transcript for the refresh."""
-    monkeypatch.setattr(
-        routes,
-        "get_cli_session_messages",
-        lambda _sid, *, profile=None, include_row_identity=False: list(rows),
-    )
+    def _reader(_sid, *, profile=None, include_row_identity=False):
+        return [dict(row) for row in rows]
+
+    monkeypatch.setattr(routes, "get_cli_session_messages", _reader)
+    monkeypatch.setattr(models, "get_cli_session_messages", _reader)
     monkeypatch.setattr(routes, "_get_active_profile_name", lambda: "default")
 
 
@@ -908,15 +908,15 @@ def test_second_truncation_still_admits_genuinely_new_origin_rows(
 # ---------------------------------------------------------------------------
 
 
-def test_truncation_with_partial_row_identity_uses_legacy_count_frontier(
+def test_truncation_with_partial_row_identity_matches_origin_frontier(
     tmp_path, monkeypatch,
 ):
     """P1: only row 1 has an id on the default-reader copy.
 
-    Truncation must not record 1 as the frontier: rows 2-4 were already in the
-    copy even though the default projection did not stamp them.  The legacy
-    count (4) is the fallback authority, and refresh translates it to row id 4
-    before admitting newer origin rows.
+    Truncation must match the copy against the identity-bearing origin rather
+    than recording row 1 as the frontier.  Rows 2-4 were already consumed even
+    though the default projection did not stamp them, so the derived frontier
+    is row id 4 and the next refresh admits only rows 5-6.
     """
     sid = "claimed-partial-id-9369"
     session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
@@ -931,8 +931,6 @@ def test_truncation_with_partial_row_identity_uses_legacy_count_frontier(
         _state_db_row(2, "assistant", "reply first", 2.0),
         _state_db_row(3, "user", "second (truncated)", 3.0),
         _state_db_row(4, "assistant", "reply second (truncated)", 4.0),
-        _state_db_row(5, "user", "third (new)", 5.0),
-        _state_db_row(6, "assistant", "reply third (new)", 6.0),
     ]
     _install_origin_reader(monkeypatch, origin_rows)
     monkeypatch.setattr(
@@ -941,11 +939,15 @@ def test_truncation_with_partial_row_identity_uses_legacy_count_frontier(
     )
 
     _truncate(session, 2)
-    assert session.truncation_state_db_row_frontier is None
+    assert session.truncation_state_db_row_frontier == 4
     assert session.truncation_state_db_row_count == 4
     session.save()
     _reload_from_disk()
 
+    origin_rows.extend([
+        _state_db_row(5, "user", "third (new)", 5.0),
+        _state_db_row(6, "assistant", "reply third (new)", 6.0),
+    ])
     result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
 
     assert _contents(result.messages) == [
@@ -1049,3 +1051,52 @@ def test_marked_refresh_with_no_identity_match_fails_closed(
 
     assert _contents(result.messages) == ["webui owned"], _contents(result.messages)
     assert routes._admitted_origin_row_count(result.messages, origin_rows) is None
+
+
+def test_second_cut_after_refresh_with_webui_tail_advances_frontier(
+    tmp_path, monkeypatch,
+):
+    """Greptile follow-up: a WebUI-owned tail must not hide absorbed rows.
+
+    The first cut records frontier 4; refresh admits rows 5-6; WebUI then
+    appends an identity-less turn.  Cutting back to rows 1-2 must advance the
+    frontier to 6, otherwise the next refresh restores rows 5-6.
+    """
+    sid = "claimed-webui-tail-second-cut-9369"
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second (truncated)", 3.0),
+        _state_db_row(4, "assistant", "reply second (truncated)", 4.0),
+    ]
+    _claim_and_truncate(tmp_path, monkeypatch, sid, origin_rows, 2)
+
+    origin_rows = origin_rows + [
+        _state_db_row(5, "user", "third (new)", 5.0),
+        _state_db_row(6, "assistant", "reply third (new)", 6.0),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+    refreshed = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(refreshed.messages) == [
+        "first",
+        "reply first",
+        "third (new)",
+        "reply third (new)",
+    ]
+    assert refreshed.truncation_state_db_row_frontier == 4
+    assert refreshed.truncation_state_db_row_count == 6
+
+    refreshed.messages = list(refreshed.messages) + [
+        {"role": "user", "content": "webui owned tail", "timestamp": 99.0},
+    ]
+    refreshed.save()
+    _reload_from_disk()
+
+    second_cut = routes._get_or_materialize_session(sid)
+    _truncate(second_cut, 2)
+    assert second_cut.truncation_state_db_row_frontier == 6
+    second_cut.save()
+    _reload_from_disk()
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(result.messages) == ["first", "reply first"], _contents(result.messages)

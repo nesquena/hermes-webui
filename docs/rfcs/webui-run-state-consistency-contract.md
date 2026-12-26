@@ -472,6 +472,27 @@ shifts (#5513, #5542).
 | Client-side unread stores (`localStorage`) | Projection written by the sidebar layer in `static/sessions.js` — viewed counts, completion markers, and per-session clear records (`SESSION_VIEWED_COUNTS_KEY`, `SESSION_COMPLETION_UNREAD_KEY`) | Browser `localStorage` under the origin, shared by every client on that origin; clear/tombstone records age out on the documented retention window | Concurrent clients may transiently lose a whole-map entry; merges and storage-event repair must re-assert held facts | Fold stored markers and clear records per session; never lower a count across a transcript generation or resurrect a cleared marker |
 | Derived model/context metadata | Two sources: the model catalog — source config (`config.yaml`, `_PROVIDER_MODELS`), the profile's own config and auth under its profile home, and the `/api/models` response — and the window/threshold values the indicator reads from session and stream usage (`context_length`, `threshold_tokens`) | Catalog cache only: the profile-scoped path from `_get_models_cache_path(profile)` — `models_cache.json` for the default profile, `models_cache.<profile>.json` for a named profile — plus in-memory `_available_models_cache` / `_available_models_cache_ts` TTL; the cached snapshot is keyed by a source fingerprint over every axis that can change the catalog (config.yaml, auth.json semantic content, `.env`, plugins, and the provider catalog). Usage values live with the session/stream payload and persist only as far as the session store does | Catalog may lag its source only within the TTL and must be invalidated when the source changes (#2443); usage may lag until the next payload, never across a resume or model switch | Catalog: re-read from `/api/models` after a source change. Usage: re-sync from the session/stream payload after a resume or model switch, before the UI renders context windows or compression thresholds (#2442) |
 
+### Claimed CLI truncation refresh
+
+A claimed CLI/TUI sidecar is a WebUI-owned projection of an origin transcript that
+can continue growing independently. When WebUI truncates that projection, the
+removed origin rows must stay removed while genuinely newer origin rows still
+reach the next turn. `truncation_state_db_row_frontier` is the durable authority
+for that boundary: it names the last origin row the pre-cut copy had consumed,
+derived by matching copy rows to the identity-bearing origin in order. A trailing
+WebUI-owned row does not move the boundary, and historically partial row-id
+projections are matched by the existing message identity key rather than by the
+maximum stamped id.
+
+A legacy `truncation_state_db_row_count` is translated into a frontier once and
+the translated value is persisted. Chat-start refresh and explicit CLI import
+refresh share the same marked admission path; neither may replace a truncated
+copy with the full origin transcript. Once a frontier exists, identity-less
+origin rows fail closed because a stale count or compressed transcript cannot
+prove they are new. Without any frontier, the explicit legacy count remains the
+compatibility fallback. Every refresh must be idempotent: removed rows never
+reappear, and each newly admitted origin row appears exactly once.
+
 ## Core Invariants
 
 1. **Visible current turns enter model context.** If the user can see a current
