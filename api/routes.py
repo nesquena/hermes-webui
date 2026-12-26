@@ -14845,7 +14845,7 @@ def _verified_wakeup_continuation_session(session):
 
     Follow only authority that names *this* snapshot's continuation:
 
-      * durable session-DB lineage (``durable_compression_continuation``), and
+      * durable session-DB lineage (``compression_seal_state``), and
       * otherwise a sidecar-recorded edge in which the snapshot names the
         continuation AND the continuation's ``parent_session_id`` and profile
         confirm it (``_draft_pre_compression_continuation_session_authority``).
