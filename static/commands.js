@@ -1855,7 +1855,18 @@ function _seedSteerTombstonesFromSession(){
   }catch(_e){}
 }
 window._seedSteerTombstonesFromSession=_seedSteerTombstonesFromSession;
-function _steerPendingList(){ if(!Array.isArray(window._steerPending)) window._steerPending=[]; return window._steerPending; }
+function _steerPendingList(){
+  if(!Array.isArray(window._steerPending)) window._steerPending=[];
+  // A drain flag is useful only while its matching pending entry exists.
+  // Pruning here covers deletion, reload, and other-tab sends in one place.
+  if(window._steerDrainPromoted){
+    const keys=new Set(window._steerPending.filter(s=>s&&!s.permanent).map(s=>(s.sessionId||'')+'|'+String(s.text||'').trim().toLowerCase()));
+    for(const key of [...window._steerDrainPromoted]){
+      if(!keys.has(key)) window._steerDrainPromoted.delete(key);
+    }
+  }
+  return window._steerPending;
+}
 function _steerSegCount(){
   const lt=document.getElementById('liveAssistantTurn');
   const blocks=lt?lt.querySelector('.assistant-turn-blocks'):null;
@@ -2215,13 +2226,14 @@ function _steerInlineBoxPresent(s){
 // yanked out of the composer without a stream row to land in.
 function _reappendSteerIndicator(){
   const pending=_steerPendingList();
+  const curSession=_currentSessionId();
   const segs=_steerSegCount();
   let promoted=false;
   // Greptile P2: track work-start separately from promotion — set
   // 'processing' BEFORE marking entries permanent, so the pending
   // render sees the processing state and the delete lock; promotion
   // then flips it to 'delivered'.
-  if(pending.some(s=>!s.permanent && window._steerDrainPromoted && window._steerDrainPromoted.has((s.sessionId||'')+'|'+String(s.text||'').trim().toLowerCase()))){
+  if(pending.some(s=>!s.permanent&&(!s.sessionId||s.sessionId===curSession)&&window._steerDrainPromoted&&window._steerDrainPromoted.has((s.sessionId||'')+'|'+String(s.text||'').trim().toLowerCase()))){
     window._steerBadgeState='processing';
     if(window._steerBadgeClearTimer){ clearTimeout(window._steerBadgeClearTimer); window._steerBadgeClearTimer=null; }
     // Render the processing state (with the delete lock) BEFORE
@@ -2230,6 +2242,7 @@ function _reappendSteerIndicator(){
     if(typeof _renderPendingSteerArea==='function') _renderPendingSteerArea();
   }
   pending.forEach(s=>{
+    if(s.sessionId&&s.sessionId!==curSession) return;
     // Joe (2026-12-22): pending removal must wait for DRAIN promotion, not
     // just a persisted-row match. The backend persists steers immediately,
     // so _steerIsRendered() matches while the steer is still pending — its

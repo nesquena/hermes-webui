@@ -185,6 +185,49 @@ def test_drain_flag_scoped_to_session():
     )
 
 
+def test_reappend_does_not_promote_other_session_from_visible_chat():
+    """Visible-chat DOM state must not promote another chat's pending steer."""
+    ops = """
+    _showSteerIndicator('Chat A steer');
+    S.session.session_id='sess-2';
+    S.messages = [{ role: 'user', content: 'Chat A steer delivered' }];
+    window._steerDrainPromoted = new Set(['sess-1|chat a steer']);
+    _reappendSteerIndicator();
+    const awayPending = window._steerPending.filter(s => !s.permanent).length;
+    const awayFlags = Array.from(window._steerDrainPromoted);
+    S.session.session_id='sess-1';
+    _reappendSteerIndicator();
+    _result = {
+      awayPending, awayFlags,
+      backPending: window._steerPending.filter(s => !s.permanent).length,
+      backFlags: Array.from(window._steerDrainPromoted)
+    };
+    """
+    m = _run_node(_steer_harness(ops))
+    assert m["result"]["awayPending"] == 1, m["result"]
+    assert m["result"]["awayFlags"] == ["sess-1|chat a steer"], m["result"]
+    assert m["result"]["backPending"] == 0, m["result"]
+    assert m["result"]["backFlags"] == [], m["result"]
+
+
+def test_unmatched_drain_flag_is_pruned_when_pending_entry_is_gone():
+    """A deleted or reloaded pending entry must not leave a reusable flag."""
+    ops = """
+    _showSteerIndicator('Steer 1');
+    window._steerDrainPromoted = new Set(['sess-1|steer 1']);
+    const id1 = window._steerPending[0].id;
+    _removePendingSteerById(id1, 'sess-1');
+    _steerPendingList();
+    _result = {
+      pending: window._steerPending.length,
+      flags: Array.from(window._steerDrainPromoted)
+    };
+    """
+    m = _run_node(_steer_harness(ops))
+    assert m["result"]["pending"] == 0, m["result"]
+    assert m["result"]["flags"] == [], m["result"]
+
+
 def test_remove_steer_indicator_scoped_to_session():
     """A failure in chat B must not remove chat A's pending steer when the
     labels are identical (file-only 'Attached files: notes.txt')."""
