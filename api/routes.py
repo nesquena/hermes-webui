@@ -3903,11 +3903,31 @@ def _session_list_cache_source_stamp_snapshot(key: tuple):
 _SESSION_LIST_STAMP_BUILDER_WRITTEN_SLOTS = frozenset({3})
 
 
-def _session_list_cache_certified_stamp(key: tuple, pre_build_stamp):
-    """The stamp to store with a payload built after ``pre_build_stamp`` was read."""
+def _session_list_cache_certified_stamp(
+    key: tuple,
+    pre_build_stamp,
+    *,
+    external_index_write_changed: bool = False,
+    pre_external_index_state: tuple[int, int] | None = None,
+):
+    """The stamp to store with a payload built after ``pre_build_stamp`` was read.
+
+    When an external (non-builder) write updated or was in flight against
+    ``_index.json`` during the build, do not fold the post-build index slot into
+    the stale payload's stamp; if the stat tuple itself collided (same mtime/size),
+    refuse to certify the payload.
+    """
     if pre_build_stamp is None:
         return None
     post = _session_list_cache_source_stamp_snapshot(key)
+    if not external_index_write_changed and pre_external_index_state is not None:
+        from api.models import external_session_index_write_state
+
+        pre_ver, pre_active = pre_external_index_state
+        post_ver, post_active = external_session_index_write_state()
+        external_index_write_changed = (
+            pre_active > 0 or post_active > 0 or post_ver != pre_ver
+        )
     if (
         post is None
         or not isinstance(pre_build_stamp, tuple)
@@ -3915,11 +3935,38 @@ def _session_list_cache_certified_stamp(key: tuple, pre_build_stamp):
         or len(pre_build_stamp) != 8
         or len(post) != 8
     ):
+        if external_index_write_changed and post is None:
+            return None
+        return pre_build_stamp
+    if external_index_write_changed:
+        if any(
+            post[i] == pre_build_stamp[i]
+            for i in _SESSION_LIST_STAMP_BUILDER_WRITTEN_SLOTS
+        ):
+            return None
         return pre_build_stamp
     return tuple(
         post[i] if i in _SESSION_LIST_STAMP_BUILDER_WRITTEN_SLOTS else pre_build_stamp[i]
         for i in range(8)
     )
+
+
+def _build_and_certify_session_list(
+    key: tuple,
+    pre_ext_index_state: tuple[int, int],
+    source_stamp,
+    builder,
+):
+    from api.models import session_list_builder_scope
+
+    with session_list_builder_scope():
+        payload = builder()
+    certified_stamp = _session_list_cache_certified_stamp(
+        key,
+        source_stamp,
+        pre_external_index_state=pre_ext_index_state,
+    )
+    return payload, certified_stamp
 
 
 def _get_cached_session_list_payload(
@@ -3965,7 +4012,10 @@ def _get_cached_session_list_payload(
                 try:
                     rebuild_attempts = 0
                     while True:
+                        from api.models import external_session_index_write_state
+
                         invalidation_stamp = _session_list_cache_invalidation_stamp(key)
+                        pre_ext_index_state = external_session_index_write_state()
                         source_stamp = _session_list_cache_source_stamp_snapshot(key)
                         if source_stamp is None:
                             # Unknown pre-build evidence: build and certify nothing.
@@ -3975,15 +4025,17 @@ def _get_cached_session_list_payload(
                             # producer just failed to read.
                             return
                         try:
-                            payload = builder()
-                            source_stamp = _session_list_cache_certified_stamp(key, source_stamp)
+                            payload, source_stamp = _build_and_certify_session_list(
+                                key, pre_ext_index_state, source_stamp, builder
+                            )
                         except Exception:
                             logger.exception(
                                 "session list stale-cache background rebuild failed"
                             )
                             return
                         if (
-                            _session_list_cache_invalidation_stamp(key) == invalidation_stamp
+                            source_stamp is not None
+                            and _session_list_cache_invalidation_stamp(key) == invalidation_stamp
                             and _session_list_cache_set(
                                 key,
                                 payload,
@@ -4024,10 +4076,14 @@ def _get_cached_session_list_payload(
         try:
             rebuild_attempts = 0
             while True:
+                from api.models import external_session_index_write_state
+
                 invalidation_stamp = _session_list_cache_invalidation_stamp(key)
+                pre_ext_index_state = external_session_index_write_state()
                 source_stamp = _session_list_cache_source_stamp_snapshot(key)
-                payload = builder()
-                source_stamp = _session_list_cache_certified_stamp(key, source_stamp)
+                payload, source_stamp = _build_and_certify_session_list(
+                    key, pre_ext_index_state, source_stamp, builder
+                )
                 if source_stamp is None:
                     # Unknown pre-build evidence: correct for this request, never
                     # certified. Retrying cannot produce a snapshot the producer
@@ -4097,10 +4153,14 @@ def _get_cached_session_list_payload(
             diag.stage("session_list_cache_fallback_rebuild")
         except Exception:
             pass
+    from api.models import external_session_index_write_state
+
     invalidation_stamp = _session_list_cache_invalidation_stamp(key)
+    pre_ext_index_state = external_session_index_write_state()
     source_stamp = _session_list_cache_source_stamp_snapshot(key)
-    payload = builder()
-    source_stamp = _session_list_cache_certified_stamp(key, source_stamp)
+    payload, source_stamp = _build_and_certify_session_list(
+        key, pre_ext_index_state, source_stamp, builder
+    )
     if (
         source_stamp is not None
         and _session_list_cache_invalidation_stamp(key) == invalidation_stamp
@@ -29579,7 +29639,9 @@ def _handle_sessions_cleanup(handler, body, zero_only=False):
                                 f.write(_payload)
                                 f.flush()
                                 os.fsync(f.fileno())
-                            _safe_replace(_tmp, SESSION_INDEX_FILE)
+                            from api.models import external_session_index_write_scope
+                            with external_session_index_write_scope():
+                                _safe_replace(_tmp, SESSION_INDEX_FILE)
                             phase2_rewrote_index = True
                         except Exception:
                             try:
@@ -29598,7 +29660,9 @@ def _handle_sessions_cleanup(handler, body, zero_only=False):
     # next sidebar poll.  When Phase 2 succeeded the index is already
     # correct, so keep it (avoids a wasteful rebuild).
     if phase1_touched and not phase2_rewrote_index and SESSION_INDEX_FILE.exists():
-        SESSION_INDEX_FILE.unlink(missing_ok=True)
+        from api.models import external_session_index_write_scope
+        with external_session_index_write_scope():
+            SESSION_INDEX_FILE.unlink(missing_ok=True)
 
     if draft_delete_failed:
         return j(

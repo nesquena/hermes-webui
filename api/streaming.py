@@ -7926,7 +7926,8 @@ def _migrate_compression_session_ownership(
                 ensure_ascii=False,
                 indent=2,
             )
-            _atomic_write_text(index_path, _payload, encoding='utf-8')
+            with _models.external_session_index_write_scope():
+                _atomic_write_text(index_path, _payload, encoding='utf-8')
 
     with LOCK:
         if SESSIONS.get(old_sid) is not s or str(getattr(s, 'session_id', '') or '') != old_sid:
