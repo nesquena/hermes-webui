@@ -6587,24 +6587,22 @@ def _urlopen_no_redirect(req, timeout):
     ``HTTPError`` and the probe fails like any other unreachable endpoint, so
     ``base_url`` should name the final URL.
 
-    A new opener is built per probe, so the proxy variables are read at call
-    time, including a named profile's own ``.env`` applied around the request.
-    ``NO_PROXY`` is matched with the Agent's rules when the Agent provides them
-    (``agent.proxy_bypass``: CIDR ranges, ``*.example.com`` and ``host:port``,
-    which stdlib urllib doesn't understand), so a probe takes the same route as
-    the Agent's chat client. Agents without that module, or any error in it,
-    fall back to urllib's own environment proxy handling. TLS uses the default
-    context.
+    Proxies are the ones in the server's environment and the default profile's
+    ``.env`` at startup, much like ``urllib.request.urlopen``'s shared opener. They
+    are never read per probe: a running chat puts its own profile's ``.env`` into
+    ``os.environ``, which would send other profiles' probes through its proxy.
+    ``NO_PROXY`` also follows the Agent's rules when the Agent provides them
+    (``agent.proxy_bypass``: CIDR ranges, ``*.example.com`` and ``host:port``).
     """
-    handlers = [_NoRedirectHandler]
+    opener = _PROBE_OPENER
     try:
         from agent.proxy_bypass import should_bypass_proxy
 
         if should_bypass_proxy(req.full_url):
-            handlers.append(urllib.request.ProxyHandler({}))
+            opener = _PROBE_OPENER_DIRECT
     except Exception:
         pass
-    return urllib.request.build_opener(*handlers).open(req, timeout=timeout)  # nosec B310
+    return opener.open(req, timeout=timeout)  # nosec B310
 
 
 def _get_lmstudio_reasoning_probe_api_key() -> str | None:
@@ -15585,6 +15583,11 @@ try:
     init_profile_state()
 except ImportError:
     pass  # hermes_cli not available -- default profile only
+
+# Openers for _urlopen_no_redirect. Built here, after init_profile_state() has
+# loaded the default profile's .env, so they keep the server's own proxies.
+_PROBE_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+_PROBE_OPENER_DIRECT = urllib.request.build_opener(_NoRedirectHandler, urllib.request.ProxyHandler({}))
 
 
 # Run the provider-model seeder once at import time. Must be at the END of the
