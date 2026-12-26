@@ -1,6 +1,10 @@
 """All terminal worker exits must close Steer and preserve accepted guidance."""
+import threading
+import types
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
-from api import config
+from api import config, streaming
 from tests import test_steer_worker_boundaries as boundaries
 
 worker_scene = boundaries.worker_scene
@@ -44,20 +48,36 @@ def test_terminal_exit_fences_before_event_and_keeps_guidance(worker_scene, monk
     assert scene.agent.pending == []
 
 
-def test_cancel_leftover_helper_queues_before_cancel():
-    """_cancel_stream_impl must settle accepted pending steers before
-    queuing 'cancel' — the relay stops on cancel and the browser
-    closes its EventSource, so leftovers queued later are lost."""
-    import pathlib
-    src = (pathlib.Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
-    assert "def _emit_cancel_pending_steer_leftovers" in src
-    assert "_emit_cancel_pending_steer_leftovers(agent, q, _cancel_session_id)" in src
-    assert "if event in ('done', 'apperror', 'stream_end', 'cancel'):" in src, (
-        "worker put('cancel') must settle pending steers"
-    )
-    helper = src[src.index("def _emit_cancel_pending_steer_leftovers"):src.index("def _cancel_stream_impl")]
-    assert "drain()" in helper, "helper must DRAIN the queue (clearing it), not read _pending_steer_parts"
-    assert "last_drained_steer_parts" in helper, "helper must split per-steer like _settle_pending_steer"
+def test_cancel_emits_pending_leftover_before_cancel(worker_scene):
+    """Stop must drain accepted guidance before the relay sees cancel."""
+    scene = worker_scene
+    reached, release = threading.Event(), threading.Event()
+
+    def running():
+        scene.agent.session_id = 'compressed-child'
+        scene.agent.steer('retained guidance')
+        reached.set()
+        assert release.wait(5), 'cancel barrier timed out'
+
+    scene.on_run = running
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(scene.run)
+        try:
+            assert reached.wait(5), 'worker never reached the cancel boundary'
+            assert streaming.cancel_stream('run') is True
+        finally:
+            release.set()
+        worker.result(timeout=10)
+
+    events = list(scene.events.queue)
+    leftover_indices = [i for i, item in enumerate(events)
+                        if item[0] == 'pending_steer_leftover']
+    cancel_indices = [i for i, item in enumerate(events) if item[0] == 'cancel']
+    assert leftover_indices and cancel_indices, events
+    assert max(leftover_indices) < min(cancel_indices), events
+    assert [item[1]['text'] for item in events
+            if item[0] == 'pending_steer_leftover'] == ['retained guidance']
+    assert scene.agent.pending == []
 
 
 def test_delete_only_removes_most_recent_matching_steer():
@@ -70,15 +90,39 @@ def test_delete_only_removes_most_recent_matching_steer():
     assert "_deleted_last_idx" in streaming, "merge must drop only the most recent occurrence per deleted identity"
 
 
-def test_cancel_guard_allows_pending_steer_leftover():
-    """Terminal settlement on Stop must emit pending_steer_leftover —
-    the cancel guard must not drop it (only cancel/apperror were
-    allowed before)."""
-    import pathlib
-    src = (pathlib.Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
-    assert "event not in ('cancel', 'apperror', 'pending_steer_leftover')" in src, (
-        "cancel guard must allow pending_steer_leftover through"
-    )
+def test_cancel_guard_emits_late_pending_leftover(worker_scene):
+    """A worker settlement after Stop must still publish its leftover."""
+    scene = worker_scene
+    reached, release = threading.Event(), threading.Event()
+
+    def running():
+        scene.agent.session_id = 'compressed-child'
+        scene.agent.steer('late guidance')
+        # The cancel helper snapshots this no-drain instance. The worker's
+        # local agent still has the pending steer and settles it after Stop.
+        config.AGENT_INSTANCES['run'] = types.SimpleNamespace(
+            session_id='compressed-child', interrupt=lambda reason: None)
+        reached.set()
+        assert release.wait(5), 'late-settlement barrier timed out'
+
+    scene.on_run = running
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(scene.run)
+        try:
+            assert reached.wait(5), 'worker never reached the late-settlement boundary'
+            assert streaming.cancel_stream('run') is True
+        finally:
+            release.set()
+        worker.result(timeout=10)
+
+    events = list(scene.events.queue)
+    cancel_indices = [i for i, item in enumerate(events) if item[0] == 'cancel']
+    late_leftovers = [i for i, item in enumerate(events)
+                      if item[0] == 'pending_steer_leftover'
+                      and item[1]['text'] == 'late guidance']
+    assert cancel_indices and late_leftovers, events
+    assert min(late_leftovers) > min(cancel_indices), events
+    assert scene.agent.pending == []
 
 
 def test_completion_drains_all_pending_steers_into_stream(worker_scene, monkeypatch):
