@@ -1199,8 +1199,8 @@ class TestFrontendWiring:
         restore them into the prompt box (cancel only — never auto-queued)."""
         idx = self.msgs.find("addEventListener('pending_steer_leftover'")
         assert idx >= 0, "messages.js must add a listener for pending_steer_leftover"
-        block = self.msgs[idx:idx + 900]
-        assert "_showSteerIndicator(txt,{fromAcceptance:true})" in block, (
+        block = self.msgs[idx:idx + 1300]
+        assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId})" in block, (
             "pending_steer_leftover handler must restore the steer into the prompt box, respecting the tombstone"
         )
         assert "queueSessionMessage" not in block, (
