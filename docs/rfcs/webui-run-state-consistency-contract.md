@@ -380,8 +380,23 @@ mutation. The browser loads the continuation through normal session access
 checks and restores the rejected text and attachments as a draft. The user
 sends again explicitly; there is no automatic POST replay or migration of the
 parent's workspace binding. Clients without this handling must reload the
-session before retrying. Server wakeups, regeneration semantics and Gateway
-routing are not silently retargeted by this recovery path.
+session before retrying. Regeneration semantics and Gateway routing are not
+silently retargeted by this recovery path.
+
+Server-side turn starts (`start_session_turn`: process-completion wakeups,
+deferred-wakeup drains, retry timers, and gateway delegation wakeups) resolve
+the same durable compression lineage before any turn state, workspace, or model
+state is built: an archived snapshot is retargeted to its live continuation,
+bounded by the lineage hop limit. The selected target is rechecked under its
+session lock after the locked reload. When the target is sealed by then
+(`compression_continuation_rotated`), when its continuation tip cannot be
+confirmed (`compression_continuation_unconfirmed`), or when the hop budget is
+spent while a verified continuation lies ahead
+(`compression_continuation_lineage_pending`), admission refuses retryably
+(HTTP 409, `retryable: true`) and never writes pending state onto a snapshot. The
+deferred-wakeup caller re-defers the prompt under the admission's validated
+target and arms one bounded retry drain for the rotated and unconfirmed
+refusals. Regeneration semantics and Gateway routing remain unretargeted.
 
 Composer draft writes follow a marked compression snapshot only when the child
 profile and `parent_session_id` confirm the complete transition chain. A stale
