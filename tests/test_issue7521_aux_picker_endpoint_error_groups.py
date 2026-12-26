@@ -101,6 +101,8 @@ global.__byId = _byId;
 # Loader prelude: the real helpers _loadAuxiliaryModels() calls, plus the module
 # state it owns and no-op stubs for the collaborators a headless run cannot touch.
 LOADER_PRELUDE = r"""
+const AUX_SESSION_MODEL = '__session_model__';
+
 eval(extract('_modelBareNameForProvider'));
 eval(extract('_auxSelectStyle'));
 eval(extract('_auxTaskLabelFromMeta'));
@@ -114,6 +116,7 @@ eval(extract('_loadAuxiliaryModels'));
 let _auxTasks = [];
 let _auxProviders = [];
 let _auxOriginalConfig = {};
+let _auxSupportsSessionModel = false;
 let _mainAdvancedConfig = null;
 
 function _bindMainAdvancedOptionsButton(){}
@@ -247,6 +250,63 @@ container.id = 'auxModelsContainer';
     assert result["modelValues"] == ["", "", "broken/manual", "__custom__"]
     assert result["modelSelected"] == ["broken/manual"], "the configured model must stay selected"
     assert result["modelTexts"][1] == "\u26a0 Models endpoint unreachable for broken-proxy; verify base_url."
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_saved_session_model_is_active_only_when_agent_supports_it():
+    """The loader must keep unsupported saved preferences dormant and preserve supported behavior."""
+    script = (
+        NODE_PRELUDE
+        + LOADER_PRELUDE
+        + r"""
+let currentSupport = false;
+let currentSavedPreference = false;
+global.api = async (path) => {
+  if(path === '/api/models') return {groups:[]};
+  if(path === '/api/model/auxiliary') return {
+    main:{},
+    supports_session_model:currentSupport,
+    tasks:[{
+      task:'compression', provider:'auto', model:'',
+      uses_session_model:currentSavedPreference, timeout:60,
+    }],
+  };
+  throw new Error('unexpected API call: ' + path);
+};
+
+const container = document.createElement('div');
+container.id = 'auxModelsContainer';
+
+async function loadCase(supportsSessionModel, savedPreference){
+  currentSupport = supportsSessionModel;
+  currentSavedPreference = savedPreference;
+  await _loadAuxiliaryModels();
+  const provider = $('aux-prov-compression');
+  const model = $('aux-model-compression');
+  return {
+    optionValues: provider.children.map((option) => option.value),
+    selectedProvider: provider.value,
+    modelDisabled: model.disabled,
+  };
+}
+
+(async () => {
+  const unsupportedSaved = await loadCase(false, true);
+  const unsupportedClean = await loadCase(false, false);
+  const supportedSaved = await loadCase(true, true);
+  console.log(JSON.stringify({unsupportedSaved, unsupportedClean, supportedSaved}));
+})();
+"""
+    )
+    result = _run_node(script)
+
+    assert "__session_model__" not in result["unsupportedSaved"]["optionValues"]
+    assert result["unsupportedSaved"]["modelDisabled"] is False
+    assert result["unsupportedClean"]["optionValues"] == ["auto"]
+    assert result["unsupportedClean"]["modelDisabled"] is False
+    assert "__session_model__" in result["supportedSaved"]["optionValues"]
+    assert result["supportedSaved"]["selectedProvider"] == "__session_model__"
+    assert result["supportedSaved"]["modelDisabled"] is True
 
 
 @pytest.mark.skipif(NODE is None, reason="node not on PATH")
