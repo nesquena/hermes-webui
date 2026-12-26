@@ -91,6 +91,7 @@ const out = {};
 _showSteerIndicator('steer 1');
 out.pendingAfterSend = _steerPendingList().map(s => s.text);
 const id = _steerPendingList()[0].id;
+out.pendingSteerId = id;
 // 2. backend persists the steer into the transcript
 S.messages.push({ role: 'user', display_kind: 'steer', content: '[OUT-OF-BAND USER MESSAGE] steer 1' });
 S.messages.push({ role: 'assistant', content: 'working on it' });
@@ -176,7 +177,11 @@ class TestSteerDeleteDeterminism:
         calls = out["deleteSteerApiCalls"]
         assert len(calls) == 1, out
         assert calls[0]["url"] == "/api/session/delete-steer", out
-        assert calls[0]["body"] == {"session_id": "sess1", "text": "steer 1"}, out
+        body = calls[0]["body"]
+        assert body["session_id"] == "sess1", out
+        assert body["text"] == "steer 1", out
+        assert body["steer_id"] == out["pendingSteerId"], out
+        assert set(body) == {"session_id", "text", "steer_id"}, out
 
     def test_tombstone_survives_reload(self, driver_path):
         # After a reload the tombstone map is re-seeded from the database record
