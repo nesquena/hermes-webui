@@ -49,7 +49,7 @@ def _run_node(source: str) -> dict:
 
 def _glide_consts():
     """Module-level Glide chase tuning constants _smoothFollowBottom reads."""
-    return "\n".join(re.findall(r"^const GLIDE_[A-Z_]+=[\d.]+;", UI_JS, re.M))
+    return "\n".join(re.findall(r"^(?:const GLIDE_[A-Z_]+|const READER_DIRECTION_WINDOW_MS)=[\d.]+;", UI_JS, re.M))
 
 
 @_node_tests
@@ -67,7 +67,7 @@ let now=0;
 global.performance={{ now:()=>now }};
 let _messageUserUnpinned=false; let _scrollPinned=true;
 let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _smoothFollowAccel=0;
-let _readerScrollDir=-1; let _readerScrollDirMs=0; let READER_DIRECTION_WINDOW_MS=600;
+let _readerScrollDir=-1; let _readerScrollDirMs=0;
 function _recentMessageWheelIntent(){{ return false; }}
 function _recentMessageTouchScrollIntent(){{ return false; }}
 function _recentMessageKeyScrollIntent(){{ return false; }}
@@ -77,15 +77,15 @@ global.document=global.document||{{ createElement:()=>({{ className:'', style:{{
 {_glide_consts()}
 {fn_src}
 _smoothFollowBottom(el);
-// Phase A: reader actively scrolling up for the full 600ms window (~37 frames).
+// Phase A: reader actively scrolling up for the full production window.
 let maxTop=0; let framesA=0;
-while(pending.length && framesA<37){{ const cb=pending.shift(); cb(); now+=16; framesA++; maxTop=Math.max(maxTop,el.scrollTop); }}
+while(pending.length && framesA<Math.ceil(READER_DIRECTION_WINDOW_MS/16)){{ const cb=pending.shift(); cb(); now+=16; framesA++; maxTop=Math.max(maxTop,el.scrollTop); }}
 const heldAtTop = (maxTop===0);
 const momentumDropped = (_smoothFollowVel===0 && _smoothFollowAccel===0);
 const loopStillAlive = pending.length>0 || _smoothFollowRAF!==0;
 // Phase B: direction window expired (reader stopped scrolling up). The chase
 // must resume from rest and glide to the tail.
-now=700;
+now=READER_DIRECTION_WINDOW_MS+100;
 let steps=0;
 while(pending.length && steps<500){{ const cb=pending.shift(); cb(); now+=16; steps++; }}
 const target=el.scrollHeight-el.clientHeight;
@@ -123,7 +123,6 @@ def test_scrollifpinned_bails_repin_during_active_scroll_up():
     let _smoothFollowRAF = null;
     let _readerScrollDir = {reader_dir};
     let _readerScrollDirMs = 0;
-    let READER_DIRECTION_WINDOW_MS = 600;
     let now = 0;
     global.performance = {{ now: () => now }};
     function _messageBottomDistance() {{ return 50; }}
@@ -135,6 +134,7 @@ def test_scrollifpinned_bails_repin_during_active_scroll_up():
     function _smoothFollowBottom(el) {{}}
     function _settleMessageScrollToBottom(force) {{}}
     const document = {{ getElementById: (id) => el }};
+    {_glide_consts()}
     {scrollifpinned}
     scrollIfPinned();
     scrollIfPinned();
@@ -180,10 +180,10 @@ def test_restore_snapshot_preserves_position_during_active_scroll_up():
     let _lastMessageClientHeight = null;
     let _readerScrollDir = {reader_dir};
     let _readerScrollDirMs = 0;
-    let READER_DIRECTION_WINDOW_MS = 600;
     let now = 0;
     global.performance = {{ now: () => now }};
     let _smoothFollowRAF = {1 if chase_active else 0};
+    {_glide_consts()}
     {restore}
     const snap = {{ pinned: true, userUnpinned: false, top: 480, bottom: 20, scrollHeight: 1180 }};
     const ret = _restorePinnedMessageScrollSnapshot(snap);
