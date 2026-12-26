@@ -2129,7 +2129,13 @@ def test_local_agent_stop_cannot_snapshot_between_feed_and_snapshot_input_update
     projection/mirror writes) while a REAL cancel_stream() runs; the Stop must
     block on the producer's lock and then persist the complete reasoning.
     """
+    import traceback
     import api.streaming as streaming
+    from api import config as config_mod
+
+    # Keep this test's own agent out of LRU-eviction side effects on agents
+    # cached by earlier tests in the same process (the shard runs thousands).
+    monkeypatch.setattr(config_mod, "SESSION_AGENT_CACHE_MAX", 10**6)
 
     run_suffix = uuid.uuid4().hex[:8]
     stream_id = "stream_issue8901_midfeed_" + run_suffix
@@ -2258,22 +2264,49 @@ def test_local_agent_stop_cannot_snapshot_between_feed_and_snapshot_input_update
         ), mock.patch("api.config.get_config", return_value={}), mock.patch(
             "api.config._resolve_cli_toolsets", return_value=[]
         ):
-            streaming.STREAMS[stream_id] = fake_queue
-            worker = threading.Thread(
-                target=streaming._run_agent_streaming,
-                kwargs={
-                    "session_id": fake_session.session_id,
-                    "msg_text": "scan",
-                    "model": "gpt-test",
-                    "workspace": "/tmp",
-                    "stream_id": stream_id,
-                },
-                daemon=True,
-            )
+            with config_mod.STREAMS_LOCK:
+                streaming.STREAMS[stream_id] = fake_queue
+                # Production publishes the launch-phase claim with the STREAMS
+                # entry; without it a background orphan reaper (started by
+                # earlier tests in the same process) can reap this stream
+                # before the worker admits itself.
+                config_mod.publish_pre_admission_claim(stream_id, streams_lock_held=True)
+            worker_errors = []
+
+            def _run_worker():
+                try:
+                    streaming._run_agent_streaming(
+                        session_id=fake_session.session_id,
+                        msg_text="scan",
+                        model="gpt-test",
+                        workspace="/tmp",
+                        stream_id=stream_id,
+                    )
+                except BaseException:
+                    worker_errors.append(traceback.format_exc())
+
+            worker = threading.Thread(target=_run_worker, daemon=True)
             worker.start()
-            assert entered.wait(20), (
-                "local worker must reach the reasoning feed's snapshot_tail call"
-            )
+            if not entered.wait(20):
+                _frames = sys._current_frames()
+                _stacks = "".join(
+                    f"--- thread {tid} ---\n" + "".join(traceback.format_stack(frame))
+                    for tid, frame in _frames.items()
+                )
+                _cancel_flag = streaming.CANCEL_FLAGS.get(stream_id)
+                _state = {
+                    "in_streams": stream_id in streaming.STREAMS,
+                    "agent_registered": streaming.AGENT_INSTANCES.get(stream_id) is not None,
+                    "projection_has_key": stream_id in config_mod.STREAM_REASONING_CANCEL_TAIL,
+                    "mirror_has_key": stream_id in config_mod.STREAM_REASONING_TEXT,
+                    "cancel_set": _cancel_flag.is_set() if _cancel_flag is not None else None,
+                    "queue": list(fake_queue.queue),
+                }
+                raise AssertionError(
+                    "local worker must reach the reasoning feed's snapshot_tail "
+                    f"call; state={_state!r}; worker_errors={worker_errors!r}; "
+                    f"stacks={_stacks}"
+                )
 
             stop_started = threading.Event()
             stop_done = threading.Event()
@@ -2301,6 +2334,10 @@ def test_local_agent_stop_cannot_snapshot_between_feed_and_snapshot_input_update
             assert not worker.is_alive(), "local worker must exit after Stop"
     finally:
         streaming.STREAMS.pop(stream_id, None)
+        try:
+            config_mod.PRE_ADMISSION_CLAIMS.pop(stream_id, None)
+        except Exception:
+            pass
         for _registry_name in (
             "CANCEL_FLAGS",
             "STREAM_PARTIAL_TEXT",
