@@ -2589,10 +2589,7 @@ class Session:
                 pass
             raise
         # The value this save actually wrote, not one set on the live object
-        # after the payload was built. Keep cached sessions aligned with the
-        # persisted sidecar so metadata-only cache hits cannot report a stale
-        # pre-save count.
-        self._metadata_message_count = len(guarded_messages or [])
+        # after the payload was built.
         self._reasoning_effort_saved = written_reasoning_effort
         self._share_token_saved = self.share_token
         self._share_created_at_saved = self.share_created_at
@@ -2890,11 +2887,14 @@ class Session:
     ) -> dict:
         active_stream_ids = active_stream_ids if active_stream_ids is not None else set()
         has_pending_user_message = bool(self.pending_user_message)
-        message_count = (
-            self._metadata_message_count
-            if self._metadata_message_count is not None
-            else len(self.messages)
-        )
+        # Full sessions count their live array; only metadata-only stubs use
+        # the sidecar's persisted count.
+        message_count = len(self.messages)
+        if (
+            getattr(self, '_loaded_metadata_only', False)
+            and self._metadata_message_count is not None
+        ):
+            message_count = self._metadata_message_count
         if has_pending_user_message:
             message_count = max(message_count, 1)
         # #quiet-delegation: labels that count "messages" for humans must not

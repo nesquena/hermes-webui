@@ -107,3 +107,14 @@ def test_save_assigns_no_counts_to_the_object(monkeypatch, tmp_path):
     assert fresh._metadata_message_count is None
     fresh.messages.append({"id": "u9", "role": "user", "content": "more", "timestamp": 9.0})
     assert fresh.compact()["message_count"] == 3
+
+
+def test_loaded_session_compact_uses_live_count_after_append(monkeypatch, tmp_path):
+    """A loaded full session must not keep its old sidecar total after append."""
+    models = _seed_session_dir(monkeypatch, tmp_path)
+    models.Session(session_id="f8310loaded", messages=_rows()[:2]).save()
+    loaded = models.Session.load("f8310loaded")
+    assert loaded is not None
+    assert loaded._metadata_message_count == 2
+    loaded.messages.append({"id": "u9", "role": "user", "content": "more", "timestamp": 9.0})
+    assert loaded.compact()["message_count"] == 3

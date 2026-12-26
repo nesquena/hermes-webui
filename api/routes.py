@@ -13874,9 +13874,14 @@ def _metadata_only_message_summary(sid: str, profile: str | None = None, sidecar
     sidecar_count = 0
     sidecar_last_message_at = 0.0
     if sidecar_session:
-        sidecar_count = _numeric_count(getattr(sidecar_session, "_metadata_message_count", None))
-        if sidecar_count <= 0:
-            sidecar_count = _numeric_count(sidecar_session.compact().get("message_count"))
+        if getattr(sidecar_session, "_loaded_metadata_only", False):
+            sidecar_count = _numeric_count(getattr(sidecar_session, "_metadata_message_count", None))
+            if sidecar_count <= 0:
+                sidecar_count = _numeric_count(sidecar_session.compact().get("message_count"))
+        else:
+            sidecar_count = len(sidecar_session.messages or [])
+            if getattr(sidecar_session, "pending_user_message", None):
+                sidecar_count = max(sidecar_count, 1)
         try:
             sidecar_last_message_at = float(getattr(sidecar_session, "updated_at", 0) or 0)
         except (TypeError, ValueError):
