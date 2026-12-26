@@ -477,7 +477,9 @@ shifts (#5513, #5542).
 A claimed CLI/TUI sidecar is a WebUI-owned projection of an origin transcript that
 can continue growing independently. When WebUI truncates that projection — via
 truncate, retry, or undo — the removed origin rows must stay removed while
-genuinely newer origin rows still reach the next turn.
+genuinely newer origin rows still reach the next turn. Only claimed CLI/TUI
+sessions (`is_cli_session=True`) may read the origin or record these markers;
+WebUI-owned cuts must not stamp CLI refresh authority onto their sidecars.
 `truncation_state_db_row_frontier` is the durable authority for that boundary: it
 names the last origin row the pre-cut copy had consumed, derived by matching copy
 rows to the identity-bearing origin in order. A trailing WebUI-owned row does not
@@ -488,9 +490,10 @@ A legacy `truncation_state_db_row_count` is translated into a frontier once and
 the translated value is persisted. Chat-start refresh, explicit CLI import
 refresh, and public-share snapshots for an empty or truncated claimed copy share
 the same marked admission path; none may replace or snapshot the full origin
-transcript. Share reads apply the helper on a session copy and do not mutate the
-live sidecar. Once a frontier exists, identity-less origin rows fail closed
-because a stale count or compressed transcript cannot prove they are new.
+transcript. Share reads read the identity-bearing origin once, apply the helper
+on a session copy, and do not mutate the live sidecar. Once a frontier exists,
+identity-less origin rows fail closed because a stale count or compressed
+transcript cannot prove they are new.
 Without any frontier, the explicit legacy count remains the compatibility
 fallback. Every refresh must be idempotent: removed rows never reappear, and each
 newly admitted origin row appears exactly once.

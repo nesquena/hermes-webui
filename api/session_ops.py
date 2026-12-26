@@ -1253,7 +1253,8 @@ def truncate_session_at_keep(session, keep: int) -> tuple[int, int]:
         )
     session.truncation_watermark = _truncation_watermark_for(session.messages)
     session.truncation_boundary = session.truncation_watermark
-    _record_cli_truncation_boundary(session, full_messages)
+    if getattr(session, "is_cli_session", False):
+        _record_cli_truncation_boundary(session, full_messages)
     # Gateway delegation results delivered before this point are cleared away with the transcript.
     session.delegation_cutoff_ts = time.time()
     return old_msg_count, old_ctx_count

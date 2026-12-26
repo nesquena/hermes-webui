@@ -195,6 +195,38 @@ def test_empty_origin_does_not_invoke_count_fallback(tmp_path, monkeypatch):
     assert session.truncation_state_db_row_count == 0
 
 
+def test_non_cli_truncate_does_not_record_cli_markers(tmp_path, monkeypatch):
+    """WebUI-owned cuts must not read state.db or save CLI refresh markers."""
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, "webui-truncate-9369")
+    session.is_cli_session = False
+    session.source_tag = None
+    session.raw_source = None
+    session.session_source = "webui"
+    session.messages = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "reply first"},
+        {"role": "user", "content": "second"},
+    ]
+
+    def _unexpected_origin_read(*_args, **_kwargs):
+        raise AssertionError("non-CLI truncation must not read the CLI origin")
+
+    monkeypatch.setattr(
+        "api.session_ops._state_db_rows_for_session",
+        _unexpected_origin_read,
+    )
+    monkeypatch.setattr(
+        "api.session_ops._state_db_row_count_for_session",
+        _unexpected_origin_read,
+    )
+
+    _truncate(session, 1)
+
+    assert _contents(session.messages) == ["first"]
+    assert session.truncation_state_db_row_count is None
+    assert session.truncation_state_db_row_frontier is None
+
+
 def test_truncation_records_state_db_row_frontier(tmp_path, monkeypatch):
     """#9369: truncate_session_at_keep records the durable state.db row id the
     retained copy had reached — the frontier that decides which origin rows
