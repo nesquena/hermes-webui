@@ -239,6 +239,32 @@ def test_show_steer_indicator_uses_passed_identity():
     assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId})" in leftover, "leftover handler must pass the payload identity"
 
 
+def test_acceptance_steer_uses_originating_identity():
+    """An acceptance event for chat A must not create an entry in visible chat B."""
+    msgs = (REPO / "static" / "messages.js").read_text(encoding="utf-8")
+    start = msgs.index("if(_phase==='acceptance'){")
+    end = msgs.index("// phase==='drain'", start)
+    acceptance = msgs[start:end]
+    ops = f"""
+    S.session.session_id='B';
+    function runAcceptance(){{
+      const d={{phase:'acceptance'}};
+      const txt='Steer A';
+      const sid='A';
+      const streamId='stream-A';
+      const _phase=d.phase||'drain';
+      {acceptance}
+    }}
+    runAcceptance();
+    _result=window._steerPending[0];
+    """
+    m = _run_node(_steer_harness(ops))
+    entry = m["result"]
+    assert entry["sessionId"] == "A", entry
+    assert entry["streamId"] == "stream-A", entry
+    assert entry["delivered"] is True, entry
+
+
 def test_done_snapshot_captured_before_inline_box_removal():
     """The done handler must capture _doneLiveScrollSnapshot BEFORE removing
     .steer-inline-box rows — removing a box above an unpinned reader's

@@ -8141,8 +8141,8 @@ function _snapToTailIfPinned(snapshot){
           // of the pending area — ensure it is visible in the pending box, then
           // stop here. The drain-time emission (phase='drain') promotes it later.
           try{
-            if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt);
-            if(typeof _markSteerDelivered==='function') _markSteerDelivered(txt);
+            if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId});
+            if(typeof _markSteerDelivered==='function') _markSteerDelivered(txt,sid);
           }catch(_){}
           return;
         }

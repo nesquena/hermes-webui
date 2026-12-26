@@ -604,8 +604,8 @@ def test_steer_choreography_acceptance_vs_drain_phase():
     assert "_phase==='acceptance'" in msgs, \
         "handler must branch on the acceptance phase"
     # On acceptance: mark delivered in the pending box, no stream promotion.
-    assert "_markSteerDelivered(txt)" in msgs, \
-        "acceptance must mark the steer delivered in the pending box"
+    assert "_markSteerDelivered(txt,sid)" in msgs, \
+        "acceptance must mark the originating session's steer delivered in the pending box"
     # The acceptance branch returns before the stream promotion (S.messages push),
     # so an accepted steer is NOT pushed into the stream.
     acc_idx = msgs.index("_phase==='acceptance'")
