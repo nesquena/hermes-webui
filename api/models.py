@@ -2589,7 +2589,10 @@ class Session:
                 pass
             raise
         # The value this save actually wrote, not one set on the live object
-        # after the payload was built.
+        # after the payload was built. Keep cached sessions aligned with the
+        # persisted sidecar so metadata-only cache hits cannot report a stale
+        # pre-save count.
+        self._metadata_message_count = len(guarded_messages or [])
         self._reasoning_effort_saved = written_reasoning_effort
         self._share_token_saved = self.share_token
         self._share_created_at_saved = self.share_created_at
