@@ -1209,7 +1209,11 @@ _STREAM_ENV_KEYWORDS = (
     "apikey",
     "token",
     "secret",
-    "PASSWORD",
+    # Lower-case: both consumers compare against ``text.lower()``
+    # (_might_contain_sensitive_text and _stream_env_key_prefix_tail);
+    # an upper-case literal matched nothing there and let PASSWORDS=… stream
+    # raw (including at flush, where the redactor runs _redact_text).
+    "password",
     "passwd",
     "credential",
     "auth",
@@ -1366,7 +1370,7 @@ _STREAM_MARKER_PREFIXES = tuple(
 _STREAM_ENV_NAME_RUN_RE = _re.compile(r"[A-Z0-9_]{1,50}$")
 
 
-def _stream_secret_starts(text: str) -> tuple[list[int], set[int]]:
+def _stream_secret_starts(text: str) -> tuple[list[int], set[int], bool]:
     """Positions in *text* where a redactable secret could start.
 
     A conservative superset of the real secret starts: a false positive only
@@ -1377,8 +1381,10 @@ def _stream_secret_starts(text: str) -> tuple[list[int], set[int]]:
     the agent policy's _PREFIX_RE / _PREFIX_SUBSTRINGS, which include any
     pattern a plugin registered at runtime.
 
-    Returns ``(starts, pem_starts)``; *pem_starts* is the subset opening a
-    multi-kilobyte PEM block, which pins the cut for longer.
+    Returns ``(starts, pem_starts, policy_complete)``; *pem_starts* is the
+    subset opening a multi-kilobyte PEM block, which pins the cut for longer.
+    When the policy cannot be read or applied, *policy_complete* is False and
+    the caller must hold the buffer rather than assume no plugin secret starts.
     """
     starts: list[int] = []
     pem: set[int] = set()
@@ -1407,23 +1413,37 @@ def _stream_secret_starts(text: str) -> tuple[list[int], set[int]]:
         idx = lower.find("-----begin", idx + 1)
     try:
         policy = _current_redaction_policy()
-    except Exception:  # pragma: no cover - policy read must never break streaming
-        policy = None
-    if policy is not None:
         prefix_re = policy[2]
         if prefix_re is not None:
-            try:
-                starts.extend(m.start() for m in prefix_re.finditer(text))
-            except Exception:  # pragma: no cover - defensive: odd agent regex
-                pass
+            starts.extend(m.start() for m in prefix_re.finditer(text))
         for substring in policy[3] or ():
+            if not isinstance(substring, str):
+                return starts, pem, False
             if not substring:
                 continue
             idx = text.find(substring)
             while idx != -1:
                 starts.append(idx)
                 idx = text.find(substring, idx + 1)
-    return starts, pem
+    except Exception:
+        # Plugin prefixes are the only starts for runtime-registered secrets.
+        # If any part of that policy is unavailable, releasing text would be a
+        # fail-open leak; the next healthy feed can still redact the held buffer.
+        return starts, pem, False
+    return starts, pem, True
+
+
+_STREAM_POLICY_UNAVAILABLE_TEXT = "[REDACTED: policy unavailable]"
+
+
+def _redact_stream_tail(text: str) -> str:
+    """Redact a terminal tail, replacing it when safety cannot be established."""
+    if not text:
+        return text
+    try:
+        return _redact_text(text, _enabled=True)
+    except Exception:
+        return _STREAM_POLICY_UNAVAILABLE_TEXT
 
 
 class StreamDeltaRedactor:
@@ -1530,7 +1550,11 @@ class StreamDeltaRedactor:
         ordinary text after the mask inside the same buffer.
         """
         segment = buf[start:]
-        masked = _redact_text(segment, _enabled=True)
+        try:
+            masked = _redact_text(segment, _enabled=True)
+        except Exception:
+            # Safety cannot be established at the window edge; keep the pin.
+            return True
         if masked == segment:
             return False  # nothing masked here: the start never became a secret
         # The fallback mask KEEPS the last four characters visible, so "the
@@ -1563,7 +1587,12 @@ class StreamDeltaRedactor:
         if not isinstance(delta, str) or not delta:
             return ""
         buf = self._tail + delta
-        starts, pem = _stream_secret_starts(buf)
+        starts, pem, policy_complete = _stream_secret_starts(buf)
+        if not policy_complete:
+            # Runtime plugin prefixes are unknown. Hold rather than release a
+            # split secret; a later healthy feed scans this whole buffer again.
+            self._tail = buf
+            return ""
         # A marker already present in the buffer is redacted in full, so the
         # buffer can be cut right before it. A marker that has only partially
         # arrived lives at the very end and is held by the prefix tail below.
@@ -1599,7 +1628,13 @@ class StreamDeltaRedactor:
         if cut <= 0:
             self._tail = buf
             return ""
-        emitted = _redact_text(buf[:cut], _enabled=True)
+        try:
+            emitted = _redact_text(buf[:cut], _enabled=True)
+        except Exception:
+            # The policy changed after the start scan. Keep the complete buffer
+            # for the next healthy feed instead of surfacing a mid-stream error.
+            self._tail = buf
+            return ""
         self._tail = buf[cut:]
         return emitted
 
@@ -1608,7 +1643,7 @@ class StreamDeltaRedactor:
         tail, self._tail = self._tail, ""
         if not self._enabled or not tail:
             return tail
-        return _redact_text(tail, _enabled=True)
+        return _redact_stream_tail(tail)
 
     def snapshot_tail(self) -> str:
         """Return the redacted held tail without releasing it.
@@ -1620,7 +1655,7 @@ class StreamDeltaRedactor:
         """
         if not self._enabled or not self._tail:
             return self._tail
-        return _redact_text(self._tail, _enabled=True)
+        return _redact_stream_tail(self._tail)
 
 
 def flush_stream_delta_tail(delta_redactor, put) -> bool:

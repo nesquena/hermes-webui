@@ -303,6 +303,12 @@ boundaries. Reasoning tails flush at real tool and terminal boundaries;
 `reasoning.available` continues the same prose and must not flush between
 consecutive reasoning frames.
 
+If the runtime redaction policy cannot be read or applied, the redactor holds
+text instead of assuming no plugin-registered secret can start there. A later
+healthy delta rescans the complete held buffer. If the policy is still
+unavailable at a terminal flush or Stop projection, the held text is replaced
+with `[REDACTED: policy unavailable]` rather than emitted or persisted raw.
+
 `STREAM_REASONING_CANCEL_TAIL` is the Stop snapshot's authoritative projection
 of reasoning text already received but not yet safe to publish. The streaming
 worker initializes it with the other stream-owned registries, every reasoning

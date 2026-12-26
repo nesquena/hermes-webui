@@ -44,6 +44,7 @@ Contract verified here:
      deltas is held at the seam exactly like the token path.
 """
 import queue
+import re
 import sys
 import threading
 import types
@@ -347,7 +348,7 @@ def real_registry():
 
 
 def test_real_agent_plugin_pattern_split_across_deltas_is_redacted(real_registry):
-    token = "nvapi" + "-" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v2W3x4Y5z6A7b8C9d0"
+    token = "nvapi" + "-" + ("A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v2W3x4Y5z6A7b8C9d0")
     pattern = r"nvapi-[A-Za-z0-9]{60}"
     assert real_registry.register_redaction_patterns([pattern], source="plugin:test-8901") == 1
 
@@ -356,6 +357,102 @@ def test_real_agent_plugin_pattern_split_across_deltas_is_redacted(real_registry
     assert token not in out, "a plugin-shaped secret split across deltas must be masked"
     assert "plugin key: " in out
     assert " done" in out
+
+
+# ── Policy failures must not release an unknown plugin secret ───────────────
+
+
+def _fake_plugin_policy(token, *, prefix_re=None, substrings=None):
+    """A deterministic runtime policy whose redactor masks *token*."""
+    def fake_redact(text):
+        return text.replace(token, "***")
+
+    if prefix_re is None:
+        prefix_re = re.compile(re.escape(token))
+    if substrings is None:
+        substrings = (token[:6],)
+    return (fake_redact, lambda _name: None, prefix_re, substrings, True)
+
+
+@pytest.mark.parametrize("channel", ["token", "reasoning"])
+def test_transient_policy_failure_holds_split_plugin_secret(monkeypatch, channel):
+    """A failed start scan delays text; the recovered scan still masks it."""
+    token = "nvapi" + "-" + ("Ab3xY9" * 10)[:60]
+    state = _fake_plugin_policy(token)
+    calls = {"count": 0}
+
+    def transient_policy():
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("simulated transient policy read failure")
+        return state
+
+    monkeypatch.setattr(helpers, "_current_redaction_policy", transient_policy)
+    deltas = ["key: " + token[:9], token[9:34], token[34:] + " done"]
+    if channel == "token":
+        red = _redactor()
+        parts = [red.feed(delta) for delta in deltas]
+        parts.append(red.flush())
+    else:
+        from api import config as config_mod
+
+        stream_id = "issue8901_policy_" + uuid.uuid4().hex[:8]
+        with config_mod.STREAMS_LOCK:
+            config_mod.STREAM_REASONING_TEXT[stream_id] = ""
+            config_mod.STREAM_REASONING_CANCEL_TAIL[stream_id] = ""
+        try:
+            red = _redactor()
+            parts = [
+                helpers.feed_stream_reasoning(stream_id, red, delta)
+                for delta in deltas
+            ]
+            parts.append(helpers.release_stream_reasoning_tail(stream_id, red))
+        finally:
+            with config_mod.STREAMS_LOCK:
+                config_mod.STREAM_REASONING_TEXT.pop(stream_id, None)
+                config_mod.STREAM_REASONING_CANCEL_TAIL.pop(stream_id, None)
+
+    out = "".join(parts)
+    assert token not in out, f"the {channel} stream reassembled the plugin secret: {out!r}"
+    assert "key: " in out and " done" in out
+
+
+def test_persistent_policy_failure_marks_the_terminal_tail(monkeypatch):
+    """An unavailable policy must neither leak raw text nor break the stream."""
+    token = "nvapi" + "-" + ("Ab3xY9" * 10)[:60]
+
+    def broken_policy():
+        raise RuntimeError("simulated persistent policy read failure")
+
+    monkeypatch.setattr(helpers, "_current_redaction_policy", broken_policy)
+    red = _redactor()
+    assert red.feed(token) == ""
+    assert red.flush() == helpers._STREAM_POLICY_UNAVAILABLE_TEXT
+    assert red._tail == ""
+
+
+def test_prefix_matcher_failure_without_substrings_fails_closed(monkeypatch):
+    """A broken prefix regex cannot vouch for an empty substring fallback."""
+    token = "nvapi" + "-" + ("Ab3xY9" * 10)[:60]
+
+    class BrokenPrefix:
+        def finditer(self, _text):
+            raise RuntimeError("simulated prefix matcher failure")
+
+    state = _fake_plugin_policy(token, prefix_re=BrokenPrefix(), substrings=())
+    monkeypatch.setattr(helpers, "_current_redaction_policy", lambda: state)
+    out = _stream(["key: " + token[:9], token[9:34], token[34:] + " done"])
+    assert token not in out, f"the broken prefix policy leaked the secret: {out!r}"
+
+
+def test_non_string_policy_substring_fails_closed(monkeypatch):
+    """Malformed policy data delays release instead of raising out of feed()."""
+    token = "nvapi" + "-" + ("Ab3xY9" * 10)[:60]
+    state = _fake_plugin_policy(token, substrings=(token[:6].encode("ascii"),))
+    monkeypatch.setattr(helpers, "_current_redaction_policy", lambda: state)
+    red = _redactor()
+    assert red.feed("key: " + token[:9]) == ""
+    assert token not in red.flush()
 
 
 # ── Terminal-error frames must release the held delta tail ────────────────
@@ -1789,6 +1886,8 @@ def test_every_split_of_the_authorization_header_stays_masked(fallback_only, hea
     [
         "OPENAI_API_KEY",
         "DB_PASSWORD",
+        "PASSWORDS",
+        "DB_PASSWORDS",
         "MY_TOKEN",
         "SERVICE_CREDENTIAL",
     ],
@@ -1812,6 +1911,16 @@ def test_every_split_of_an_env_key_name_keeps_the_value_pinned(fallback_only, na
         assert _PLAIN_TOKEN_VALUE[-40:] not in out, (
             f"split at {cut} leaked the value's tail behind {name}: {out!r}"
         )
+
+
+@pytest.mark.parametrize("name", ["PASSWORDS", "DB_PASSWORDS"])
+def test_plural_password_key_names_mask_a_whole_delta(fallback_only, name):
+    """The prefilter must flag plural PASSWORD keys before the tail is flushed."""
+    out = _stream([name + "=" + _PLAIN_TOKEN_VALUE])
+    assert _PLAIN_TOKEN_VALUE not in out, (
+        f"a whole delta leaked the value behind {name}: {out!r}"
+    )
+    assert name + "=" in out
 
 
 @pytest.mark.parametrize(

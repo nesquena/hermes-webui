@@ -13518,13 +13518,14 @@ def _snapshot_and_append_partial_on_error(
     _snap_reasoning = None
     _snap_tool_calls = None
 
-    # The streaming thread mirrors these three buffers lock-free (GIL-atomic; see
-    # the STREAMS_LOCK contract note at on_token in the streaming loop). We take
-    # STREAMS_LOCK here to read atomically w.r.t. the worker's cleanup `finally`
-    # (which pops all three under STREAMS_LOCK) — NOT w.r.t. the writer, which
-    # holds no lock, so the three reads may still reflect slightly different
-    # points in time. That is acceptable: each individual read is complete (never
-    # torn) and a slightly-stale partial is reconciled by later journal/SSE events.
+    # Visible partial text and live tool calls are mirrored lock-free (GIL-atomic;
+    # see the STREAMS_LOCK contract note at on_token in the streaming loop). The
+    # reasoning mirror is updated under STREAMS_LOCK by feed_stream_reasoning().
+    # We take STREAMS_LOCK here to read reasoning atomically with its producer and
+    # to read all three buffers atomically w.r.t. the worker's cleanup `finally`
+    # (which pops them under STREAMS_LOCK). Partial text and tool calls may still
+    # reflect slightly different points in time, but each individual read is
+    # complete and a slightly-stale partial is reconciled by later journal/SSE events.
     with streams_lock:
         _snap_partial_text = partial_texts.get(stream_id, '')
         if not _snap_partial_text:
@@ -15852,26 +15853,22 @@ def _run_agent_streaming(
                 _token_sent = True
                 # Accumulate partial text so cancel_stream() can persist it (#893).
                 #
-                # STREAMS_LOCK contract for the three STREAM_* buffers (partial text,
-                # reasoning, live tool calls): the per-token hot path below mirrors
-                # into them WITHOUT holding STREAMS_LOCK, while snapshot readers hold
-                # STREAMS_LOCK (_snapshot_and_append_partial_on_error / cancel_stream).
-                # This is deliberate and safe for two reasons, NOT because `+=` is one
+                # STREAMS_LOCK contract: visible partial text and live tool calls
+                # are mirrored WITHOUT holding STREAMS_LOCK, while snapshot readers
+                # hold it (_snapshot_and_append_partial_on_error / cancel_stream).
+                # This is deliberate for those two buffers, NOT because `+=` is one
                 # bytecode (it is not — `d[k] += s` compiles to load/add/STORE_SUBSCR):
-                #  1. Single writer: only this streaming thread ever writes a given
-                #     stream_id's buffers, so there is no writer/writer race to tear.
-                #  2. Reader/writer atomicity under the GIL: `+=` builds a complete new
-                #     immutable str, then the final STORE_SUBSCR that binds it into the
-                #     dict is a single atomic bytecode; a concurrent reader's dict.get
-                #     therefore returns either the old or the new *complete* string
-                #     object (strings are immutable — never a half-built one). Same for
-                #     the atomic list.append / single-key dict writes on the other two.
-                # So a reader sees a complete-but-possibly-stale value, never a torn one.
-                # The snapshot is a best-effort partial that later journal/SSE events
-                # reconcile, so exact-latest is not required. Taking STREAMS_LOCK per
-                # token would add real contention against readers copying large buffers
-                # and would entangle the documented LOCK -> STREAMS_LOCK ordering — not
-                # worth it for a recoverable staleness window.
+                #  1. Single writer: only this streaming thread writes a given
+                #     stream_id's partial-text/tool buffers, so no writer/writer race.
+                #  2. The final STORE_SUBSCR / list.append / single-key dict write is
+                #     atomic under the GIL, so a reader sees a complete old or new
+                #     value, never a torn one. A slightly stale partial is reconciled
+                #     by later journal/SSE events.
+                # Reasoning is different: _feed_reasoning() advances its redactor,
+                # held-tail projection and STREAM_REASONING_TEXT mirror inside ONE
+                # STREAMS_LOCK section, the same lock cancel_stream() snapshots under.
+                # Stop therefore cannot observe a mirror/projection pair from two
+                # different moments and persist truncated reasoning.
                 if stream_id in STREAM_PARTIAL_TEXT:
                     STREAM_PARTIAL_TEXT[stream_id] += str(text)
                 # #8901: redact the delta before it reaches SSE or the run
