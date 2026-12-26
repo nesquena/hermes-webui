@@ -1,5 +1,11 @@
 # Kanban board status flow
 
+Task detail (`GET /api/kanban/tasks/<id>`) includes an `attachments` array with
+each file's ID, task ID, filename and size in bytes. Download a file with
+`GET /api/kanban/attachments/<id>`. Pass the same `?board=<slug>` to both
+requests because different boards can reuse an attachment ID. Agent versions
+without attachment support return an empty list.
+
 The Kanban panel (`static/panels.js`) is a view over the Hermes Agent's
 `hermes_cli.kanban_db`; `api/kanban_bridge.py` handles WebUI task writes.
 Structured transitions use the Agent's own verbs; the claim-aware direct

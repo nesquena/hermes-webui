@@ -493,6 +493,37 @@ def test_kanban_task_detail_payload_exposes_comments_events_links_and_runs(monke
     assert isinstance(data["events"], list)
     assert isinstance(data["links"], dict)
     assert isinstance(data["runs"], list)
+    assert data["attachments"] == []  # older Agent versions without attachment support
+
+
+def test_attachment_metadata_and_download_use_the_selected_board(monkeypatch, tmp_path):
+    import io
+    from unittest.mock import Mock
+
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+    kb.create_board("reports")
+    root = tmp_path / "reports"
+    root.mkdir()
+    blob = root / "report"
+    blob.write_bytes(b"report data")
+    attachment = SimpleNamespace(id=2, task_id="t_1", filename="report.pdf",
+                                 stored_path=str(blob), size=11)
+    monkeypatch.setattr(kb, "list_attachments", lambda conn, task_id: [attachment], raising=False)
+    monkeypatch.setattr(kb, "get_attachment", lambda conn, aid: attachment if aid == 2 else None, raising=False)
+    monkeypatch.setattr(kb, "attachments_root", lambda board: tmp_path / board, raising=False)
+    assert bridge._task_detail_payload("t_1", board="reports")["attachments"] == [
+        {"id": 2, "task_id": "t_1", "filename": "report.pdf", "size": 11}
+    ]
+    h = Mock(headers={}, wfile=io.BytesIO(), _raw_api_path=None)
+    path = "/api/kanban/attachments/2"
+    assert bridge.handle_kanban_get(h, _parsed(path, "board=reports")) is True
+    h.send_response.assert_called_once_with(200)
+    assert h.wfile.getvalue() == b"report data"
+    h.send_header.assert_any_call("Content-Type", "application/pdf")
+    other = Mock(headers={}, wfile=io.BytesIO(), _raw_api_path=None)
+    bridge.handle_kanban_get(other, _parsed(path, "board=default"))
+    assert other.send_response.call_args.args[0] == 404
 
 
 
