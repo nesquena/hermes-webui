@@ -13,21 +13,21 @@
   </script>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>AI models for Hermes WebUI: November 2026 guide</title>
-<meta name="description" content="Choose a model for Hermes WebUI: current API models and prices, practical coding and writing guidance, local model setup, and provider connection steps. Checked November 2026.">
+  <title>AI models for Hermes WebUI: practical model guide</title>
+<meta name="description" content="Choose a model for Hermes WebUI: current API models and prices, practical coding and writing guidance, local model setup, and provider connection steps.">
 <link rel="canonical" href="https://get-hermes.ai/models/">
 <meta property="og:url" content="https://get-hermes.ai/models/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Hermes WebUI">
-<meta property="og:title" content="AI models for Hermes WebUI: November 2026 guide">
-<meta property="og:description" content="Choose a model for Hermes WebUI: current API models and prices, practical coding and writing guidance, local model setup, and provider connection steps. Checked November 2026.">
+<meta property="og:title" content="AI models for Hermes WebUI: practical model guide">
+<meta property="og:description" content="Choose a model for Hermes WebUI: current API models and prices, practical coding and writing guidance, local model setup, and provider connection steps.">
 <meta property="og:image" content="https://get-hermes.ai/images/hermes-social.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Hermes WebUI community interface with a chat, session list and workspace files">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="AI models for Hermes WebUI: November 2026 guide">
-<meta name="twitter:description" content="Choose a model for Hermes WebUI: current API models and prices, practical coding and writing guidance, local model setup, and provider connection steps. Checked November 2026.">
+<meta name="twitter:title" content="AI models for Hermes WebUI: practical model guide">
+<meta name="twitter:description" content="Choose a model for Hermes WebUI: current API models and prices, practical coding and writing guidance, local model setup, and provider connection steps.">
 <meta name="twitter:image" content="https://get-hermes.ai/images/hermes-social.png">
 <meta name="twitter:image:alt" content="Hermes WebUI community interface with a chat, session list and workspace files">
 <link rel="stylesheet" href="/chrome.css"><link rel="stylesheet" href="/site.css"><script src="/site.js"></script><link rel="stylesheet" href="/models/models.css">
@@ -47,9 +47,9 @@
 </div></div></header>
 <main id="main" class="model-guide">
   <header class="mg-hero">
-    <p class="mg-eyebrow">Model guide · November 2026</p>
+    <p class="mg-eyebrow">Model guide · selected API models</p>
     <h1>Choose the right model for your agent</h1>
-    <p class="mg-lead">Hermes works with any model. Start with a good everyday one, pay more for the hard jobs, and run one locally when you want it on your own machine.</p>
+    <p class="mg-lead">Choose a model your provider and Hermes setup support. Start with a good everyday one, pay more for the hard jobs, and run one locally when you want it on your own machine.</p>
     <p class="mg-meta"><a href="#sources">Sources</a></p>
   </header>
 
@@ -60,8 +60,8 @@
   <section id="overall" class="mg-section" aria-labelledby="start-title">
     <h2 id="start-title">A good starting point</h2>
     <dl class="mg-decisions">
-      <div><dt>Everyday work</dt><dd><strong>Claude Sonnet 5.5</strong> or <strong>GPT-6.1 Sol</strong>. Try both on a few of your own tasks.</dd></div>
-      <div><dt>Hard problems</dt><dd><strong>Claude Opus 5.5</strong>, <strong>Claude Fable 5.2</strong> or <strong>GPT-6 Astra</strong> for difficult coding and reasoning.</dd></div>
+      <div><dt>Everyday work</dt><dd><strong>Claude Sonnet 5.6</strong> or <strong>GPT-6.2 Sol</strong>. Try both on a few of your own tasks.</dd></div>
+      <div><dt>Hard problems</dt><dd><strong>Claude Opus 5.6</strong>, <strong>Claude Fable 5.2</strong> or <strong>GPT-6.3 Astra</strong> for difficult coding and reasoning.</dd></div>
       <div><dt>Small, frequent jobs</dt><dd><strong>GPT-6 Luna</strong> for cheap extraction, sorting and routine text.</dd></div>
     </dl>
   </section>
@@ -71,22 +71,24 @@
     <p>Standard API prices in US dollars per million tokens, input / output.</p>
     <div class="mg-table-scroll" role="region" aria-label="Model prices table; scroll horizontally on smaller screens" tabindex="0">
       <table>
-        <caption>Selected current models · checked November 14, 2026</caption>
+        <caption>Selected models · review dates below</caption>
         <thead><tr><th scope="col">Model &amp; direct API ID</th><th scope="col">Input / output</th><th scope="col">Good for</th></tr></thead>
         <tbody>
-          <tr><th scope="row"><a href="https://platform.claude.com/docs/en/models/overview">Claude Sonnet 5.5</a><code>claude-sonnet-5-5</code></th><td>$2 / $10</td><td>Everyday speed and capability</td></tr>
-          <tr><th scope="row"><a href="https://platform.claude.com/docs/en/models/overview">Claude Opus 5.5</a><code>claude-opus-5-5</code></th><td>$4 / $20</td><td>Long-running coding and knowledge work</td></tr>
+          <tr><th scope="row"><a href="https://platform.claude.com/docs/en/models/overview">Claude Sonnet 5.6</a><code>claude-sonnet-5-6</code></th><td>$2 / $10</td><td>Everyday speed and capability</td></tr>
+          <tr><th scope="row"><a href="https://platform.claude.com/docs/en/models/overview">Claude Opus 5.6</a><code>claude-opus-5-6</code></th><td>$4 / $20</td><td>Long-running coding and knowledge work</td></tr>
           <tr><th scope="row"><a href="https://platform.claude.com/docs/en/models/overview">Claude Fable 5.2</a><code>claude-fable-5-2</code></th><td>$8 / $40</td><td>Demanding reasoning and long tasks</td></tr>
-          <tr><th scope="row"><a href="https://developers.openai.com/api/docs/models">GPT-6.1 Sol</a><code>gpt-6.1-sol</code></th><td>$2 / $10</td><td>General work at a moderate price</td></tr>
+          <tr><th scope="row"><a href="https://developers.openai.com/api/docs/models">GPT-6.2 Sol</a><code>gpt-6.2-sol</code></th><td>$2 / $10</td><td>General work at a moderate price</td></tr>
           <tr><th scope="row"><a href="https://developers.openai.com/api/docs/models">GPT-6.1 Terra</a><code>gpt-6.1-terra</code></th><td>$1 / $5</td><td>Visual reasoning and writing</td></tr>
-          <tr><th scope="row"><a href="https://developers.openai.com/api/docs/models">GPT-6 Astra</a><code>gpt-6-astra</code></th><td>$10 / $50</td><td>Demanding coding and reasoning</td></tr>
+          <tr><th scope="row"><a href="https://developers.openai.com/api/docs/models">GPT-6.3 Astra</a><code>gpt-6.3-astra</code></th><td>$8 / $40</td><td>Demanding coding and reasoning</td></tr>
           <tr><th scope="row"><a href="https://developers.openai.com/api/docs/models">GPT-6 Luna</a><code>gpt-6-luna</code></th><td>$0.10 / $0.50</td><td>Focused, high-volume tasks</td></tr>
           <tr><th scope="row"><a href="https://aistudio.google.com/docs/models">Gemini 4 Hydrogen</a><code>gemini-4-hydrogen</code></th><td>$1.50 / $7.50</td><td>Everyday multimodal work</td></tr>
-          <tr><th scope="row"><a href="https://aistudio.google.com/docs/models">Gemini 4 Argon</a><code>gemini-4-argon</code></th><td>$2 / $10<span class="mg-small">$4 / $20 from Dec 1, 2026</span></td><td>Efficient frontier reasoning</td></tr>
-          <tr><th scope="row"><a href="https://aistudio.google.com/docs/models">Gemini 4 Carbon</a><code>gemini-4-carbon</code></th><td>$2 / $10<span class="mg-small">$4 / $20 from Dec 1, 2026</span></td><td>Complex multimodal and reasoning work</td></tr>
+          <tr><th scope="row"><a href="https://aistudio.google.com/docs/models">Gemini 4 Argon (deprecated)</a><code>gemini-4-argon</code></th><td>$4 / $20</td><td>Existing projects only. Migrate to Carbon.</td></tr>
+          <tr><th scope="row"><a href="https://aistudio.google.com/docs/models">Gemini 4 Carbon</a><code>gemini-4-carbon</code></th><td>$4 / $20</td><td>Complex multimodal and reasoning work</td></tr>
         </tbody>
       </table>
     </div>
+    <p class="mg-note">We checked the ten model names, direct API IDs and standard token prices on December 25, 2026. The OpenAI rows show Short rates. For all four GPT models, a request above 272,000 input tokens, including cached input, uses Long rates for the entire input and output. Caching, faster modes and tools can change the bill. We last reviewed local hardware and WebUI setup on November 14, 2026.</p>
+    <p class="mg-note">Gemini 4 Argon is deprecated. Since December 15, 2026, Google routes existing projects’ <code>gemini-4-argon</code> requests to Gemini 4 Carbon at Carbon’s rates. New projects cannot call Argon, and AI Studio no longer lists it. Use <code>gemini-4-carbon</code> for new configurations.</p>
     <p class="mg-note">OpenRouter, Bedrock and custom endpoints use their own model names. Pick from the model list in Hermes WebUI, then run a quick task to check it works.</p>
   </section>
 
@@ -96,7 +98,7 @@
     <div id="writing" class="mg-task"><h3>Writing and editing</h3><p>Give each model the same brief and a style sample. Keep the one that leaves you the least editing.</p></div>
     <div id="search" class="mg-task"><h3>Research and current information</h3><p>Turn on search or browser tools and ask for sources. A model only knows what it was trained on.</p></div>
     <div id="reasoning" class="mg-task"><h3>Reasoning and background jobs</h3><p>Spend on reasoning for planning, debugging and hard analysis. Use a faster model for summaries, titles and extraction.</p></div>
-    <p class="mg-note"><strong>Compare cost per finished task.</strong> One million input tokens plus 100,000 output tokens at $2 / $10 costs $3. An agent run makes many calls, so the token rate alone won't tell you the bill.</p>
+    <p class="mg-note"><strong>Compare cost per finished task.</strong> Ten calls with 100,000 input tokens and 10,000 output tokens each cost $3 in total at $2 / $10 per million tokens. An agent run makes many calls, so the token rate alone won't tell you the bill.</p>
   </section>
 
   <section id="local" class="mg-section" aria-labelledby="local-title">
