@@ -1876,6 +1876,8 @@ const LOCALES = {
     yolo_disabled: 'YOLO mode OFF',
     yolo_pill_label: 'YOLO',
     yolo_pill_title_active: 'YOLO mode active — click to disable',
+    yolo_in_progress: 'A /yolo change is still in progress; run /yolo again when it finishes',
+    yolo_changed_retry: 'YOLO changed in the meantime; nothing was toggled. Run /yolo again.',
     approval_skip_all: 'Skip all this session',
     approval_skip_all_title: 'Skip all approval prompts for this session',
     // composer action tooltips
@@ -3794,6 +3796,8 @@ const LOCALES = {
     yolo_disabled: 'Modalità YOLO OFF',
     yolo_pill_label: 'YOLO',
     yolo_pill_title_active: 'Modalità YOLO attiva — clicca per disabilitare',
+    yolo_in_progress: 'Una modifica /yolo è ancora in corso; esegui di nuovo /yolo quando termina',
+    yolo_changed_retry: 'YOLO è cambiato nel frattempo; non è stato attivato né disattivato nulla. Esegui di nuovo /yolo.',
     approval_skip_all: 'Salta tutto questa sessione',
     approval_skip_all_title: 'Salta tutte le richieste di approvazione per questa sessione',
     // composer action tooltips
@@ -5730,6 +5734,8 @@ const LOCALES = {
     yolo_disabled: 'YOLO モード OFF',
     yolo_pill_label: 'YOLO',
     yolo_pill_title_active: 'YOLO モード有効 — クリックで無効化',
+    yolo_in_progress: '/yolo の変更がまだ処理中です。完了してから /yolo を再実行してください',
+    yolo_changed_retry: 'その間に YOLO が変更されたため、何も切り替えていません。/yolo を再実行してください。',
     approval_skip_all: 'このセッションはすべてスキップ',
     approval_skip_all_title: 'このセッションのすべての承認プロンプトをスキップ',
     // composer action tooltips
@@ -7538,6 +7544,8 @@ const LOCALES = {
     yolo_disabled: 'YOLO режим ВЫКЛ',
     yolo_pill_label: 'YOLO',
     yolo_pill_title_active: 'YOLO режим активен — нажмите для отключения',
+    yolo_in_progress: 'Изменение /yolo ещё выполняется; запустите /yolo снова, когда оно завершится',
+    yolo_changed_retry: 'YOLO тем временем изменился; ничего не переключено. Запустите /yolo снова.',
     approval_skip_all: 'Пропустить все в этом сеансе',
     approval_skip_all_title: 'Пропустить все запросы подтверждения в этом сеансе',
     // composer action tooltips
@@ -9431,6 +9439,8 @@ const LOCALES = {
     yolo_disabled: 'Modo YOLO desactivado',
     yolo_pill_label: 'YOLO',
     yolo_pill_title_active: 'Modo YOLO activo — haz clic para desactivar',
+    yolo_in_progress: 'Un cambio de /yolo sigue en curso; ejecuta /yolo de nuevo cuando termine',
+    yolo_changed_retry: 'YOLO cambió mientras tanto; no se ha activado ni desactivado nada. Ejecuta /yolo de nuevo.',
     approval_skip_all: 'Saltar todo en esta sesión',
     approval_skip_all_title: 'Saltar todas las solicitudes de aprobación en esta sesión',
     // composer action tooltips
@@ -10960,6 +10970,8 @@ const LOCALES = {
     yolo_disabled: 'YOLO-Modus AUS',
     yolo_pill_label: 'YOLO',
     yolo_pill_title_active: 'YOLO-Modus aktiv — Klicken zum Deaktivieren',
+    yolo_in_progress: 'Eine /yolo-Änderung läuft noch; führe /yolo erneut aus, wenn sie fertig ist',
+    yolo_changed_retry: 'YOLO wurde inzwischen geändert; nichts wurde umgeschaltet. Führe /yolo erneut aus.',
     approval_skip_all: 'Alle in dieser Sitzung überspringen',
     approval_skip_all_title: 'Alle Genehmigungsanfragen in dieser Sitzung überspringen',
     // composer action tooltips
@@ -13225,6 +13237,8 @@ const LOCALES = {
     yolo_disabled: 'YOLO 模式已关闭',
     yolo_pill_label: 'YOLO',
     yolo_pill_title_active: 'YOLO 模式激活 — 点击关闭',
+    yolo_in_progress: '/yolo 更改仍在进行中；完成后请再次运行 /yolo',
+    yolo_changed_retry: 'YOLO 在此期间已更改；未切换任何设置。请再次运行 /yolo。',
     approval_skip_all: '本次会话全部跳过',
     approval_skip_all_title: '跳过本次会话的所有审批提示',
     // composer action tooltips
@@ -15253,6 +15267,8 @@ const LOCALES = {
     yolo_disabled: 'YOLO 模式已關閉',
     yolo_pill_label: 'YOLO',
     yolo_pill_title_active: 'YOLO 模式已啟用，點選即可關閉',
+    yolo_in_progress: '/yolo 變更仍在進行中；完成後請再次執行 /yolo',
+    yolo_changed_retry: 'YOLO 在此期間已變更；未切換任何設定。請再次執行 /yolo。',
     approval_skip_all: '本次工作階段全部跳過',
     approval_skip_all_title: '略過本次工作階段的所有核准提示',
     // composer action tooltips
@@ -18823,6 +18839,8 @@ const LOCALES = {
     yolo_disabled: 'YOLO 모드 꺼짐',
     yolo_pill_label: 'YOLO',
     yolo_pill_title_active: 'YOLO 모드 활성 — 클릭하여 비활성화',
+    yolo_in_progress: '/yolo 변경이 아직 진행 중입니다. 완료되면 /yolo를 다시 실행하세요',
+    yolo_changed_retry: '그동안 YOLO가 변경되어 아무것도 전환하지 않았습니다. /yolo를 다시 실행하세요.',
     approval_skip_all: '이 세션에서 모두 건너뛰기',
     approval_skip_all_title: '이 세션의 모든 승인 요청 건너뛰기',
     // composer action tooltips
@@ -20825,6 +20843,8 @@ const LOCALES = {
     yolo_disabled: 'Mode YOLO désactivé',
     yolo_pill_label: 'YOLO',
     yolo_pill_title_active: 'Mode YOLO actif — cliquez pour désactiver',
+    yolo_in_progress: 'Un changement /yolo est encore en cours ; relancez /yolo une fois terminé',
+    yolo_changed_retry: 'YOLO a changé entre-temps ; rien n\'a été basculé. Relancez /yolo.',
     approval_skip_all: 'Ignorer tout cette session',
     approval_skip_all_title: 'Ignorer toutes les demandes d\'approbation pour cette session',
     composer_send: 'Envoyer le message',
@@ -22222,6 +22242,8 @@ const LOCALES = {
     yolo_no_session: 'Žádná aktivní relace',
     yolo_pill_label: 'YOLO',
     yolo_pill_title_active: 'YOLO režim aktivní — klikněte pro zakázání',
+    yolo_in_progress: 'Změna /yolo stále probíhá; po jejím dokončení spusťte /yolo znovu',
+    yolo_changed_retry: 'YOLO se mezitím změnil; nic nebylo přepnuto. Spusťte /yolo znovu.',
     approval_btn_always: 'Vždy povolit',
     approval_btn_always_title: 'Vždy povolit tento vzor příkazu',
     approval_btn_deny: 'Odmítnout',
@@ -24552,6 +24574,8 @@ const LOCALES = {
     yolo_disabled: 'YOLO modu KAPALI',
     yolo_pill_label: 'YOLO',
     yolo_pill_title_active: 'YOLO modu etkin — devre dışı bırakmak için tıklayın',
+    yolo_in_progress: 'Bir /yolo değişikliği hâlâ sürüyor; bittiğinde /yolo komutunu yeniden çalıştırın',
+    yolo_changed_retry: 'YOLO bu arada değişti; hiçbir şey değiştirilmedi. /yolo komutunu yeniden çalıştırın.',
     approval_skip_all: 'Tüm bu oturumu atla',
     approval_skip_all_title: 'Bu oturuma ilişkin tüm onay istemlerini atla',
     // composer action tooltips
@@ -26569,6 +26593,8 @@ const LOCALES = {
     yolo_disabled: 'Tryb YOLO WYŁĄCZONY',
     yolo_pill_label: 'YOLO',
     yolo_pill_title_active: 'Tryb YOLO aktywny — kliknij, aby wyłączyć',
+    yolo_in_progress: 'Zmiana /yolo wciąż trwa; uruchom /yolo ponownie, gdy się zakończy',
+    yolo_changed_retry: 'YOLO zmienił się w międzyczasie; nic nie zostało przełączone. Uruchom /yolo ponownie.',
     approval_skip_all: 'Pomiń wszystkie w tej sesji',
     approval_skip_all_title: 'Pomiń wszystkie monity o aprobatę w tej sesji',
     // composer action tooltips
@@ -28545,6 +28571,8 @@ const LOCALES = {
     yolo_disabled: 'Chế độ YOLO TẮT',
     yolo_pill_label: 'YOLO',
     yolo_pill_title_active: 'Chế độ YOLO đang bật — bấm để tắt',
+    yolo_in_progress: 'Thay đổi /yolo vẫn đang xử lý; hãy chạy lại /yolo khi hoàn tất',
+    yolo_changed_retry: 'YOLO đã thay đổi trong lúc đó; không có gì được chuyển đổi. Hãy chạy lại /yolo.',
 
     kanban_bulk_status_aria: 'Bulk status',
     insights_period_7d: '7 days',

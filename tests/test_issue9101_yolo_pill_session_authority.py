@@ -26,8 +26,8 @@ Mechanisms covered (letters follow the issue investigation):
         a session without loadSession() and keeps the old session's pill
   k5    an apperror after a compression rotation installs the continuation
         without dropping the old pill or reading the new session's flag
-  #9101 follow-up (server revision; client YOLO paths, /yolo included, are
-  master's code):
+  #9101 follow-up (server revision; the client's rules for applying answers
+  are unchanged):
   r5b   the hide setting never hides an ON pill
   r5c   with YOLO on, the hide setting shrinks the pill to its compact ⚡
         form; the ON pill carries an explicit aria-label
@@ -39,9 +39,12 @@ Mechanisms covered (letters follow the issue investigation):
   KNOWN_GAPS_AS_ON_MASTER: orderings that need YOLO answers ordered by the
         server revision (cross-tab frames, older-vs-newer answers, restart
         snapshots), which the client cannot do safely across a restart it
-        has not seen, and r7 (a stale /yolo read undoing a later pill
-        disable), which needs /yolo to send the revision it read; strict
-        xfails with master's end state (follow-up issue)
+        has not seen; strict xfails with master's end state (follow-up issue)
+  r7/u1 a stale /yolo read cannot undo a later disable: a click on this tab's
+        pill stops an older /yolo from enabling; the enable sends the revision it
+        read, so another tab's change is refused with a 409, never retried; a
+        disable stays unconditional
+  u2    a repeated /yolo while one is in flight is dropped with a toast
 """
 
 import json
@@ -87,6 +90,7 @@ REVISION_SCENARIOS = [
     "r2d_older_frame_never_overrides_newer_read",
     "r5b_hide_setting_keeps_on_pill_visible",
     "r5c_hide_setting_shrinks_on_pill_to_icon",
+    "r7_stale_yolo_read_cannot_undo_later_pill_disable",
     "r8b_post_restart_answer_is_accepted",
     "r8e_old_epoch_read_from_an_older_load_is_dropped",
     "r9_first_sync_overlap_shows_the_last_answer",
@@ -104,9 +108,8 @@ REVISION_SCENARIOS = [
 # client-side revision ordering fixed. The client cannot order answers across
 # a server restart it has not seen (r16/r17), so it keeps master's rules and
 # master's end state here; a follow-up issue owns them (a server-confirmed
-# epoch first). r7 needs /yolo to send the revision it read (the server's 409
-# is in place); /yolo is master's code, so it keeps master's end state too.
-# Strict: a fix makes these XPASS and fail, so move them up.
+# epoch first). (r7 left this list when /yolo's enable started sending the
+# revision it read.) Strict: a fix makes these XPASS and fail, so move them up.
 KNOWN_GAPS_AS_ON_MASTER = [
     "r1_cross_tab_yolo_reaches_open_tab_via_session_stream",
     "r2_older_write_answer_never_overrides_newer_frame",
@@ -115,13 +118,42 @@ KNOWN_GAPS_AS_ON_MASTER = [
     "r2e_older_approval_answer_never_overrides_newer_read",
     "r3_restart_snapshot_clears_stale_on_pill",
     "r5_failed_install_read_keeps_on_pill_via_snapshot",
-    "r7_stale_yolo_read_cannot_undo_later_pill_disable",
     "r8_old_epoch_answer_never_overrides_new_epoch",
     "r8c_old_epoch_read_after_newer_read_never_hides_on",
     "r8d_old_epoch_post_answer_never_shows_on_after_restart",
     "r9b_old_epoch_approval_answer_after_new_epoch_is_dropped",
     "r11c_old_process_answers_keep_their_revision_order",
     "r12_late_old_on_then_stale_new_off_never_hides_on",
+]
+
+# #9101 follow-ups. u1: a /yolo never enables after a later click on the pill,
+# and its ENABLE sends the revision/epoch of its own status read (a stale read is
+# refused with 409 and a toast; a disable stays unconditional). u2: a repeated
+# /yolo while one is in flight is dropped with a toast. These fail on master.
+FOLLOWUP_SCENARIOS = [
+    "u1_stale_yolo_read_cannot_undo_single_tab_pill_disable",
+    "u1_pill_click_on_a_stale_pill_stops_an_older_yolo",
+    "u1_status_read_newer_than_the_pill_click_does_not_enable",
+    "u1_refused_enable_after_same_session_refresh_says_so",
+    "u1_refused_enable_after_leaving_the_session_is_silent",
+    "u1_stale_yolo_read_never_answers_a_new_approval_card",
+    "u2_repeated_yolo_during_post_says_in_progress",
+    "u2_repeated_yolo_during_status_read_says_in_progress",
+]
+
+# Guards and controls for the same units; they hold on master too: a 409 ON (another
+# tab's enable, or a re-sent one) shows the pill and keeps it, a late 409 OFF never
+# hides a newer ON, a /yolo across a restart ends synced, a disable is never
+# conditional or refused, a single /yolo is unchanged, and a /yolo typed after a pill
+# click still enables.
+FOLLOWUP_GUARDS = [
+    "u1_conflict_on_payload_shows_pill",
+    "u1_resent_enable_after_a_lost_answer_is_confirmed",
+    "u1_yolo_typed_after_a_pill_click_still_enables",
+    "u1_late_conflict_off_never_hides_newer_on",
+    "u1_enable_straddling_restart_ends_synced",
+    "u1_disable_is_never_refused",
+    "u1_single_yolo_without_overlap_unchanged",
 ]
 
 
@@ -170,6 +202,14 @@ def test_yolo_pill_tracks_open_session_and_only_disables(name):
 @pytest.mark.skipif(NODE is None, reason="node required")
 @pytest.mark.parametrize("name", REVISION_SCENARIOS)
 def test_yolo_view_follows_server_revision(name):
+    code, out = _run(name)
+    assert code != 2, f"harness error: {out}"
+    assert code == 0, f"{out.get('message')}\n{json.dumps(out.get('detail'), indent=1)}"
+
+
+@pytest.mark.skipif(NODE is None, reason="node required")
+@pytest.mark.parametrize("name", FOLLOWUP_SCENARIOS + FOLLOWUP_GUARDS)
+def test_yolo_followups_outdated_enable_and_repeat_feedback(name):
     code, out = _run(name)
     assert code != 2, f"harness error: {out}"
     assert code == 0, f"{out.get('message')}\n{json.dumps(out.get('detail'), indent=1)}"
@@ -244,3 +284,18 @@ def test_idle_install_reads_yolo_under_current_load_guard():
     # The reset no longer hides a same-session view; it is keyed by sid.
     assert "_yoloEnabled=false" not in body
     assert "_applyYoloState(sid,false,{reset:true})" in body
+
+
+def test_yolo_followup_toasts_are_localized_wherever_yolo_is():
+    """The two new /yolo toasts exist in every locale that carries the other
+    YOLO strings, and cmdYolo uses them (no hard-coded English)."""
+    i18n = _read("i18n.js")
+    blocks = re.split(r"^  (?:[a-z]{2}|'[A-Za-z-]+'): \{$", i18n, flags=re.M)[1:]
+    yolo_blocks = [b for b in blocks if "yolo_pill_title_active:" in b]
+    assert len(yolo_blocks) >= 14, len(yolo_blocks)
+    for block in yolo_blocks:
+        assert re.search(r"^    yolo_in_progress: '[^']", block, re.M), block[:80]
+        assert re.search(r"^    yolo_changed_retry: '[^']", block, re.M), block[:80]
+    body = _function_body(_read("commands.js"), "cmdYolo")
+    assert "t('yolo_in_progress')" in body
+    assert "t('yolo_changed_retry')" in body

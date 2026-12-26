@@ -2586,15 +2586,21 @@ async function cmdYolo(){
   if(!sid){showToast(t('yolo_no_session'));return;}
   // One /yolo per session at a time: an overlapping call would read the same
   // pre-toggle state (or the first's half-applied one) and post a duplicate or
-  // reverse. Another session's /yolo is independent and still runs.
+  // reverse. Another session's /yolo is independent and still runs. The repeat
+  // is dropped, not queued (a double press must not flip twice), but the user
+  // is told, so a quick "/yolo again to undo" is not lost silently (#9101).
   if(!S._yoloCommandsInFlight)S._yoloCommandsInFlight=new Set();
-  if(S._yoloCommandsInFlight.has(sid))return;
+  if(S._yoloCommandsInFlight.has(sid)){showToast(t('yolo_in_progress'));return;}
   S._yoloCommandsInFlight.add(sid);
   const generation=_loadSessionGeneration;
   const viewIsCurrent=()=>!!(
     S.session&&S.session.session_id===sid&&_loadSessionGeneration===generation
   );
   let approvalOwner=null;
+  // #9101: a click on the pill is the user's newest word, counted when it happens:
+  // a /yolo still in flight must not enable YOLO after it.
+  const pillClicks=S._yoloPillClicks;
+  const pillClicked=()=>S._yoloPillClicks!==pillClicks;
   try{
     // Check current state first to toggle.
     const status=await api('/api/session/yolo?session_id='+encodeURIComponent(sid));
@@ -2603,6 +2609,10 @@ async function cmdYolo(){
     // inverted into a toggle (it would post enabled:true for {} or null).
     if(!status||typeof status.yolo_enabled!=='boolean')throw new Error('unexpected answer from the server');
     const enable=!status.yolo_enabled;
+    // The server can't always tell: turning off a flag that is already off (a
+    // stale pill) doesn't move its revision, and this read may be newer than the
+    // click. Checked before the card too, whose YOLO action is unconditional.
+    if(enable&&pillClicked()){showToast(t('yolo_changed_retry'));return;}
     // A visible approval must belong to this exact session load before any
     // command handler may POST through it. Otherwise fail closed.
     const card=$('approvalCard');
@@ -2616,20 +2626,40 @@ async function cmdYolo(){
         return;
       }
     }
+    // #9101: an ENABLE is conditional on the state this command just read: if
+    // YOLO moved since (another tab, a restart), the server answers 409
+    // yolo_changed and nothing is toggled. A DISABLE stays unconditional:
+    // turning YOLO off must never be refused.
+    const request={session_id:sid,enabled:enable};
+    if(enable&&Number.isInteger(status.yolo_revision)&&status.yolo_revision>=0){
+      request.expected_revision=status.yolo_revision;
+      if(typeof status.yolo_epoch==='string')request.expected_epoch=status.yolo_epoch;
+    }
     const result=await api('/api/session/yolo',{
       method:'POST',
-      body:JSON.stringify({session_id:sid,enabled:enable}),
+      body:JSON.stringify(request),
     });
     if(!viewIsCurrent()||(approvalOwner&&!_approvalResponseOwnerIsCurrent(approvalOwner)))return;
     const settled=(result&&typeof result.yolo_enabled==='boolean')?result.yolo_enabled:enable;
     _applyYoloState(sid,settled,{gen:generation});
     showToast(settled?t('yolo_enabled'):t('yolo_disabled'));
   }catch(e){
-    if(!viewIsCurrent()||(approvalOwner&&!_approvalResponseOwnerIsCurrent(approvalOwner)))return;
     let errorPayload=null;
     if(e&&typeof e.body==='string'){
       try{errorPayload=JSON.parse(e.body);}catch(_){}
     }
+    if(errorPayload&&errorPayload.code==='yolo_changed'){
+      // #9101: the conditional enable was refused because YOLO moved since this
+      // command read it (or api() re-sent an enable whose first answer was lost).
+      // Already ON is what was asked for, and running /yolo again would turn it
+      // off, so it is applied like the enable's own answer. OFF is only reported
+      // (a late OFF must never hide a newer ON), and nothing is retried.
+      if(errorPayload.yolo_enabled===true){
+        if(viewIsCurrent()){_applyYoloState(sid,true,{gen:generation});showToast(t('yolo_enabled'));}
+      }else if(S.session&&S.session.session_id===sid&&!(_loadingSessionId&&_loadingSessionId!==sid))showToast(t('yolo_changed_retry'));
+      return;
+    }
+    if(!viewIsCurrent()||(approvalOwner&&!_approvalResponseOwnerIsCurrent(approvalOwner)))return;
     if(errorPayload&&typeof errorPayload.yolo_enabled==='boolean'){
       _applyYoloState(sid,errorPayload.yolo_enabled,{gen:generation});
     }
@@ -2650,6 +2680,7 @@ async function disableYoloFromPill(){
   const pill=$('yoloPill');
   const sid=pill&&pill.getAttribute('data-yolo-session');
   if(!sid){_updateYoloPill();return;}
+  S._yoloPillClicks=(S._yoloPillClicks||0)+1;
   const generation=_loadSessionGeneration;
   try{
     const result=await api('/api/session/yolo',{
