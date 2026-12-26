@@ -709,14 +709,23 @@ def _stt_provider_capability_from_module(stt):
 
         def has_browser_audio_converter():
             # Older agents define the ffmpeg resolver on transcription_tools itself.
-            # Current agents moved it to tools.transcription_audio (which
-            # transcription_tools imports, so it's already loaded) without
-            # re-exporting it. Ask the Agent's own resolver in either layout, so
-            # the probe agrees with what /api/transcribe will do (#8909).
+            # Later agents moved it to tools.transcription_audio without
+            # re-exporting it, and Agent v0.23.6 moved that module to
+            # speech.transcription.audio with no compat name for the old path
+            # (transcription_tools imports it, so it's already loaded). Ask the
+            # Agent's own resolver in every layout, so the probe agrees with what
+            # /api/transcribe will do (#8909).
             helper = getattr(stt, "_find_ffmpeg_binary", None)
             if not callable(helper):
+                from api.agent_compat import agent_attr
+
                 try:
-                    from tools.transcription_audio import _find_ffmpeg_binary as helper
+                    helper = agent_attr(
+                        "tools.transcription_audio",
+                        "_find_ffmpeg_binary",
+                        "speech.transcription.audio",
+                        None,
+                    )
                 except Exception:
                     helper = None
             try:
@@ -764,7 +773,13 @@ def _stt_provider_capability_from_module(stt):
                 return "mistral" if bool(getattr(stt, "_HAS_MISTRAL", False)) and bool(env("MISTRAL_API_KEY")) else "none"
             if provider == "xai":
                 try:
-                    from tools.xai_http import resolve_xai_http_credentials
+                    from api.agent_compat import agent_attr
+
+                    # Agent v0.23.6 moved the resolver to hermes_cli.auth_xai and
+                    # removed tools/xai_http.py (no compat name).
+                    resolve_xai_http_credentials = agent_attr(
+                        "tools.xai_http", "resolve_xai_http_credentials", "hermes_cli.auth_xai"
+                    )
 
                     return "xai" if resolve_xai_http_credentials().get("api_key") else "none"
                 except Exception:

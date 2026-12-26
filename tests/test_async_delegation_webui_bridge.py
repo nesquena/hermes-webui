@@ -1043,6 +1043,22 @@ def test_legacy_async_delivery_dedupe_is_bounded(monkeypatch):
     assert peu.legacy_async_delivery_dedupe_size() == cap
 
 
+# The real-core subprocesses build the Agent's state.db schema from scratch on a
+# fresh HERMES_HOME. Agent v0.23.6's storage layer takes ~9s for that first
+# build on slower disks (later opens of the same db take <1s), so 20s was too
+# tight under suite load. Match the ack-retry tests' 60s.
+_SUBPROCESS_TIMEOUT_S = 60
+
+
+def _agent_checkout(module) -> Path:
+    """The Agent checkout holding ``module`` (Agent v0.23.6 moved it a level deeper)."""
+    here = Path(module.__file__).resolve()
+    checkout = next((p for p in here.parents if (p / "run_agent.py").is_file()), None)
+    if checkout is None:
+        pytest.skip(f"no Agent checkout (run_agent.py) above {here}")
+    return checkout
+
+
 def test_real_core_restart_delivers_async_completion_exactly_once(tmp_path):
     """A real durable core record must not be restored after WebUI accepts it."""
     try:
@@ -1056,7 +1072,7 @@ def test_real_core_restart_delivers_async_completion_exactly_once(tmp_path):
         pytest.skip("installed hermes-agent predates durable completion claims")
 
     webui_repo = Path(__file__).resolve().parents[1]
-    agent_repo = Path(ad.__file__).resolve().parents[1]
+    agent_repo = _agent_checkout(ad)
     env = dict(os.environ)
     env["HERMES_HOME"] = str(tmp_path)
     env["HERMES_BASE_HOME"] = str(tmp_path)
@@ -1098,7 +1114,7 @@ print(json.dumps({
         env=env,
         text=True,
         capture_output=True,
-        timeout=20,
+        timeout=_SUBPROCESS_TIMEOUT_S,
         check=False,
     )
     assert first.returncode == 0, first.stderr
@@ -1116,7 +1132,7 @@ print(process_registry.completion_queue.qsize())
         env=env,
         text=True,
         capture_output=True,
-        timeout=20,
+        timeout=_SUBPROCESS_TIMEOUT_S,
         check=False,
     )
     assert second.returncode == 0, second.stderr
@@ -1140,7 +1156,7 @@ def test_real_core_active_claim_survives_restart_and_retries_after_lease(tmp_pat
         pytest.skip("installed hermes-agent predates durable completion claims")
 
     webui_repo = Path(__file__).resolve().parents[1]
-    agent_repo = Path(ad.__file__).resolve().parents[1]
+    agent_repo = _agent_checkout(ad)
     env = dict(os.environ)
     env["HERMES_HOME"] = str(tmp_path)
     env["HERMES_BASE_HOME"] = str(tmp_path)
@@ -1156,6 +1172,7 @@ def test_real_core_active_claim_survives_restart_and_retries_after_lease(tmp_pat
 
     producer = """
 import time
+import api.config  # first, like the server: it installs the Agent's module-move aliases
 from tools import async_delegation as ad
 from tools.process_registry import process_registry
 record = ad.dispatch_async_delegation(
@@ -1178,7 +1195,7 @@ print(record["delegation_id"])
         env=env,
         text=True,
         capture_output=True,
-        timeout=20,
+        timeout=_SUBPROCESS_TIMEOUT_S,
         check=False,
     )
     assert first.returncode == 0, first.stderr
@@ -1191,6 +1208,7 @@ print(record["delegation_id"])
     consumer = f"""
 import json
 import time
+import api.config  # first, like the server: it installs the Agent's module-move aliases
 from tools import async_delegation as ad
 from api import process_event_utils as peu, streaming
 from tools.process_registry import process_registry
@@ -1226,7 +1244,7 @@ print(json.dumps({{
         env=env,
         text=True,
         capture_output=True,
-        timeout=20,
+        timeout=_SUBPROCESS_TIMEOUT_S,
         check=False,
     )
     assert second.returncode == 0, second.stderr
@@ -1248,7 +1266,7 @@ print(json.dumps({{
         env=env,
         text=True,
         capture_output=True,
-        timeout=20,
+        timeout=_SUBPROCESS_TIMEOUT_S,
         check=False,
     )
     assert probe.returncode == 0, probe.stderr

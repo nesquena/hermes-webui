@@ -225,6 +225,16 @@ class TestDockerfileSystemPackages:
             "`xz: Cannot exec: No such file or directory`"
         )
 
+    def test_dockerfile_installs_libatomic1(self):
+        """The Agent's managed Node.js links libatomic.so.1, which slim
+        Debian images lack; without it `node --version` exits 127 and the
+        Agent's install verification fails (#8036)."""
+        dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+        assert re.search(r"^\s*libatomic1\s*\\?\s*$", dockerfile, re.MULTILINE), (
+            "Dockerfile must install libatomic1 (apt package) — the Agent's "
+            "managed Node binary fails to load without libatomic.so.1"
+        )
+
     def test_dockerfile_installs_git(self):
         """git is needed for any agent-install path that clones a repo, plus
         for the runtime ``git describe`` that powers WEBUI_VERSION detection

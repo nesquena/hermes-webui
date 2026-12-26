@@ -629,7 +629,11 @@ def test_real_agent_ordinary_always_answer_is_saved_once_by_the_agent(tmp_path):
     assert not other_session["prompted"] and other_session["approved"] is True, detail
     assert _webui_grants(out) == [], detail
     agent_calls = [g[1] for g in out["grants"]]
-    assert agent_calls.count("approve_session") == len(out["keys"]) > 0, detail
+    assert out["keys"], detail
+    # Older Agents also granted the session alongside the permanent rule; newer ones write only the
+    # permanent allowlist, so removing the command_allowlist entry also ends the approval in this chat.
+    # Both are correct: what matters is the permanent grant, the saved rule and no WebUI-side save.
+    assert agent_calls.count("approve_session") in (0, len(out["keys"])), detail
     assert agent_calls.count("approve_permanent") == len(out["keys"]), detail
     assert set(out["keys"]) <= set(out["allowlist_on_disk"]), detail
 

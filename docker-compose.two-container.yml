@@ -62,6 +62,16 @@ services:
       - hermes-agent-src:/opt/hermes
     environment:
       - HERMES_HOME=/home/hermes/.hermes
+      # Pair with HERMES_HOME — REQUIRED (#9053).
+      # The agent image defaults HERMES_WRITE_SAFE_ROOT to /opt/data, which is
+      # NOT where the home lives in this topology. Left at the image default,
+      # the file-safety guard refuses writes into the mounted home and agent
+      # background writers (auto-TTS) fail silently.
+      # Keep this value equal to HERMES_HOME. Do NOT set it to "/" (that
+      # refuses every write) or to an empty value (that turns the safe-root
+      # check off), and do NOT drop the line (the image default /opt/data
+      # comes back). The guard stays on; it just points at the real home.
+      - HERMES_WRITE_SAFE_ROOT=/home/hermes/.hermes
       # Align UID/GID across containers sharing the hermes-home volume.
       # Defaults to 1000 to match WANTED_UID/WANTED_GID in the webui service.
       # The agent image's entrypoint already supports usermod remapping.

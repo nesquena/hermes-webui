@@ -2012,3 +2012,184 @@ def test_share_writer_does_not_undo_effort_pick(tmp_path, monkeypatch, path):
         f"{path} undid the accepted effort pick; got {cold.reasoning_effort!r}"
     )
     assert cold.share_token == (None if path.endswith("revoke") else "tok")
+
+
+# ---------------------------------------------------------------------------
+# #9290: POST /api/reasoning skips the CLI projection for WebUI-native chats
+# ---------------------------------------------------------------------------
+
+
+def _setup_reasoning_session(tmp_path, monkeypatch, sid, *, source_db_value=None):
+    """Common setup for the #9290 reasoning-projection gate tests.
+
+    Seeds a sidecar with no source markers (mirrors a native WebUI chat or a
+    legacy imported CLI session whose import predates source stamping), then
+    points ``_state_db_session_source`` at a controlled value.
+    """
+    session_dir = _isolate_session_store(tmp_path, monkeypatch)
+    monkeypatch.setattr(routes, "_get_active_profile_name", lambda: "alpha")
+    from api import profiles as _profiles_mod
+    monkeypatch.setattr(
+        _profiles_mod, "get_active_profile_name", lambda: "alpha",
+    )
+
+    # Seed the sidecar with no source identity — the shape a native WebUI
+    # chat and a legacy CLI import both have.
+    baseline = Session(
+        session_id=sid,
+        title="t",
+        workspace=str(session_dir.parent),
+        messages=[{"role": "user", "content": "hi"}],
+        profile="alpha",
+    )
+    baseline.save()
+
+    # Control the state.db source read.
+    monkeypatch.setattr(
+        routes, "_state_db_session_source", lambda _sid: source_db_value or "",
+    )
+    return session_dir
+
+
+def test_reasoning_post_skips_cli_projection_for_webui_native_session(
+    tmp_path, monkeypatch,
+):
+    """#9290 acceptance 1: a persisted native row with a cold projection cache
+    skips ``get_cli_sessions()`` entirely.
+    """
+    sid = "native-reasoning-9290"
+    _setup_reasoning_session(tmp_path, monkeypatch, sid, source_db_value="webui")
+    captured = _capture_post(monkeypatch, {"effort": "high", "session_id": sid})
+    _stub_reasoning_profile_side_effects(monkeypatch)
+
+    projection_called = False
+
+    def _counting_lookup(_sid, *, all_profiles=False):
+        nonlocal projection_called
+        projection_called = True
+        return {}
+
+    monkeypatch.setattr(routes, "_lookup_cli_session_metadata", _counting_lookup)
+
+    result = routes.handle_post(
+        _FakeHandler(b"{}"), SimpleNamespace(path="/api/reasoning"),
+    )
+
+    assert result is True
+    assert captured["status"] == 200, f"expected 200, got {captured}"
+    assert not projection_called, (
+        "native WebUI session must not trigger the CLI projection"
+    )
+    on_disk = _load_disk_session(tmp_path / "sessions", sid)
+    assert on_disk["reasoning_effort"] == "high"
+
+
+def test_reasoning_post_recovers_cli_identity_for_legacy_sidecar(
+    tmp_path, monkeypatch,
+):
+    """#9290 acceptance 2: a legacy CLI sidecar with no source markers still
+    recovers its CLI identity when state.db says the source is not webui.
+    """
+    sid = "legacy-cli-reasoning-9290"
+    _setup_reasoning_session(tmp_path, monkeypatch, sid, source_db_value="cli")
+    captured = _capture_post(monkeypatch, {"effort": "high", "session_id": sid})
+    _stub_reasoning_profile_side_effects(monkeypatch)
+
+    cli_meta = {
+        "session_id": sid,
+        "title": "cli title",
+        "is_cli_session": True,
+        "source_tag": "hermes-cli",
+        "raw_source": "hermes-cli",
+        "session_source": "cli",
+        "source_label": "Hermes CLI",
+    }
+    lookup_called = False
+
+    def _cli_lookup(_sid, *, all_profiles=False):
+        nonlocal lookup_called
+        lookup_called = True
+        return dict(cli_meta)
+
+    monkeypatch.setattr(routes, "_lookup_cli_session_metadata", _cli_lookup)
+
+    result = routes.handle_post(
+        _FakeHandler(b"{}"), SimpleNamespace(path="/api/reasoning"),
+    )
+
+    assert result is True
+    assert captured["status"] == 200, f"expected 200, got {captured}"
+    assert lookup_called, "legacy CLI sidecar must keep the CLI lookup"
+    on_disk = _load_disk_session(tmp_path / "sessions", sid)
+    assert on_disk["reasoning_effort"] == "high"
+    assert on_disk.get("is_cli_session") is True
+    assert on_disk.get("source_tag") == "hermes-cli"
+    assert on_disk.get("raw_source") == "hermes-cli"
+    assert on_disk.get("source_label") == "Hermes CLI"
+
+
+def test_reasoning_post_conservative_fallback_for_missing_state_db_row(
+    tmp_path, monkeypatch,
+):
+    """#9290 acceptance 3: a missing state.db row (source == \"\") keeps the
+    conservative CLI lookup, so unknown-origin sessions are never misclassified
+    as native.
+    """
+    sid = "missing-row-reasoning-9290"
+    _setup_reasoning_session(tmp_path, monkeypatch, sid, source_db_value="")
+    captured = _capture_post(monkeypatch, {"effort": "high", "session_id": sid})
+    _stub_reasoning_profile_side_effects(monkeypatch)
+
+    lookup_called = False
+
+    def _tracking_lookup(_sid, *, all_profiles=False):
+        nonlocal lookup_called
+        lookup_called = True
+        return {}
+
+    monkeypatch.setattr(routes, "_lookup_cli_session_metadata", _tracking_lookup)
+
+    result = routes.handle_post(
+        _FakeHandler(b"{}"), SimpleNamespace(path="/api/reasoning"),
+    )
+
+    assert result is True
+    assert captured["status"] == 200, f"expected 200, got {captured}"
+    assert lookup_called, (
+        "missing state.db row must keep the conservative lookup"
+    )
+    on_disk = _load_disk_session(tmp_path / "sessions", sid)
+    assert on_disk["reasoning_effort"] == "high"
+
+
+def test_reasoning_post_conservative_fallback_for_unknown_source(
+    tmp_path, monkeypatch,
+):
+    """#9290 acceptance 3b: an unknown state.db source (not \"webui\") keeps the
+    conservative CLI lookup.
+    """
+    sid = "unknown-source-reasoning-9290"
+    _setup_reasoning_session(tmp_path, monkeypatch, sid, source_db_value="messaging")
+    captured = _capture_post(monkeypatch, {"effort": "high", "session_id": sid})
+    _stub_reasoning_profile_side_effects(monkeypatch)
+
+    lookup_called = False
+
+    def _tracking_lookup(_sid, *, all_profiles=False):
+        nonlocal lookup_called
+        lookup_called = True
+        return {}
+
+    monkeypatch.setattr(routes, "_lookup_cli_session_metadata", _tracking_lookup)
+
+    result = routes.handle_post(
+        _FakeHandler(b"{}"), SimpleNamespace(path="/api/reasoning"),
+    )
+
+    assert result is True
+    assert captured["status"] == 200, f"expected 200, got {captured}"
+    assert lookup_called, (
+        "unknown state.db source must keep the conservative lookup"
+    )
+    on_disk = _load_disk_session(tmp_path / "sessions", sid)
+    assert on_disk["reasoning_effort"] == "high"

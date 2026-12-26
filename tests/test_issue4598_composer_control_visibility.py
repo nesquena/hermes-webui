@@ -155,12 +155,14 @@ def test_new_i18n_keys_exist_across_all_locale_blocks():
     assert "不支持重新排序" not in I18N_JS
 
 
-def test_composer_control_order_is_validated_and_deduped():
+def test_composer_control_order_is_validated_and_deduped(tmp_path):
     """The backend persists only known composer control order keys."""
     import api.config as config
 
     original_settings_file = config.SETTINGS_FILE
-    test_state_dir = ROOT / ".tmp-test-issue4598"
+    # Per-test directory: a shared repo-root directory collides when runs share
+    # a checkout (one run's cleanup removes the other's settings file).
+    test_state_dir = tmp_path / "state"
     try:
         config.SETTINGS_FILE = test_state_dir / "settings.json"
         test_state_dir.mkdir(exist_ok=True)
@@ -185,7 +187,6 @@ def test_composer_control_order_is_validated_and_deduped():
         assert persisted["composer_control_order"] == saved["composer_control_order"]
     finally:
         config.SETTINGS_FILE = original_settings_file
-        shutil.rmtree(test_state_dir, ignore_errors=True)
 
 
 def test_composer_control_order_move_updates_both_chip_groups():

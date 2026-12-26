@@ -28,6 +28,7 @@ import sqlite3
 import sys
 import time
 
+import api.config  # noqa: F401  (first, like the server: installs the Agent's module-move aliases)
 from api import process_event_utils as peu
 from tools import async_delegation as ad
 from tools.process_registry import process_registry
@@ -101,6 +102,15 @@ print(json.dumps({
 '''
 
 
+def _agent_checkout(module) -> Path:
+    """The Agent checkout holding ``module`` (Agent v0.23.6 moved it a level deeper)."""
+    here = Path(module.__file__).resolve()
+    checkout = next((p for p in here.parents if (p / "run_agent.py").is_file()), None)
+    if checkout is None:
+        pytest.skip(f"no Agent checkout (run_agent.py) above {here}")
+    return checkout
+
+
 def _run(tmp_path: Path, **cfg) -> dict:
     try:
         from tools import async_delegation as ad
@@ -121,7 +131,7 @@ def _run(tmp_path: Path, **cfg) -> dict:
         pytest.skip("installed hermes-agent cannot host the legacy marker")
 
     webui_repo = Path(__file__).resolve().parents[1]
-    agent_repo = Path(ad.__file__).resolve().parents[1]
+    agent_repo = _agent_checkout(ad)
     env = dict(os.environ)
     env["HERMES_HOME"] = str(tmp_path)
     env["HERMES_BASE_HOME"] = str(tmp_path)

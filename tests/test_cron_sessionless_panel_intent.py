@@ -18,6 +18,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -56,7 +57,12 @@ def _run_node(body: str) -> dict:
         "const SESSIONS_SRC = fs.readFileSync(process.env.SESSIONS_JS_PATH, 'utf8');\n"
         + body
     )
-    script = REPO / ".tmp-panel-intent-harness.cjs"
+    # A unique file per call: a fixed name in the repo root collides when test
+    # workers or concurrent runs share a checkout (one run's cleanup deletes the
+    # other's harness, so node fails with MODULE_NOT_FOUND).
+    fd, script_name = tempfile.mkstemp(prefix="panel-intent-harness-", suffix=".cjs")
+    os.close(fd)
+    script = Path(script_name)
     script.write_text(harness, encoding="utf-8")
     try:
         result = subprocess.run(

@@ -1620,6 +1620,58 @@ def _hermes_cli_is_healthy() -> bool:
     return bool(isinstance(path, list) and len(path) > 0)
 
 
+def _hermes_cli_submodules_snapshot() -> dict:
+    """The on-disk hermes_cli.* submodules currently in sys.modules, by name."""
+    return {
+        name: mod
+        for name, mod in list(sys.modules.items())
+        if name.startswith("hermes_cli.")
+        and "hermes_cli" in str(getattr(mod, "__file__", None) or "")
+    }
+
+
+def _restore_hermes_cli_submodules(snapshot: dict) -> None:
+    """Put back every snapshotted hermes_cli submodule a test deleted or replaced.
+
+    A test that deletes hermes_cli.* entries from sys.modules and restores only the
+    package makes the next ``import hermes_cli.auth`` build a SECOND module object.
+    Agent modules that bound the first copy at import time keep using it
+    (agent/credential_pool.py does ``import hermes_cli.auth as auth_mod`` and imports
+    write_credential_pool from it), while lazy importers get the new copy. The Agent's
+    auth-store lock tracks re-entrancy per module object, and flock conflicts across
+    file descriptors even in one process, so one thread then holds the lock through
+    one copy and waits for it through the other until the 15 s lock timeout. In the
+    full suite that surfaced as provider-test "Timed out waiting for auth store lock"
+    failures and a catalog-rebuild thread holding the shared test state's auth.lock
+    long enough to time out the test server's /api/onboarding/status. Restoring the
+    original objects, and the parent-package attributes that point at them, keeps one
+    copy per module for the rest of the run.
+
+    Only modules present before the test are restored. Two cases that are therefore not
+    covered:
+    - a submodule first imported while a test has the originals removed is not in the
+      snapshot and keeps the copies it bound, so such a test has to block the import
+      (a meta-path finder with find_spec) or remove what it imported;
+    - a submodule first imported inside a ``patch.dict(sys.modules, ...)`` block leaves
+      sys.modules when the block exits but stays bound as an attribute on the real
+      hermes_cli package.
+    """
+    for name, mod in snapshot.items():
+        if sys.modules.get(name) is not mod:
+            sys.modules[name] = mod
+    # Parent attributes only once every entry is back: a child can be listed before its
+    # package (the Agent's hermes_cli.left_core_migration.* are), and must be bound on the
+    # restored package, not on whatever held the package's name at that point.
+    for name, mod in snapshot.items():
+        parent_name, _, attr = name.rpartition(".")
+        parent = sys.modules.get(parent_name)
+        if parent is not None and getattr(parent, attr, None) is not mod:
+            try:
+                setattr(parent, attr, mod)
+            except Exception:
+                pass
+
+
 @pytest.fixture(autouse=True)
 def _restore_hermes_cli_module():
     """Restore the real hermes_cli / hermes_state packages + agent-path env after
@@ -1633,6 +1685,7 @@ def _restore_hermes_cli_module():
     hermes_cli.profiles`, `import hermes_state`, or spawn a server subprocess
     that can't import the agent at all.
     """
+    submodules = _hermes_cli_submodules_snapshot()
     yield
     if _REAL_HERMES_CLI is not None and not _hermes_cli_is_healthy():
         # Restore the genuine package object + its real __path__.
@@ -1648,6 +1701,8 @@ def _restore_hermes_cli_module():
             _subfile = getattr(_sub, "__file__", None)
             if not _subfile or "hermes_cli" not in str(_subfile):
                 sys.modules.pop(_name, None)
+    # Keep one object per hermes_cli submodule (see _restore_hermes_cli_submodules).
+    _restore_hermes_cli_submodules(submodules)
     # Restore hermes_state if a test swapped/removed it for a stub.
     if _REAL_HERMES_STATE is not None:
         if sys.modules.get("hermes_state") is not _REAL_HERMES_STATE:
@@ -1671,7 +1726,9 @@ def _restore_hermes_cli_module():
 # re-exports — including the module-level ``tools.approval._ApprovalEntry`` alias.
 # The class itself still exists, unchanged, at ``tools.approval_gateway_wait._ApprovalEntry``
 # (identical ``__init__(self, data)`` contract: threading.Event + data dict + an
-# auto-stamped request_id). Several webui gateway-approval tests reference
+# auto-stamped request_id); Agent v0.23.6 moved that module to
+# ``approval.gateway_wait`` with no compat name for the old path, so both are tried.
+# Several webui gateway-approval tests reference
 # ``_ApprovalEntry`` through ``tools.approval`` (its pre-split public location):
 # on a box with the NEW agent installed the attribute is gone (AttributeError via
 # the module's PEP-562 ``__getattr__``); on an OLD agent it is still present. No
@@ -1694,7 +1751,11 @@ def _backfill_approval_entry_facade():
         return  # agent not importable here → agent-dependent tests skip anyway
     if getattr(_approval_mod, "_ApprovalEntry", None) is None:
         try:
-            from tools.approval_gateway_wait import _ApprovalEntry as _entry_cls
+            from api.agent_compat import agent_attr
+
+            _entry_cls = agent_attr(
+                "tools.approval_gateway_wait", "_ApprovalEntry", "approval.gateway_wait"
+            )
         except Exception:
             return  # unexpected layout → let tests skip/fail loudly, don't fake it
         _approval_mod._ApprovalEntry = _entry_cls
