@@ -898,3 +898,154 @@ def test_second_truncation_still_admits_genuinely_new_origin_rows(
     assert not any(
         "truncated" in (m.get("content") or "") for m in result.messages
     )
+
+
+# ---------------------------------------------------------------------------
+# Greptile review (2026-12-27): the default CLI projection historically
+# stamped only native-image/api_content rows.  A frontier derived from the
+# maximum stamped id could therefore name an EARLIER row than the copy had
+# actually consumed, and a legacy count translated on refresh was never saved.
+# ---------------------------------------------------------------------------
+
+
+def test_truncation_with_partial_row_identity_uses_legacy_count_frontier(
+    tmp_path, monkeypatch,
+):
+    """P1: only row 1 has an id on the default-reader copy.
+
+    Truncation must not record 1 as the frontier: rows 2-4 were already in the
+    copy even though the default projection did not stamp them.  The legacy
+    count (4) is the fallback authority, and refresh translates it to row id 4
+    before admitting newer origin rows.
+    """
+    sid = "claimed-partial-id-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    session.messages = [
+        _state_db_row(1, "user", "first", 1.0),
+        {"role": "assistant", "content": "reply first", "timestamp": 2.0},
+        {"role": "user", "content": "second (truncated)", "timestamp": 3.0},
+        {"role": "assistant", "content": "reply second (truncated)", "timestamp": 4.0},
+    ]
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second (truncated)", 3.0),
+        _state_db_row(4, "assistant", "reply second (truncated)", 4.0),
+        _state_db_row(5, "user", "third (new)", 5.0),
+        _state_db_row(6, "assistant", "reply third (new)", 6.0),
+    ]
+    _install_origin_reader(monkeypatch, origin_rows)
+    monkeypatch.setattr(
+        "api.session_ops._state_db_row_count_for_session",
+        lambda _sid, *, profile=None: 4,
+    )
+
+    _truncate(session, 2)
+    assert session.truncation_state_db_row_frontier is None
+    assert session.truncation_state_db_row_count == 4
+    session.save()
+    _reload_from_disk()
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    assert _contents(result.messages) == [
+        "first",
+        "reply first",
+        "third (new)",
+        "reply third (new)",
+    ], _contents(result.messages)
+    assert result.truncation_state_db_row_frontier == 4
+
+
+def test_legacy_count_translation_persists_frontier_across_refreshes(
+    tmp_path, monkeypatch,
+):
+    """P2: a count-only sidecar must save the frontier it translates.
+
+    Otherwise the refresh advances the count to 6 but leaves the frontier
+    unset.  When the origin is re-stitched as [1, 2, 5, 6, 7, 8], translating
+    position 6 again yields row id 8 and swallows the genuinely new rows 7-8.
+    """
+    sid = "claimed-legacy-persist-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    session.messages = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+    ]
+    session.truncation_state_db_row_count = 4
+    session.save()
+    _reload_from_disk()
+
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second (truncated)", 3.0),
+        _state_db_row(4, "assistant", "reply second (truncated)", 4.0),
+        _state_db_row(5, "user", "third (new)", 5.0),
+        _state_db_row(6, "assistant", "reply third (new)", 6.0),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    first = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(first.messages) == [
+        "first",
+        "reply first",
+        "third (new)",
+        "reply third (new)",
+    ], _contents(first.messages)
+    assert first.truncation_state_db_row_count == 6
+    assert first.truncation_state_db_row_frontier == 4
+    first.save()
+    _reload_from_disk()
+
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(5, "user", "third (new)", 5.0),
+        _state_db_row(6, "assistant", "reply third (new)", 6.0),
+        _state_db_row(7, "user", "fourth (new)", 7.0),
+        _state_db_row(8, "assistant", "reply fourth (new)", 8.0),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    second = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(second.messages) == [
+        "first",
+        "reply first",
+        "third (new)",
+        "reply third (new)",
+        "fourth (new)",
+        "reply fourth (new)",
+    ], _contents(second.messages)
+
+
+def test_marked_refresh_with_no_identity_match_fails_closed(
+    tmp_path, monkeypatch,
+):
+    """P4: an unknown boundary must not become ``len(copy)``.
+
+    With a persisted frontier but no row-id/content match between the copy and
+    origin, identity-less origin rows cannot be proven new.  The refresh keeps
+    the copy unchanged instead of admitting removed rows by position.
+    """
+    sid = "claimed-no-match-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    session.messages = [
+        {"role": "user", "content": "webui owned", "timestamp": 99.0},
+    ]
+    session.truncation_state_db_row_frontier = 4
+    session.truncation_state_db_row_count = None
+    session.save()
+    _reload_from_disk()
+
+    origin_rows = [
+        {"role": "user", "content": "removed one", "timestamp": 1.0},
+        {"role": "assistant", "content": "removed two", "timestamp": 2.0},
+        {"role": "user", "content": "unverified new", "timestamp": 3.0},
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    assert _contents(result.messages) == ["webui owned"], _contents(result.messages)
+    assert routes._admitted_origin_row_count(result.messages, origin_rows) is None

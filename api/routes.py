@@ -7245,8 +7245,10 @@ def _admitted_origin_row_count(current_messages, origin_messages):
     if boundary:
         return boundary
 
-    # Nothing matched: the copy's own length is the only boundary available.
-    return len(current_messages)
+    # Nothing matched: the copy's provenance cannot establish a boundary.
+    # Returning a position here would make the merge admit identity-less
+    # origin rows and could resurrect removed rows.  Unknown is not a boundary.
+    return None
 
 
 def _merge_new_origin_rows_by_row_frontier(
@@ -7275,12 +7277,12 @@ def _merge_new_origin_rows_by_row_frontier(
     The copy's order is preserved: the retained rows keep their positions and
     the newly admitted origin rows are appended in origin order.
 
-    ``position_boundary`` is the fallback authority for origin rows that carry
-    no durable row id at all (an origin reader that cannot supply one): those
-    rows are placed by POSITION, so the boundary is the position the origin
-    transcript had reached when the copy was truncated.  Row identity stays
-    the authority whenever it is available, because a position cannot survive
-    the transcript shrinking.
+    ``position_boundary`` is the compatibility fallback only when ``frontier``
+    is ``None``.  It is used for origin readers that cannot supply durable row
+    ids at all, where an explicit legacy count is the only available boundary.
+    Once a row-id frontier exists, identity-less origin rows are not admitted:
+    a count can be stale after an earlier refresh or meaningless after
+    compression, so position alone cannot prove that a row is genuinely new.
     """
     current_messages = list(current_messages or [])
     origin_messages = list(origin_messages or [])
@@ -7403,6 +7405,13 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False,
                     latest_messages,
                     legacy_count,
                 )
+                if frontier is not None:
+                    # Persist the translated authority on the session.  Leaving
+                    # it only in this local variable makes the next refresh
+                    # re-translate an already-advanced count against a possibly
+                    # compressed/re-stitched origin, where the same position
+                    # can name a much newer row and swallow genuinely new rows.
+                    s.truncation_state_db_row_frontier = frontier
             if frontier is not None or legacy_count is not None:
                 # Marked (truncated) copy: admit exactly the origin rows the
                 # copy has not seen yet, judged by row identity.  The frontier
@@ -7410,18 +7419,15 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False,
                 # transcript shrinks (a count would move backwards with it
                 # and re-admit the removed rows).
                 #
-                # When no row identity can be proven on the origin rows at all
-                # (a reader that cannot supply one), the legacy count is the
-                # boundary and the rows are placed by POSITION.
+                # Position is only a compatibility fallback when NO row-id
+                # frontier could be proven.  Once a frontier exists, an
+                # identity-less origin row cannot be placed safely: the legacy
+                # count may already have advanced or the origin may have been
+                # compressed, so admitting by position could restore a removed
+                # row.  Unknown identity therefore fails closed.
                 s.messages = _merge_new_origin_rows_by_row_frontier(
                     current_messages, latest_messages, frontier,
-                    position_boundary=(
-                        legacy_count
-                        if legacy_count is not None
-                        else _admitted_origin_row_count(
-                            current_messages, latest_messages,
-                        )
-                    ),
+                    position_boundary=(legacy_count if frontier is None else None),
                 )
                 # Keep the legacy count marker in step with what the copy now
                 # holds, for readers that still consume it.  It only ever
@@ -7517,8 +7523,13 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False,
         _apply_source_meta(s)
         s.save(touch_updated_at=False)
     else:
-        # Regular CLI/agent sessions: import full message history
-        msgs = get_cli_session_messages(sid, profile=cli_meta.get("profile"))
+        # Regular CLI/agent sessions: import full message history.  Preserve
+        # durable row identity from the first claim so a later truncation can
+        # name the exact origin boundary instead of inferring it from a copy
+        # whose default projection stamped only native-image/api_content rows.
+        msgs = _read_cli_session_messages_with_row_identity(
+            sid, profile=cli_meta.get("profile"),
+        )
         if not msgs:
             raise KeyError(sid)
         s = import_cli_session(
@@ -12289,7 +12300,10 @@ def _claim_or_synthesize_cli_session(sid: str, cli_meta: dict = None):
         return None, "was_webui"
     if cli_meta is None:
         cli_meta = _lookup_cli_session_metadata(sid) or {}
-    msgs = get_cli_session_messages(sid)
+    # Keep durable origin identity on the claimed copy from the first read.
+    # The default projection only stamps native-image/api_content rows; a
+    # later truncation needs every origin row's id to record the true frontier.
+    msgs = _read_cli_session_messages_with_row_identity(sid)
     if not msgs:
         return None, "no_foreign_state"
     # TUI/Desktop sessions often have empty cli_meta (they don't appear in
@@ -23529,7 +23543,9 @@ def handle_post(handler, parsed) -> bool:
                 s.platform = cli_meta.get("platform")
                 s.save(touch_updated_at=False)
             else:
-                msgs = get_cli_session_messages(sid, profile=cli_meta.get("profile"))
+                msgs = _read_cli_session_messages_with_row_identity(
+                    sid, profile=cli_meta.get("profile"),
+                )
                 if not msgs:
                     return bad(handler, "Session not found", 404)
                 s = import_cli_session(
@@ -38029,7 +38045,7 @@ def _handle_session_import_cli(handler, body):
             requested_profile=refresh_profile,
             allow_all_profiles=allow_all_profiles,
         )
-        fresh_msgs = get_cli_session_messages(
+        fresh_msgs = _read_cli_session_messages_with_row_identity(
             sid,
             profile=(cli_meta or {}).get("profile") or refresh_profile,
         )
@@ -38114,7 +38130,7 @@ def _handle_session_import_cli(handler, body):
         sid,
         cli_meta.get("profile") if cli_meta else (requested_profile if allow_all_profiles else None),
     )
-    msgs = get_cli_session_messages(sid, profile=profile)
+    msgs = _read_cli_session_messages_with_row_identity(sid, profile=profile)
     if not msgs:
         return bad(handler, "Session not found in CLI store", 404)
 

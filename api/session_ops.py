@@ -19,7 +19,7 @@ from bisect import bisect_left
 from typing import Any
 
 from api.config import LOCK, _get_session_agent_lock
-from api.models import get_session, SESSIONS
+from api.models import get_session, SESSIONS, _state_db_row_identity
 from api.agent_sessions import normalize_agent_session_source
 from api.process_event_utils import is_hidden_transcript_row
 
@@ -759,29 +759,6 @@ def _truncation_watermark_for(messages):
         return 0.0
 
 
-def _max_state_db_row_id(messages):
-    """Return the highest ``_state_db_row_id`` present in *messages*, or None.
-
-    WebUI-native turns have no durable row id; only rows projected from
-    state.db carry one.  The value is used by the chat-start refresh to tell
-    "rows the user truncated away" from "rows the origin client added later".
-    """
-    highest = None
-    for msg in messages or []:
-        if not isinstance(msg, dict):
-            continue
-        raw = msg.get('_state_db_row_id')
-        if raw is None:
-            continue
-        try:
-            value = int(raw)
-        except (TypeError, ValueError):
-            continue
-        if highest is None or value > highest:
-            highest = value
-    return highest
-
-
 def _state_db_row_count_for_session(sid, *, profile=None):
     """Return the number of state.db rows for *sid* at truncation time.
 
@@ -817,10 +794,16 @@ def _truncation_state_db_row_frontier(messages):
     COUNT keeps pointing at rows the previous refresh had already appended,
     while a row id keeps naming the same boundary.
 
-    Returns ``None`` when no origin row identity can be proven, in which case
-    the caller falls back to the legacy count-based marker.
+    Returns ``None`` when the last copy row has no proven origin identity, in
+    which case the caller falls back to the legacy count-based marker.  An
+    earlier stamped row is not enough: default CLI projections historically
+    attached ids only to native-image/api_content rows, so using the maximum
+    stamped id would record a frontier below rows the copy had already
+    consumed and let the next refresh duplicate or restore them.
     """
-    return _max_state_db_row_id(messages)
+    if not messages:
+        return None
+    return _state_db_row_identity(messages[-1])
 
 
 def _merge_truncation_state_db_row_frontier(prior_frontier, cut_frontier):
@@ -1198,12 +1181,12 @@ def truncate_session_at_keep(session, keep: int) -> tuple[int, int]:
     # are not swallowed by a frontier read from the origin's own tail.
     #
     # #9369 second cut: this copy may already have been truncated once, so
-    # the rows it still holds are a shortened list whose max row id sits
-    # BELOW the frontier the earlier cut recorded.  Keep the higher marker so
-    # a repeated cut never moves the frontier backwards and resurrects the
-    # rows removed earlier; the copy's own evidence is still the only source
-    # (never the origin tail), so genuinely newer origin rows are not
-    # swallowed.
+    # the last row it still holds can sit BELOW the frontier the earlier cut
+    # recorded.  Replacing the marker with that lower value would move the
+    # boundary backwards and let the rows removed by the first cut resurrect
+    # on the next refresh, so the frontier only ever moves forward.  Either
+    # side may be ``None`` (no proven origin row identity on that cut); the
+    # other one still stands.
     session.truncation_state_db_row_frontier = (
         _merge_truncation_state_db_row_frontier(
             getattr(session, "truncation_state_db_row_frontier", None),
