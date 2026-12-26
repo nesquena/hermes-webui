@@ -5545,6 +5545,94 @@ def _is_deleted_steer_row(m, deleted_set, session_id=None) -> bool:
     return _steer_deleted_identity(m.get('content')) in deleted_set
 
 
+def _stamp_steer_ids(messages, steer_ids):
+    """Assign acceptance IDs in transcript order, including candidate rows.
+
+    Replay copies with the same text and timestamp share one ID. Already stamped
+    rows consume their record too, so a later unstamped row cannot incorrectly
+    receive an older duplicate's ID.
+    """
+    ids_by_text = {}
+    for rec in steer_ids or []:
+        if not isinstance(rec, dict) or rec.get('steer_id') is None or rec.get('text') is None:
+            continue
+        identity = _steer_deleted_identity(rec.get('text'))
+        ids_by_text.setdefault(identity, []).append(str(rec['steer_id']))
+
+    replay_ids = {}
+    for msg in messages:
+        if not (
+            isinstance(msg, dict)
+            and msg.get('role') == 'user'
+            and (
+                msg.get('display_kind') == 'steer'
+                or '[OUT-OF-BAND USER MESSAGE' in _message_text(msg.get('content'))
+            )
+        ):
+            continue
+        identity = _steer_deleted_identity(msg.get('content'))
+        replay_key = (identity, msg.get('timestamp'))
+        if replay_key in replay_ids:
+            if not msg.get('steer_id'):
+                msg['steer_id'] = replay_ids[replay_key]
+            continue
+        pending = ids_by_text.get(identity)
+        if not pending:
+            continue
+        current_id = msg.get('steer_id')
+        if current_id:
+            current_id = str(current_id)
+            replay_ids[replay_key] = current_id
+            try:
+                pending.remove(current_id)
+            except ValueError:
+                pass
+            continue
+        steer_id = pending.pop(0)
+        msg['steer_id'] = steer_id
+        replay_ids[replay_key] = steer_id
+
+
+def _drop_deleted_steer_rows(messages, deleted_steers, session_id=None):
+    """Drop deleted steer rows while preserving distinct identical sends.
+
+    A dual ``session_id:steer_id`` marker identifies one steer and removes all
+    of its replay copies. A legacy normalized-text marker drops only the most
+    recent occurrence, so earlier identical sends remain visible.
+    """
+    messages = list(messages or [])
+    deleted_set = set(deleted_steers or [])
+    if not deleted_set:
+        return messages
+
+    def id_deleted(msg):
+        return bool(
+            session_id
+            and isinstance(msg, dict)
+            and msg.get('steer_id')
+            and f"{session_id}:{msg.get('steer_id')}" in deleted_set
+            and _is_deleted_steer_row(msg, deleted_set, session_id)
+        )
+
+    _deleted_last_idx = {}
+    for idx, msg in enumerate(messages):
+        if id_deleted(msg) or not _is_deleted_steer_row(msg, deleted_set, session_id):
+            continue
+        _deleted_last_idx[_steer_deleted_identity(msg.get('content'))] = idx
+
+    kept = []
+    for idx, msg in enumerate(messages):
+        if id_deleted(msg):
+            continue
+        if (
+            _is_deleted_steer_row(msg, deleted_set, session_id)
+            and _deleted_last_idx.get(_steer_deleted_identity(msg.get('content'))) == idx
+        ):
+            continue
+        kept.append(msg)
+    return kept
+
+
 def _assistant_content_part_is_tool_use(part) -> bool:
     """Return True when a content[] part represents a tool invocation boundary."""
     if not isinstance(part, dict):
@@ -12159,20 +12247,11 @@ def _merge_display_messages_after_agent_result(
     previous_context = _drop_synthetic_control_messages(previous_context)
     result_messages = _drop_synthetic_control_messages(result_messages)
     if not result_messages:
-        # Even with no agent delta, honor user deletions: a steer recorded in
-        # session.deleted_steers must not survive in the transcript.
-        _del_set = set(deleted_steers or [])
-        if _del_set:
-            # Only the MOST RECENT occurrence of each deleted identity —
-            # earlier identical steers from previous turns stay.
-            _last_idx = {}
-            for _i, _m in enumerate(previous_display):
-                if _is_deleted_steer_row(_m, _del_set, session_id):
-                    _last_idx[_steer_deleted_identity(_m.get('content'))] = _i
-            return [m for _i, m in enumerate(previous_display)
-                    if not (_is_deleted_steer_row(m, _del_set, session_id)
-                            and _last_idx.get(_steer_deleted_identity(m.get('content'))) == _i)]
-        return previous_display
+        # Even with no agent delta, honor user deletions. Stamp first so a
+        # dual session_id:steer_id marker also matches an unstamped row.
+        if steer_ids:
+            _stamp_steer_ids(previous_display, steer_ids)
+        return _drop_deleted_steer_rows(previous_display, deleted_steers, session_id)
     active_turn_row_index = _find_active_turn_checkpoint_index(
         result_messages, previous_context, _active_turn_identity, msg_text,
     )
@@ -12426,21 +12505,10 @@ def _merge_display_messages_after_agent_result(
         candidates = turn_candidates
 
     merged = previous_display[:]
-    # Stamp steer_id on steer rows lacking one, from the acceptance
-    # records — a one-time stamp by normalized text, after which all
-    # matching is by id, not text.
+    # Stamp both durable and newly returned rows before deletion matching.
+    # Acceptance records are consumed in transcript order, not by first text.
     if steer_ids:
-        _id_by_text = {}
-        for _rec in (steer_ids or []):
-            if isinstance(_rec, dict) and _rec.get('steer_id') and _rec.get('text'):
-                _id_by_text.setdefault(_rec['text'], _rec['steer_id'])
-        for _m in merged:
-            if (isinstance(_m, dict) and _m.get('role') == 'user'
-                    and _m.get('display_kind') == 'steer'
-                    and not _m.get('steer_id')):
-                _sid = _id_by_text.get(_steer_deleted_identity(_m.get('content')))
-                if _sid:
-                    _m['steer_id'] = _sid
+        _stamp_steer_ids(merged + candidates, steer_ids)
     seen = {_message_identity(m) for m in merged}
     current_user_key = _message_identity({'role': 'user', 'content': msg_text})
     current_user_in_candidates = any(
@@ -12612,14 +12680,9 @@ def _merge_display_messages_after_agent_result(
     # id=None copies). Keep the first occurrence of each distinct steer.
     # Also drop steers the user deleted (recorded in session.deleted_steers) so
     # the merge does not re-append them from the AI's context.
-    _deleted_set = set(deleted_steers or [])
-    # Only the MOST RECENT occurrence of each deleted identity is dropped —
-    # earlier identical steers from previous turns must stay.
-    _deleted_last_idx = {}
-    for _i, _m in enumerate(merged):
-        if _is_deleted_steer_row(_m, _deleted_set, session_id):
-            # Key by the dual primary key when stamped, else by text identity.
-            _deleted_last_idx[(f"{session_id}:{_m.get('steer_id')}" if session_id and _m.get('steer_id') else _steer_deleted_identity(_m.get('content')))] = _i
+    # Drop deleted steers before deduplication. ID-based markers remove all
+    # replay copies; legacy text markers retain the most-recent-only rule.
+    merged = _drop_deleted_steer_rows(merged, deleted_steers, session_id)
     _seen_steers = set()
     _deduped = []
     for _i, m in enumerate(merged):
@@ -12632,13 +12695,6 @@ def _merge_display_messages_after_agent_result(
             )
         ):
             _skey = _message_identity(m)
-            # Drop if the user deleted this steer. The identity normalization is
-            # shared with the /api/session/delete-steer endpoint (_steer_deleted_identity)
-            # so a display_kind=None steer carrying the OOB marker matches too.
-            # Drop only the MOST RECENT occurrence of a deleted identity —
-            # earlier identical steers from previous turns stay.
-            if _is_deleted_steer_row(m, _deleted_set, session_id) and _deleted_last_idx.get((f"{session_id}:{m.get('steer_id')}" if session_id and m.get('steer_id') else _steer_deleted_identity(m.get('content')))) == _i:
-                continue
             if _skey is not None:
                 # P1 fix (#6): include the timestamp in the dedupe key. The
                 # identity tuple is text-only, so two steers the user sent at

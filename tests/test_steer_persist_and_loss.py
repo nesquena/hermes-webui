@@ -89,6 +89,44 @@ def test_merge_stamps_steer_id_and_drops_by_id():
     )
 
 
+def test_merge_stamps_candidate_steer_before_deleted_id_filter():
+    previous = [{"role": "user", "content": "prompt", "timestamp": 1}]
+    candidate = {
+        "role": "user", "content": "continue", "display_kind": "steer", "timestamp": 3,
+    }
+    result = previous + [candidate, dict(candidate), {"role": "assistant", "content": "answer", "timestamp": 4}]
+    merged = _merge_display_messages_after_agent_result(
+        previous, previous, result, "prompt",
+        deleted_steers=["sess-1:1"],
+        steer_ids=[{"steer_id": "1", "text": "continue"}],
+        session_id="sess-1",
+    )
+    assert not [m for m in merged if m.get("display_kind") == "steer"], merged
+
+
+def test_merge_consumes_duplicate_steer_ids_in_transcript_order():
+    previous = [
+        {"role": "user", "content": "continue", "display_kind": "steer", "timestamp": 3},
+        {"role": "user", "content": "continue", "display_kind": "steer", "timestamp": 5},
+        {"role": "user", "content": "continue", "display_kind": "steer", "timestamp": 7},
+    ]
+    result = previous + [{"role": "assistant", "content": "answer", "timestamp": 6}]
+    merged = _merge_display_messages_after_agent_result(
+        previous, previous, result, "prompt",
+        deleted_steers=["sess-1:2"],
+        steer_ids=[
+            {"steer_id": "1", "text": "continue"},
+            {"steer_id": "2", "text": "continue"},
+            {"steer_id": "3", "text": "continue"},
+        ],
+        session_id="sess-1",
+    )
+    steers = [m for m in merged if m.get("display_kind") == "steer"]
+    assert len(steers) == 2, merged
+    assert [m["timestamp"] for m in steers] == [3, 7], merged
+    assert [m["steer_id"] for m in steers] == ["1", "3"], merged
+
+
 def test_delete_only_drops_most_recent_identical_steer():
     # Behavioral: two identical "continue" steers, one deleted — only
     # the MOST RECENT occurrence drops; the earlier one stays.
