@@ -13874,12 +13874,14 @@ def _metadata_only_message_summary(sid: str, profile: str | None = None, sidecar
     sidecar_count = 0
     sidecar_last_message_at = 0.0
     if sidecar_session:
-        if getattr(sidecar_session, "_loaded_metadata_only", False):
+        sidecar_messages = getattr(sidecar_session, "messages", None)
+        if getattr(sidecar_session, "_loaded_metadata_only", False) or sidecar_messages is None:
             sidecar_count = _numeric_count(getattr(sidecar_session, "_metadata_message_count", None))
             if sidecar_count <= 0:
-                sidecar_count = _numeric_count(sidecar_session.compact().get("message_count"))
+                compact = getattr(sidecar_session, "compact", None)
+                sidecar_count = _numeric_count(compact().get("message_count")) if callable(compact) else 0
         else:
-            sidecar_count = len(sidecar_session.messages or [])
+            sidecar_count = len(sidecar_messages or [])
             if getattr(sidecar_session, "pending_user_message", None):
                 sidecar_count = max(sidecar_count, 1)
         try:
