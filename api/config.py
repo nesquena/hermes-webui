@@ -14790,6 +14790,7 @@ _SETTINGS_DEFAULTS = {
     "voice_continuous": False,
     "voice_silence_ms": 1800,
     "raw_audio_mode": False,
+    "voice_mode_summary": "off",  # voice mode spoken summary: off | short | detailed
     "theme": "dark",  # light | dark | system
     "skin": "default",  # accent color skin: default | ares | mono | graphite | slate | poseidon | sisyphus | charizard | sienna | catppuccin | nous
     "font_size": "default",  # small | default | large | xlarge
@@ -14875,6 +14876,7 @@ _SETTINGS_SPEECH_KEYS = {
     "voice_continuous",
     "voice_silence_ms",
     "raw_audio_mode",
+    "voice_mode_summary",
 }
 _SETTINGS_PERSISTED_SPEECH_KEYS_FIELD = "persisted_speech_keys"
 _SETTINGS_LEGACY_DROP_KEYS = {
@@ -15121,6 +15123,7 @@ _SETTINGS_ENUM_VALUES = {
     "default_message_mode": {"queue", "interrupt", "steer"},
     "chat_activity_display_mode": {"compact_worklog", "transparent_stream", "hide_all_activity"},
     "structured_code_default_view": {"auto", "on", "off"},
+    "voice_mode_summary": {"off", "short", "detailed"},
 }
 _SETTINGS_INT_RANGES = {
     "pinned_sessions_limit": (1, 99),

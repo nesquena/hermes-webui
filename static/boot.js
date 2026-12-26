@@ -2066,6 +2066,7 @@ window.renderTranscript=function(container, messages, opts){
   const label=$('voiceModeLabel');
   const micBtn=$('btnMic');
   const ta=$('msg');
+  const summaryPicker=$('voiceModePicker');
 
   if(!modeBtn||!bar||!indicator||!label) return;
 
@@ -2079,17 +2080,346 @@ window.renderTranscript=function(container, messages, opts){
     catch(_){ return false; }
   }
   let _voiceModeActive=false;
+  let _voicePickerTimer=null;
+  let _voicePickerPress=null;
+  let _voicePickerOpen=false;
+  let _voicePickerSuppressClick=false;
 
   function _applyVoiceModePref(){
     const enabled = _voiceModePrefEnabled();
     modeBtn.style.display = enabled ? '' : 'none';
-    if(!enabled && _voiceModeActive) _deactivate();
+    if(!enabled){
+      try{ localStorage.removeItem('hermes-voice-mode-active'); }catch(_){}
+      if(_voiceModeActive) _deactivate();
+    }
   }
   _applyVoiceModePref();
   // Expose so the settings pane can re-apply immediately on toggle.
   window._applyVoiceModePref = _applyVoiceModePref;
 
+  function _voiceSummaryModeValue(){
+    if(window._voiceModeSummarySupported===false) return 'off';
+    try{
+      const value=localStorage.getItem('hermes-voice-mode-summary');
+      return (value==='short'||value==='detailed')?value:'off';
+    }catch(_){ return 'off'; }
+  }
+
+  function _voiceSummaryModeLabel(value){
+    const keys={off:'settings_voice_summary_off',short:'settings_voice_summary_short',detailed:'settings_voice_summary_detailed'};
+    const label=(typeof t==='function')?t(keys[value]):value;
+    return label||value;
+  }
+
+  function _syncVoiceSummaryPicker(){
+    if(!summaryPicker) return;
+    const supported=window._voiceModeSummarySupported!==false;
+    const current=_voiceSummaryModeValue();
+    summaryPicker.setAttribute('aria-disabled',supported?'false':'true');
+    summaryPicker.querySelectorAll('.voice-mode-picker-option').forEach(function(option){
+      option.disabled=!supported;
+      const selected=supported&&option.dataset.value===current;
+      option.classList.toggle('selected',selected);
+      option.classList.remove('drag-over');
+      option.setAttribute('aria-selected',selected?'true':'false');
+    });
+  }
+
+  async function _applyVoiceSummaryMode(value){
+    if(value!=='off'&&value!=='short'&&value!=='detailed') return;
+    if(window._voiceModeSummarySupported===false){
+      if(typeof showToast==='function') showToast('Voice mode summaries are unavailable on gateway-backed sessions',3000);
+      _syncVoiceSummaryPicker();
+      return;
+    }
+    const previous=_voiceSummaryModeValue();
+    try{
+      if(typeof api==='function'){
+        const saved=await (api('/api/settings',{method:'POST',body:JSON.stringify({voice_mode_summary:value})}));
+        if(saved&&saved.error) throw new Error(saved.error);
+      }else if(typeof fetch==='function'){
+        const response=await fetch(new URL('api/settings',document.baseURI||location.href).href,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({voice_mode_summary:value})});
+        if(!response||response.ok===false) throw new Error('HTTP '+(response?response.status:''));
+      }else{
+        return;
+      }
+    }catch(_){
+      if(typeof showToast==='function') showToast((typeof t==='function'?t('settings_save_failed'):'Save failed: ')+_voiceSummaryModeLabel(value),2500);
+      const select=document.getElementById('settingsVoiceModeSummary');
+      if(select&&window._voiceModeSummarySupported!==false) select.value=previous;
+      _syncVoiceSummaryPicker();
+      return;
+    }
+    try{ localStorage.setItem('hermes-voice-mode-summary',value); }catch(_){}
+    const select=document.getElementById('settingsVoiceModeSummary');
+    if(select) select.value=value;
+    _syncVoiceSummaryPicker();
+    const title=(typeof t==='function')?t('settings_label_voice_mode_summary'):'Voice mode summary';
+    if(typeof showToast==='function') showToast(title+': '+_voiceSummaryModeLabel(value),1500);
+    // Long-press Off is also the explicit exit gesture for voice mode.
+    if(value==='off'&&_voiceModeActive) _deactivate();
+  }
+
+  function _voicePickerOptionAt(x,y){
+    if(typeof document==='undefined'||typeof document.elementFromPoint!=='function') return null;
+    const element=document.elementFromPoint(x,y);
+    return element&&element.closest?element.closest('.voice-mode-picker-option'):null;
+  }
+
+  function _voicePickerHighlight(option){
+    if(!summaryPicker) return;
+    summaryPicker.querySelectorAll('.voice-mode-picker-option').forEach(function(item){
+      item.classList.toggle('drag-over',item===option);
+    });
+  }
+
+  function _openVoicePicker(focusOption){
+    if(!summaryPicker||_voicePickerOpen) return;
+    _voicePickerOpen=true;
+    _syncVoiceSummaryPicker();
+    summaryPicker.hidden=false;
+    summaryPicker.style.visibility='hidden';
+    const buttonRect=modeBtn.getBoundingClientRect();
+    const pickerRect=summaryPicker.getBoundingClientRect();
+    const left=Math.round(Math.min(Math.max(8,buttonRect.left),Math.max(8,window.innerWidth-pickerRect.width-8)));
+    let top=Math.round(buttonRect.top-pickerRect.height-10);
+    if(top<8) top=Math.round(Math.min(window.innerHeight-pickerRect.height-8,buttonRect.bottom+10));
+    summaryPicker.style.left=left+'px';
+    summaryPicker.style.top=top+'px';
+    summaryPicker.style.visibility='';
+    modeBtn.setAttribute('aria-expanded','true');
+    if(focusOption){
+      const selected=summaryPicker.querySelector('.voice-mode-picker-option:not([disabled]).selected')
+        ||summaryPicker.querySelector('.voice-mode-picker-option:not([disabled])');
+      if(selected){
+        _voicePickerHighlight(selected);
+        try{ selected.focus(); }catch(_){}
+      }
+    }
+  }
+
+  function _closeVoicePicker(){
+    if(!summaryPicker) return;
+    _voicePickerOpen=false;
+    summaryPicker.hidden=true;
+    modeBtn.setAttribute('aria-expanded','false');
+    summaryPicker.querySelectorAll('.voice-mode-picker-option').forEach(function(option){
+      option.classList.remove('drag-over');
+    });
+  }
+
+  function _voicePickerDown(event){
+    if(!summaryPicker) return;
+    if(event.pointerType==='mouse'&&event.button!==0) return;
+    // Touch is handled by touch events below: Chrome may cancel a captured
+    // pointer as soon as the finger starts dragging, which closes the menu.
+    if(event.pointerType==='touch') return;
+    _voicePickerPress={id:event.pointerId,x:event.clientX,y:event.clientY};
+    clearTimeout(_voicePickerTimer);
+    try{ modeBtn.setPointerCapture(event.pointerId); }catch(_){}
+    _voicePickerTimer=setTimeout(function(){
+      _voicePickerTimer=null;
+      if(!_voicePickerPress) return;
+      _voicePickerSuppressClick=true;
+      _openVoicePicker();
+    },450);
+  }
+
+  function _voicePickerMove(event){
+    if(!_voicePickerPress||event.pointerId!==_voicePickerPress.id) return;
+    if(!_voicePickerOpen){
+      const dx=event.clientX-_voicePickerPress.x;
+      const dy=event.clientY-_voicePickerPress.y;
+      if(Math.sqrt(dx*dx+dy*dy)>10){
+        clearTimeout(_voicePickerTimer);
+        _voicePickerTimer=null;
+        _voicePickerPress=null;
+      }
+      return;
+    }
+    if(event.cancelable) event.preventDefault();
+    _voicePickerHighlight(_voicePickerOptionAt(event.clientX,event.clientY));
+  }
+
+  function _voicePickerUp(event){
+    if(!_voicePickerPress||event.pointerId!==_voicePickerPress.id) return;
+    clearTimeout(_voicePickerTimer);
+    _voicePickerTimer=null;
+    const wasOpen=_voicePickerOpen;
+    const option=wasOpen?_voicePickerOptionAt(event.clientX,event.clientY):null;
+    const value=option?option.dataset.value:null;
+    _voicePickerPress=null;
+    if(wasOpen){
+      _closeVoicePicker();
+      _voicePickerSuppressClick=true;
+      setTimeout(function(){ _voicePickerSuppressClick=false; },700);
+      if(value) _applyVoiceSummaryMode(value);
+    }
+  }
+
+  function _voicePickerCancel(event){
+    // A touch pointercancel belongs to the browser taking over the gesture;
+    // the touchmove/touchend pair still owns selection, so do not close it.
+    if(event&&event.pointerType==='touch'&&_voicePickerPress&&_voicePickerPress.touch) return;
+    if(_voicePickerTimer){ clearTimeout(_voicePickerTimer); _voicePickerTimer=null; }
+    _voicePickerPress=null;
+    if(_voicePickerOpen){
+      _closeVoicePicker();
+      _voicePickerSuppressClick=true;
+      setTimeout(function(){ _voicePickerSuppressClick=false; },700);
+    }
+  }
+
+  function _voicePickerTouchStart(event){
+    if(!summaryPicker||_voicePickerOpen) return;
+    if(!event.touches||event.touches.length!==1) return;
+    const touch=event.changedTouches&&event.changedTouches[0]||event.touches[0];
+    if(!touch) return;
+    // Own the touch gesture: suppress native scroll, text selection, and the
+    // browser long-press menu while we decide between tap and drag-select.
+    if(event.cancelable) event.preventDefault();
+    _voicePickerPress={id:'touch',x:touch.clientX,y:touch.clientY,touch:true};
+    clearTimeout(_voicePickerTimer);
+    _voicePickerTimer=setTimeout(function(){
+      _voicePickerTimer=null;
+      if(!_voicePickerPress||!_voicePickerPress.touch) return;
+      _voicePickerSuppressClick=true;
+      _openVoicePicker();
+    },450);
+  }
+
+  function _voicePickerTouchMove(event){
+    if(!_voicePickerPress||!_voicePickerPress.touch) return;
+    const touch=event.touches&&event.touches[0];
+    if(!touch) return;
+    if(!_voicePickerOpen){
+      const dx=touch.clientX-_voicePickerPress.x;
+      const dy=touch.clientY-_voicePickerPress.y;
+      if(Math.sqrt(dx*dx+dy*dy)>10){
+        clearTimeout(_voicePickerTimer);
+        _voicePickerTimer=null;
+        _voicePickerPress=null;
+      }
+      return;
+    }
+    if(event.cancelable) event.preventDefault();
+    _voicePickerHighlight(_voicePickerOptionAt(touch.clientX,touch.clientY));
+  }
+
+  function _voicePickerTouchEnd(event){
+    if(!_voicePickerPress||!_voicePickerPress.touch) return;
+    clearTimeout(_voicePickerTimer);
+    _voicePickerTimer=null;
+    const touch=event.changedTouches&&event.changedTouches[0]||event.touches&&event.touches[0];
+    const wasOpen=_voicePickerOpen;
+    const option=wasOpen&&touch?_voicePickerOptionAt(touch.clientX,touch.clientY):null;
+    const value=option?option.dataset.value:null;
+    _voicePickerPress=null;
+    if(wasOpen){
+      if(event.cancelable) event.preventDefault();
+      _closeVoicePicker();
+      _voicePickerSuppressClick=true;
+      setTimeout(function(){ _voicePickerSuppressClick=false; },700);
+      if(value) _applyVoiceSummaryMode(value);
+    }else{
+      // touchstart was preventDefault()'d, so no synthetic click will follow;
+      // invoke the normal toggle directly, then suppress any stray click.
+      if(event.cancelable) event.preventDefault();
+      try{ if(typeof modeBtn.onclick==='function') modeBtn.onclick(); }catch(_){}
+      _voicePickerSuppressClick=true;
+      setTimeout(function(){ _voicePickerSuppressClick=false; },500);
+    }
+  }
+
+  function _voicePickerTouchCancel(){
+    if(!_voicePickerPress||!_voicePickerPress.touch) return;
+    _voicePickerCancel();
+  }
+
+  function _voicePickerKeydown(event){
+    if(!_voicePickerOpen) return;
+    const options=Array.from(summaryPicker.querySelectorAll('.voice-mode-picker-option:not([disabled])'));
+    if(!options.length) return;
+    const active=(document.activeElement&&document.activeElement.closest)
+      ?document.activeElement.closest('.voice-mode-picker-option')
+      :null;
+    let idx=options.indexOf(active);
+    if(event.key==='ArrowDown'||event.key==='ArrowUp'){
+      event.preventDefault();
+      if(idx<0) idx=options.findIndex(function(option){ return option.classList.contains('selected'); });
+      if(idx<0) idx=0;
+      const next=event.key==='ArrowDown'?(idx+1)%options.length:(idx-1+options.length)%options.length;
+      _voicePickerHighlight(options[next]);
+      try{ options[next].focus(); }catch(_){}
+      return;
+    }
+    if(event.key==='Home'||event.key==='End'){
+      event.preventDefault();
+      const next=event.key==='Home'?0:options.length-1;
+      _voicePickerHighlight(options[next]);
+      try{ options[next].focus(); }catch(_){}
+      return;
+    }
+    if(event.key==='Enter'||event.key===' '||event.key==='Spacebar'){
+      event.preventDefault();
+      const option=active||options.find(function(item){ return item.classList.contains('selected'); });
+      if(!option) return;
+      const value=option.dataset.value;
+      _closeVoicePicker();
+      if(value) _applyVoiceSummaryMode(value);
+      try{ modeBtn.focus(); }catch(_){}
+      return;
+    }
+    if(event.key==='Escape'||event.key==='Tab'){
+      if(event.key==='Escape') event.preventDefault();
+      _closeVoicePicker();
+      try{ modeBtn.focus(); }catch(_){}
+    }
+  }
+
+  function _initVoiceSummaryPicker(){
+    if(!summaryPicker) return;
+    _syncVoiceSummaryPicker();
+    modeBtn.addEventListener('pointerdown',_voicePickerDown);
+    modeBtn.addEventListener('touchstart',_voicePickerTouchStart,{passive:false});
+    modeBtn.addEventListener('keydown',function(event){
+      if(event.key==='ArrowDown'||event.key==='ContextMenu'||(event.shiftKey&&event.key==='F10')){
+        event.preventDefault();
+        _openVoicePicker(true);
+      }
+    });
+    window.addEventListener('pointermove',_voicePickerMove,{passive:false});
+    window.addEventListener('pointerup',_voicePickerUp);
+    window.addEventListener('pointercancel',_voicePickerCancel);
+    window.addEventListener('touchmove',_voicePickerTouchMove,{passive:false});
+    window.addEventListener('touchend',_voicePickerTouchEnd);
+    window.addEventListener('touchcancel',_voicePickerTouchCancel);
+    modeBtn.addEventListener('contextmenu',function(event){ event.preventDefault(); });
+    document.addEventListener('contextmenu',function(event){
+      if(_voicePickerOpen||_voicePickerPress) event.preventDefault();
+    },true);
+    summaryPicker.addEventListener('keydown',_voicePickerKeydown);
+    summaryPicker.addEventListener('click',function(event){
+      const option=event.target.closest('.voice-mode-picker-option');
+      if(!option) return;
+      event.preventDefault();
+      if(_voicePickerSuppressClick||option.disabled) return;
+      const value=option.dataset.value;
+      _closeVoicePicker();
+      if(value) _applyVoiceSummaryMode(value);
+      try{ modeBtn.focus(); }catch(_){}
+    });
+    document.addEventListener('pointerdown',function(event){
+      if(_voicePickerOpen&&event.target!==modeBtn&&!summaryPicker.contains(event.target)) _closeVoicePicker();
+    },true);
+  }
+
   let _voiceModeState='idle'; // idle | listening | thinking | speaking
+  let _voiceTurnWatch=null;
+  let _voiceTurnBaseline=null;
+  let _voiceTurnBaselineSid=null;
+  let _voiceRestoreTimer=null;
+  let _voiceRestorePending=false;
   let _recognition=null;
   let _silenceTimer=null;
   // Capture the session id at thinking-time so the TTS callback won't read
@@ -2177,6 +2507,46 @@ window.renderTranscript=function(container, messages, opts){
     if(!_voiceModeActive||_voiceModeState!=='speaking') return;
     _scheduleVoiceMicRearm(500);
   };
+  function _splitBrowserTtsText(text, maxLen){
+    const clean=String(text||'').replace(/\s+/g,' ').trim();
+    if(!clean) return [];
+    const max=Math.max(80,maxLen||180);
+    const sentences=clean.match(/[^.!?。！？；]+[.!?。！？；]+(?:["')\]}…」』】）]+)?|[^.!?。！？；]+$/g)||[clean];
+    const chunks=[];
+
+    function splitLong(sentence){
+      const words=sentence.split(/\s+/).filter(Boolean);
+      let line='';
+      const flushLine=function(){ if(line){ chunks.push(line); line=''; } };
+      for(const word of words){
+        if(word.length>max){
+          flushLine();
+          const chars=Array.from(word);
+          for(let i=0;i<chars.length;i+=max){
+            const part=chars.slice(i,i+max).join('');
+            if(part) chunks.push(part);
+          }
+          continue;
+        }
+        if(line&&(line.length+1+word.length)>max) flushLine();
+        line=line?line+' '+word:word;
+      }
+      flushLine();
+    }
+
+    let current='';
+    const flush=()=>{ if(current.trim()) chunks.push(current.trim()); current=''; };
+    for(const raw of sentences){
+      const sentence=raw.trim();
+      if(!sentence) continue;
+      if(sentence.length>max){ flush(); splitLong(sentence); continue; }
+      if(current&&(current.length+1+sentence.length)>max) flush();
+      current=current?current+' '+sentence:sentence;
+    }
+    flush();
+    return chunks;
+  }
+
   function _armBrowserTtsRecovery(clean, rate){
     // Capture this turn's generation: if a replacement playback claims a new
     // one, these recovery timers are stale and must never reopen the mic.
@@ -2193,17 +2563,20 @@ window.renderTranscript=function(container, messages, opts){
       _clearBrowserTtsRecovery();
       _startListening();
     },watchdogMs);
-    _browserTtsKeepAlive=setInterval(()=>{
-      if(!_voiceModeActive||_voiceModeState!=='speaking'||_ttsGeneration!==_gen){
-        _clearBrowserTtsRecovery();
-        return;
-      }
-      if(!speechSynthesis.speaking) return;
-      try{
-        speechSynthesis.pause();
-        speechSynthesis.resume();
-      }catch(_){}
-    },10000);
+    const _androidTts=/Android/i.test((typeof navigator!=='undefined'&&navigator.userAgent)||'');
+    if(!_androidTts){
+      _browserTtsKeepAlive=setInterval(()=>{
+        if(!_voiceModeActive||_voiceModeState!=='speaking'||_ttsGeneration!==_gen){
+          _clearBrowserTtsRecovery();
+          return;
+        }
+        if(!speechSynthesis.speaking) return;
+        try{
+          speechSynthesis.pause();
+          speechSynthesis.resume();
+        }catch(_){}
+      },10000);
+    }
   }
 
   function _setState(state){
@@ -2218,6 +2591,7 @@ window.renderTranscript=function(container, messages, opts){
 
   function _startListening(){
     if(!_voiceModeActive) return;
+    _voiceRestorePending=false;
     if(_micOriginNeedsSecureContext()){
       _deactivate();
       showToast(t('mic_insecure_origin'));
@@ -2236,6 +2610,9 @@ window.renderTranscript=function(container, messages, opts){
     _recognition.onstart=()=>{ _finalText=''; };
 
     _recognition.onresult=(event)=>{
+      // A late result from a recognizer that was aborted for TTS must not
+      // write into the composer or schedule another send.
+      if(_voiceModeState!=='listening') return;
       // Reset silence timer on any result
       clearTimeout(_silenceTimer);
       let interim='';
@@ -2270,9 +2647,11 @@ window.renderTranscript=function(container, messages, opts){
     _recognition.onerror=(event)=>{
       clearTimeout(_silenceTimer);
       if(event.error==='no-speech'||event.error==='aborted'){
-        // Restart if still active
-        if(_voiceModeActive){
-          setTimeout(()=>{ if(_voiceModeActive) _startListening(); },800);
+        // Restart only if the recognizer still owns the listening state.
+        // Aborting for TTS fires 'aborted' after we switch to speaking; that
+        // must not reopen the mic underneath the playback.
+        if(_voiceModeActive&&_voiceModeState==='listening'){
+          setTimeout(()=>{ if(_voiceModeActive&&_voiceModeState==='listening') _startListening(); },800);
         }
         return;
       }
@@ -2282,9 +2661,9 @@ window.renderTranscript=function(container, messages, opts){
         showToast(messageKey?t(messageKey):t('mic_error')+event.error);
         return;
       }
-      // Other errors — try to restart
-      if(_voiceModeActive){
-        setTimeout(()=>{ if(_voiceModeActive) _startListening(); },1500);
+      // Other errors — try to restart only while still listening.
+      if(_voiceModeActive&&_voiceModeState==='listening'){
+        setTimeout(()=>{ if(_voiceModeActive&&_voiceModeState==='listening') _startListening(); },1500);
       }
     };
 
@@ -2306,14 +2685,98 @@ window.renderTranscript=function(container, messages, opts){
     // Pin the active session id so the TTS callback won't speak a different
     // session's reply if the user navigates away mid-stream.
     _voiceModeThinkingSid=(typeof S!=='undefined'&&S.session)?S.session.session_id:null;
+    _voiceTurnBaseline=_voiceTurnBaselineIndex();
+    _voiceTurnBaselineSid=_voiceModeThinkingSid;
     try{ if(_recognition) _recognition.abort(); }catch(_){}
     _recognition=null;
     // send() is global from boot.js
     if(typeof send==='function') send();
+    _voiceTurnWatchStart();
   }
 
-  function _speakResponse(){
+  function _voiceAssistantRowIndex(row){
+    if(!row) return null;
+    let idx=(row.dataset&&(row.dataset.sessionMsgIdx||row.dataset.msgIdx))||null;
+    if((idx===''||idx==null)&&row.querySelector){
+      const seg=row.querySelector('.assistant-segment[data-session-msg-idx], .assistant-segment[data-msg-idx]');
+      if(seg&&seg.dataset) idx=seg.dataset.sessionMsgIdx||seg.dataset.msgIdx||null;
+    }
+    const n=Number(idx);
+    return Number.isFinite(n)?n:null;
+  }
+
+  function _voiceTurnBaselineIndex(){
+    const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
+    let max=null;
+    rows.forEach(function(row){
+      if(row.closest&&row.closest('[data-live-assistant="1"]')) return;
+      const n=_voiceAssistantRowIndex(row);
+      if(n!==null) max=max===null?n:Math.max(max,n);
+    });
+    return max;
+  }
+
+  function _voiceLastAssistantRowForTurn(){
+    const currentSid=(typeof S!=='undefined'&&S.session)?S.session.session_id:null;
+    if(_voiceTurnBaselineSid&&currentSid&&currentSid!==_voiceTurnBaselineSid){
+      _voiceTurnBaseline=null;
+      _voiceTurnBaselineSid=null;
+    }
+    const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
+    for(let i=rows.length-1;i>=0;i--){
+      const row=rows[i];
+      if(_voiceTurnBaseline!==null&&_voiceTurnBaseline!==undefined){
+        const n=_voiceAssistantRowIndex(row);
+        if(n!==null&&n<=_voiceTurnBaseline) continue;
+      }
+      return row;
+    }
+    return null;
+  }
+
+  function _voiceTurnWatchStop(){
+    if(_voiceTurnWatch){ clearInterval(_voiceTurnWatch); _voiceTurnWatch=null; }
+  }
+
+  function _voiceTurnWatchStart(){
+    _voiceTurnWatchStop();
+    let ticks=0;
+    _voiceTurnWatch=setInterval(()=>{
+      ticks++;
+      if(!_voiceModeActive||_voiceModeState!=='thinking'){ _voiceTurnWatchStop(); return; }
+      // 480 * 250ms = 120s. If the agent never settles, release the mic rather
+      // than leaving voice mode permanently stuck in 'thinking'.
+      if(ticks>480){ _voiceTurnWatchStop(); if(_voiceModeActive) _startListening(); return; }
+      const last=_voiceLastAssistantRowForTurn();
+      if(!last) return;
+      const speech=String(last.dataset.speechText||'').trim();
+      const raw=String(last.dataset.rawText||'').trim();
+      const busy=(typeof S!=='undefined')?!!S.busy:false;
+      // A live stream without a settled spoken summary is not ready yet.
+      if(!speech&&busy) return;
+      const marker=speech||raw;
+      if(!marker) return;
+      if(last.dataset.voiceTurnSpoken===marker){ _voiceTurnWatchStop(); return; }
+      _voiceTurnWatchStop();
+      last.dataset.voiceTurnSpoken=marker;
+      _speakResponse({rearm:true});
+    },250);
+  }
+
+  function _voiceModeNoteTurnStarted(sid){
     if(!_voiceModeActive) return;
+    _voiceModeThinkingSid=sid||((typeof S!=='undefined'&&S.session)?S.session.session_id:null);
+    _voiceTurnBaseline=_voiceTurnBaselineIndex();
+    _voiceTurnBaselineSid=_voiceModeThinkingSid;
+    _setState('thinking');
+    _voiceTurnWatchStart();
+  }
+
+  function _speakResponse(opts){
+    if(!_voiceModeActive) return;
+    const _rearm=!(opts&&opts.rearm===false);
+    const _resumeOrIdle=()=>{ if(_rearm) _startListening(); else _setState('idle'); };
+    const _finishVoiceSpeech=(delay)=>{ if(_rearm) _scheduleVoiceMicRearm(delay); else _setState('idle'); };
     // Bail out if the user navigated to a different session between send and
     // stream completion. The patched autoReadLastAssistant fires globally;
     // without this guard it would TTS-read the wrong session's last assistant
@@ -2321,18 +2784,22 @@ window.renderTranscript=function(container, messages, opts){
     const currentSid=(typeof S!=='undefined'&&S.session)?S.session.session_id:null;
     if(_voiceModeThinkingSid && currentSid && currentSid!==_voiceModeThinkingSid){
       _voiceModeThinkingSid=null;
-      _startListening();
+      _resumeOrIdle();
       return;
     }
     _voiceModeThinkingSid=null;
     _setState('speaking');
 
-    // Find last assistant message
+    // Find the current turn's assistant message (not a previous row left in
+    // place by hide-all-activity or a rebuilt live shell).
     const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
-    if(!rows.length){ _startListening(); return; }
-    const last=rows[rows.length-1];
-    const rawText=last.dataset.rawText||'';
-    if(!rawText.trim()){ _startListening(); return; }
+    const last=(typeof _voiceLastAssistantRowForTurn==='function')
+      ?_voiceLastAssistantRowForTurn()
+      :(rows.length?rows[rows.length-1]:null);
+    if(!last){ _resumeOrIdle(); return; }
+    const speechText=String(last.dataset.speechText||'').trim();
+    const rawText=speechText||last.dataset.rawText||'';
+    if(!rawText.trim()){ _resumeOrIdle(); return; }
 
     // Strip for TTS (reuse existing helper if available)
     let clean=rawText;
@@ -2349,7 +2816,7 @@ window.renderTranscript=function(container, messages, opts){
         .replace(/\n/g,' ')
         .trim();
     }
-    if(!clean){ _startListening(); return; }
+    if(!clean){ _resumeOrIdle(); return; }
 
     // Canonical replacement boundary — the same stop/start boundary as
     // autoReadLastAssistant()/speakMessage(). Entering voice-mode speech
@@ -2392,27 +2859,27 @@ window.renderTranscript=function(container, messages, opts){
             URL.revokeObjectURL(url);
             if(!_owns()) return;
             _ttsSpeaking=false;
-            _scheduleVoiceMicRearm(500);
+            _finishVoiceSpeech(500);
           };
           audio.onerror=function(){
             if(_playingEdgeAudio===audio) _playingEdgeAudio=null;
             URL.revokeObjectURL(url);
             if(!_owns()) return;
             _ttsSpeaking=false;
-            _scheduleVoiceMicRearm(1000);
+            _finishVoiceSpeech(1000);
           };
           audio.play().catch(function(){
             if(_playingEdgeAudio===audio) _playingEdgeAudio=null;
             URL.revokeObjectURL(url);
             if(!_owns()) return;
             _ttsSpeaking=false;
-            _scheduleVoiceMicRearm(1000);
+            _finishVoiceSpeech(1000);
           });
         })
         .catch(function(){
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(1000);
+          _finishVoiceSpeech(1000);
         });
       return;
     }
@@ -2441,27 +2908,27 @@ window.renderTranscript=function(container, messages, opts){
           URL.revokeObjectURL(url);
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(500);
+          _finishVoiceSpeech(500);
         };
         audio.onerror = () => {
           if(_playingEdgeAudio===audio) _playingEdgeAudio=null;
           URL.revokeObjectURL(url);
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(1000);
+          _finishVoiceSpeech(1000);
         };
         audio.play().catch(e => {
           if(_playingEdgeAudio===audio) _playingEdgeAudio=null;
           URL.revokeObjectURL(url);
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(1000);
+          _finishVoiceSpeech(1000);
         });
       })
       .catch(() => {
         if(!_owns()) return;
         _ttsSpeaking=false;
-        _scheduleVoiceMicRearm(1000);
+        _finishVoiceSpeech(1000);
       });
       return;
     }
@@ -2492,27 +2959,27 @@ window.renderTranscript=function(container, messages, opts){
           URL.revokeObjectURL(url);
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(500);
+          _finishVoiceSpeech(500);
         };
         audio.onerror = () => {
           if(_playingEdgeAudio===audio) _playingEdgeAudio=null;
           URL.revokeObjectURL(url);
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(1000);
+          _finishVoiceSpeech(1000);
         };
         audio.play().catch(() => {
           if(_playingEdgeAudio===audio) _playingEdgeAudio=null;
           URL.revokeObjectURL(url);
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(1000);
+          _finishVoiceSpeech(1000);
         });
       })
       .catch(() => {
         if(!_owns()) return;
         _ttsSpeaking=false;
-        _scheduleVoiceMicRearm(1000);
+        _finishVoiceSpeech(1000);
       });
       return;
     }
@@ -2548,70 +3015,76 @@ window.renderTranscript=function(container, messages, opts){
           URL.revokeObjectURL(url);
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(500);
+          _finishVoiceSpeech(500);
         };
         audio.onerror = () => {
           if(_playingEdgeAudio===audio) _playingEdgeAudio=null;
           URL.revokeObjectURL(url);
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(1000);
+          _finishVoiceSpeech(1000);
         };
         audio.play().catch(e => {
           if(_playingEdgeAudio===audio) _playingEdgeAudio=null;
           URL.revokeObjectURL(url);
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(1000);
+          _finishVoiceSpeech(1000);
         });
       })
       .catch(() => {
         if(!_owns()) return;
         _ttsSpeaking=false;
-        _scheduleVoiceMicRearm(1000);
+        _finishVoiceSpeech(1000);
       });
       return;
     }
-    const utter=new SpeechSynthesisUtterance(clean);
-
-    // Apply saved voice preferences
+    // Chrome (especially Android) truncates a single utterance at roughly
+    // 200-250 chars. Speak sentence-sized chunks sequentially so the whole
+    // summary is heard, then re-arm only after the final chunk.
+    // Keep this call defensive: the Node TTS race harness extracts
+    // _speakResponse without its sibling helper.
+    const chunks=(typeof _splitBrowserTtsText==='function')?_splitBrowserTtsText(clean,180):[clean];
+    if(!chunks.length){ _resumeOrIdle(); return; }
     const savedVoice=localStorage.getItem('hermes-tts-voice');
     const voices=speechSynthesis.getVoices();
-    if(savedVoice&&voices.length){
-      const match=voices.find(v=>v.name===savedVoice);
-      if(match) utter.voice=match;
-    }
+    const voiceMatch=(savedVoice&&voices.length)?voices.find(v=>v.name===savedVoice):null;
     const savedRate=parseFloat(localStorage.getItem('hermes-tts-rate'));
-    if(!isNaN(savedRate)) utter.rate=Math.min(2,Math.max(0.5,savedRate));
+    const ttsRate=!isNaN(savedRate)?Math.min(2,Math.max(0.5,savedRate)):1;
     const savedPitch=parseFloat(localStorage.getItem('hermes-tts-pitch'));
-    if(!isNaN(savedPitch)) utter.pitch=Math.min(2,Math.max(0,savedPitch));
-
-    utter.onend=()=>{
-      // A stale utterance (replaced/stopped) must not resume listening under
-      // a newer playback — it would see state==='speaking' and reopen the mic.
-      if(_ttsGeneration!==_voiceGenStart) return;
+    const ttsPitch=!isNaN(savedPitch)?Math.min(2,Math.max(0,savedPitch)):1;
+    const _finishBrowser=()=>{
       _browserTtsSuppressNextErrorRearm=false;
       _clearBrowserTtsRecovery();
-      // After speaking, go back to listening
-      _scheduleVoiceMicRearm(500);
+      if(_rearm) _scheduleVoiceMicRearm(500); else _setState('idle');
     };
-    utter.onerror=()=>{
+    const _speakChunk=(idx)=>{
       if(_ttsGeneration!==_voiceGenStart) return;
-      _clearBrowserTtsRecovery();
-      if(_browserTtsSuppressNextErrorRearm){
-        _browserTtsSuppressNextErrorRearm=false;
-        return;
-      }
-      _scheduleVoiceMicRearm(1000);
+      if(idx>=chunks.length){ _finishBrowser(); return; }
+      const utter=new SpeechSynthesisUtterance(chunks[idx]);
+      if(voiceMatch) utter.voice=voiceMatch;
+      utter.rate=ttsRate;
+      utter.pitch=ttsPitch;
+      utter.onend=()=>{
+        // A stop/replacement invalidates the generation; never chain a new
+        // utterance under newer playback.
+        if(_ttsGeneration!==_voiceGenStart) return;
+        _speakChunk(idx+1);
+      };
+      utter.onerror=()=>{
+        if(_ttsGeneration!==_voiceGenStart) return;
+        _clearBrowserTtsRecovery();
+        if(_browserTtsSuppressNextErrorRearm){
+          _browserTtsSuppressNextErrorRearm=false;
+          return;
+        }
+        _finishVoiceSpeech(1000);
+      };
+      try{ speechSynthesis.speak(utter); }
+      catch(_){ _finishBrowser(); }
     };
-
-    _armBrowserTtsRecovery(clean, utter.rate);
-    try{
-      speechSynthesis.speak(utter);
-    }catch(_){
-      _clearBrowserTtsRecovery();
-      _scheduleVoiceMicRearm(1000);
-    }
+    _armBrowserTtsRecovery(clean, ttsRate);
+    _speakChunk(0);
   }
 
   // Hook into response completion — observe when the agent finishes
@@ -2642,10 +3115,37 @@ window.renderTranscript=function(container, messages, opts){
   // own speak-and-resume flow instead of the default auto-read.
   const _origAutoRead=(typeof autoReadLastAssistant==='function')?autoReadLastAssistant:null;
   window.autoReadLastAssistant=function(){
-    if(_voiceModeActive&&_voiceModeState==='thinking'){
-      _speakResponse();
+    const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
+    const last=_voiceModeActive
+      ?((typeof _voiceLastAssistantRowForTurn==='function')?_voiceLastAssistantRowForTurn():(rows.length?rows[rows.length-1]:null))
+      :(rows.length?rows[rows.length-1]:null);
+    const speech=last?String(last.dataset.speechText||'').trim():'';
+    const raw=last?String(last.dataset.rawText||'').trim():'';
+    const marker=speech||raw;
+    const hasSpeech=!!speech;
+    const busy=(typeof S!=='undefined')?!!S.busy:false;
+    // The watchdog may already own this turn. Never re-enter speech while the
+    // utterance is playing; a second _speakResponse() stops the first playback
+    // and is exactly the 'audio starts then cuts out' failure.
+    if(_voiceModeActive&&_voiceModeState==='speaking') return;
+    if(_voiceModeActive&&last&&marker&&last.dataset.voiceTurnSpoken===marker) return;
+    if(_voiceModeActive&&last&&marker&&(hasSpeech||busy===false)){
+      last.dataset.voiceTurnSpoken=marker;
+      const rearm=(_voiceModeState==='thinking'||_voiceModeState==='listening'||_voiceRestorePending);
+      clearTimeout(_silenceTimer);
+      if(typeof _recognition!=='undefined'&&_recognition){
+        try{_recognition.abort();}catch(_){}
+        _recognition=null;
+        // Android Chrome can drop speechSynthesis.speak() when it lands in the
+        // same tick as SpeechRecognition.abort(); let audio focus settle first.
+        _setState('speaking');
+        setTimeout(()=>{ if(_voiceModeActive) _speakResponse({rearm}); }, 250);
+      }else{
+        _speakResponse({rearm});
+      }
       return;
     }
+    if(_voiceModeActive&&!last) return;
     if(_origAutoRead) _origAutoRead.apply(this,arguments);
   };
 
@@ -2655,6 +3155,7 @@ window.renderTranscript=function(container, messages, opts){
       return;
     }
     _voiceModeActive=true;
+    try{ localStorage.setItem('hermes-voice-mode-active','true'); }catch(_){}
     modeBtn.classList.add('active');
     _setButtonTooltip(modeBtn, t('voice_mode_toggle_active'));
     showToast(t('voice_mode_active'),1500);
@@ -2670,6 +3171,12 @@ window.renderTranscript=function(container, messages, opts){
 
   function _deactivate(){
     _voiceModeActive=false;
+    _voiceTurnWatchStop();
+    _voiceTurnBaseline=null;
+    _voiceTurnBaselineSid=null;
+    _voiceRestorePending=false;
+    if(_voiceRestoreTimer){ clearTimeout(_voiceRestoreTimer); _voiceRestoreTimer=null; }
+    try{ localStorage.removeItem('hermes-voice-mode-active'); }catch(_){}
     _voiceModeState='idle';
     _voiceModeThinkingSid=null;
     _browserTtsSuppressNextErrorRearm=false;
@@ -2689,7 +3196,43 @@ window.renderTranscript=function(container, messages, opts){
     autoResize();
   }
 
+  function _restoreVoiceModeActive(){
+    if(!_voiceModePrefEnabled()) return;
+    if(_micOriginNeedsSecureContext()) return;
+    let saved=false;
+    try{ saved=localStorage.getItem('hermes-voice-mode-active')==='true'; }catch(_){ return; }
+    if(!saved) return;
+    _voiceModeActive=true;
+    _voiceRestorePending=true;
+    modeBtn.classList.add('active');
+    _setButtonTooltip(modeBtn, t('voice_mode_toggle_active'));
+    const startWhenReady=function(){
+      _voiceRestoreTimer=null;
+      if(!_voiceModeActive) return;
+      if(typeof S==='undefined'||!S._bootReady){
+        _voiceRestoreTimer=setTimeout(startWhenReady,250);
+        return;
+      }
+      // Boot marks itself ready just before a restored conversation's
+      // inflight check finishes. Wait one tick so a running conversation is
+      // detected and we do not open the mic into a fresh composer.
+      _voiceRestoreTimer=setTimeout(function(){
+        _voiceRestoreTimer=null;
+        if(!_voiceModeActive||_voiceModeState!=='idle') return;
+        if(typeof S!=='undefined'&&S.busy){ _setState('thinking'); return; }
+        _startListening();
+      },500);
+    };
+    if(typeof S!=='undefined'&&S._bootReady){
+      if(S.busy) _setState('thinking');
+      else startWhenReady();
+    }else{
+      startWhenReady();
+    }
+  }
+
   modeBtn.onclick=()=>{
+    if(_voicePickerSuppressClick){ _voicePickerSuppressClick=false; return; }
     if(_voiceModeActive){
       _deactivate();
       showToast(t('voice_mode_off'),1500);
@@ -2702,6 +3245,9 @@ window.renderTranscript=function(container, messages, opts){
   window._voiceModeActive=()=>_voiceModeActive;
   window._voiceModeDeactivate=_deactivate;
   window._voiceModeImmediateSend=_voiceModeSend;
+  window._voiceModeNoteTurnStarted=_voiceModeNoteTurnStarted;
+  _restoreVoiceModeActive();
+  _initVoiceSummaryPicker();
 })();
 function _currentSessionIsReusableEmptyChat(){
   if(!S.session) return false;
@@ -4018,6 +4564,14 @@ window._applyTitlebarProfileVisibility=_applyTitlebarProfileVisibility;
 
 function _mirrorSpeechSettingsFromServer(s){
   if(!s||typeof s!=='object') return;
+  const summarySupported = !(
+    s.voice_mode_summary_supported === false
+    || String(s.webui_chat_backend||'').toLowerCase()==='gateway'
+  );
+  window._voiceModeSummarySupported = summarySupported;
+  if(!summarySupported){
+    try{ localStorage.removeItem('hermes-voice-mode-summary'); }catch(_){ }
+  }
   const persistedSpeechKeys = new Set(
     Array.isArray(s.persisted_speech_keys) ? s.persisted_speech_keys : []
   );
@@ -4033,6 +4587,7 @@ function _mirrorSpeechSettingsFromServer(s){
     voice_continuous:false,
     voice_silence_ms:1800,
     raw_audio_mode:false,
+    voice_mode_summary:'off',
   };
   const cachedValue=(storageKey)=>{
     try{return localStorage.getItem(storageKey);}catch(_){return null;}
@@ -4071,11 +4626,15 @@ function _mirrorSpeechSettingsFromServer(s){
     ['tts_rate','hermes-tts-rate'],
     ['tts_pitch','hermes-tts-pitch'],
     ['voice_silence_ms','hermes-voice-silence-ms'],
+    ['voice_mode_summary','hermes-voice-mode-summary'],
   ].forEach(([settingKey,storageKey])=>{
     if(hasServerValue(settingKey)){
       try{localStorage.setItem(storageKey,String(resolveScalar(settingKey,storageKey)));}catch(_){}
     }
   });
+  if(!summarySupported){
+    try{ localStorage.removeItem('hermes-voice-mode-summary'); }catch(_){ }
+  }
   if(hasServerValue('raw_audio_mode')){
     const rawAudioMode=resolveBool('raw_audio_mode','hermes-raw-audio-mode');
     if(typeof window._applyRawAudioModePreference==='function'){

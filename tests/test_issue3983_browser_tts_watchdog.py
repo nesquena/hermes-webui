@@ -41,6 +41,7 @@ def test_browser_tts_watchdog_rearms_listening_if_onend_drops():
     assert "speechSynthesis.cancel()" in arm_body
     assert "_startListening();" in arm_body
     assert "_browserTtsKeepAlive=setInterval" in arm_body
+    assert "_androidTts=" in arm_body
     assert "speechSynthesis.pause();" in arm_body
     assert "speechSynthesis.resume();" in arm_body
 
@@ -48,7 +49,6 @@ def test_browser_tts_watchdog_rearms_listening_if_onend_drops():
 def test_browser_tts_callbacks_and_deactivate_clear_recovery_handles():
     src = (REPO / "static" / "boot.js").read_text(encoding="utf-8")
     speak_body = _extract_function(src, "_speakResponse")
-    assert "const utter=new SpeechSynthesisUtterance(clean);" in speak_body
     assert "utter.onend=()=>{" in speak_body
     assert "utter.onerror=()=>{" in speak_body
     assert speak_body.count("_clearBrowserTtsRecovery();") >= 2, (
@@ -59,7 +59,10 @@ def test_browser_tts_callbacks_and_deactivate_clear_recovery_handles():
     # timer re-checks active/speaking/generation before reopening the mic.
     assert "_scheduleVoiceMicRearm(500);" in speak_body
     assert "if(_browserTtsSuppressNextErrorRearm){" in speak_body
-    assert "_armBrowserTtsRecovery(clean, utter.rate);" in speak_body
+    assert "_splitBrowserTtsText(clean,180)" in speak_body
+    assert "_armBrowserTtsRecovery(clean, ttsRate);" in speak_body
+    assert "const utter=new SpeechSynthesisUtterance(chunks[idx]);" in speak_body
+    assert "_speakChunk(idx+1);" in speak_body
 
     deactivate_body = _extract_function(src, "_deactivate")
     assert "_clearBrowserTtsRecovery();" in deactivate_body, (
@@ -97,3 +100,10 @@ def test_edge_audio_branch_stays_separate():
     assert "_armBrowserTtsRecovery" not in edge_body, (
         "The browser speechSynthesis workaround must not be injected into the Edge audio branch."
     )
+
+
+def test_browser_tts_sentence_chunks_stay_under_android_limit():
+    src = (REPO / "static" / "boot.js").read_text(encoding="utf-8")
+    assert "function _splitBrowserTtsText(text, maxLen)" in src
+    assert "const chunks=(typeof _splitBrowserTtsText==='function')?_splitBrowserTtsText(clean,180):[clean];" in src
+    assert "_speakChunk(0);" in src

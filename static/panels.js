@@ -9662,12 +9662,14 @@ const _SETTINGS_SPEECH_STORAGE_KEYS={
   voice_continuous:'hermes-voice-continuous',
   voice_silence_ms:'hermes-voice-silence-ms',
   raw_audio_mode:'hermes-raw-audio-mode',
+  voice_mode_summary:'hermes-voice-mode-summary',
 };
 const _SETTINGS_SPEECH_CONTROL_IDS={
   raw_audio_mode:'settingsRawAudio',
   tts_enabled:'settingsTtsEnabled',
   tts_auto_read:'settingsTtsAutoRead',
   voice_mode_button:'settingsVoiceModeEnabled',
+  voice_mode_summary:'settingsVoiceModeSummary',
   tts_engine:'settingsTtsEngine',
   tts_voice:'settingsTtsVoice',
   tts_rate:'settingsTtsRate',
@@ -9939,6 +9941,8 @@ function _speechPreferencesPayloadFromUi(){
   if(ttsPitchSlider) _setOwnedSpeechPayload(payload,'tts_pitch',parseFloat(ttsPitchSlider.value));
   const voiceModeCb=$('settingsVoiceModeEnabled');
   if(voiceModeCb) _setOwnedSpeechPayload(payload,'voice_mode_button',voiceModeCb.checked);
+  const voiceSummarySel=$('settingsVoiceModeSummary');
+  if(voiceSummarySel&&!voiceSummarySel.disabled) _setOwnedSpeechPayload(payload,'voice_mode_summary',voiceSummarySel.value);
   const rawAudioCb=$('settingsRawAudio');
   _setOwnedSpeechPayload(payload,'raw_audio_mode',rawAudioCb?rawAudioCb.checked:localStorage.getItem('hermes-raw-audio-mode')==='true');
   _setOwnedSpeechPayload(payload,'voice_continuous',localStorage.getItem('hermes-voice-continuous')==='true');
@@ -10770,6 +10774,7 @@ async function loadSettingsPanel(){
       tts_enabled:'settingsTtsEnabled',
       tts_auto_read:'settingsTtsAutoRead',
       voice_mode_button:'settingsVoiceModeEnabled',
+      voice_mode_summary:'settingsVoiceModeSummary',
       tts_engine:'settingsTtsEngine',
       tts_voice:'settingsTtsVoice',
       tts_rate:'settingsTtsRate',
@@ -10889,6 +10894,24 @@ async function loadSettingsPanel(){
         _setControlUnappliedNote(this,!mirrorOk);
         if(typeof window._applyVoiceModePref==='function') window._applyVoiceModePref();
         if(typeof window._applyComposerFooterVisibilitySettings==='function') window._applyComposerFooterVisibilitySettings();
+        _schedulePreferencesAutosave();
+      };
+    }
+    const voiceSummarySel=$('settingsVoiceModeSummary');
+    if(voiceSummarySel){
+      const summaryBackendBlocked = String((settings && settings.webui_chat_backend) || '').toLowerCase() === 'gateway';
+      voiceSummarySel.disabled = summaryBackendBlocked;
+      voiceSummarySel.title = summaryBackendBlocked
+        ? 'Voice mode summaries are unavailable on gateway-backed sessions.'
+        : '';
+      voiceSummarySel.value = summaryBackendBlocked
+        ? 'off'
+        : _speechSetting('voice_mode_summary','hermes-voice-mode-summary','off');
+      voiceSummarySel.onchange=function(){
+        const mirrorOk=_writeSettingsStorageMirror('hermes-voice-mode-summary',this.value);
+        _markSpeechPreferenceChanged('voice_mode_summary');
+        delete _unappliedSpeechServerValues['voice_mode_summary'];
+        _setControlUnappliedNote(this,!mirrorOk);
         _schedulePreferencesAutosave();
       };
     }

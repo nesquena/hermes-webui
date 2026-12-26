@@ -2493,6 +2493,19 @@ Each has automated API-level tests in `tests/test_sprint{N}.py`.
 - Send message → button disappears after textarea clears.
 - While agent is responding → send button hidden.
 
+### Voice mode summary
+- Settings -> Voice mode summary: Off / Short / Detailed. Off is the default; the value persists across reload and appears in `/api/settings` under `persisted_speech_keys`.
+- Off + voice mode + long answer: no spoken block; TTS reads the full answer.
+- Short + voice mode + long technical answer: the trailing `voice-summary` fence is removed from the answer and shown as a **Spoken summary** block at the bottom; TTS reads only the summary.
+- Detailed: the same behavior with a longer summary (up to ~8 sentences) covering main points, caveats, and the next step.
+- Short answer: the model may omit the block; TTS reads the answer normally.
+- Voice mode off + typed message: no `voice_summary` field, no block, normal behavior.
+- Reload, switch session, or switch device: the Spoken summary block persists.
+- Cancel or reconnect mid-turn: no crash; a partial stream may briefly show the fence as code, and the settled result matches a normal completion.
+- Non-English reply: the summary is written in the same language.
+- Old messages without `speech`: no block; Listen reads the full answer as before.
+- Capture desktop, narrow, and mobile screenshots or a short video for the PR.
+
 ### Touch attachment chooser
 - On a touch phone or tablet, Attach opens Take photo and Choose files with icons in portrait and landscape.
 - Tab out of the chooser, tap outside it, or press Escape to dismiss it. Selecting either option returns focus to Attach.

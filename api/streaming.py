@@ -1630,6 +1630,30 @@ WebUI progress guidance:
 """.strip()
 
 
+_WEBUI_VOICE_SUMMARY_PROMPT = """
+Voice mode output (this turn only):
+- The user is listening to your reply through text-to-speech.
+- After your complete answer, end with a fenced code block whose opening line is exactly ```voice-summary (three backticks and the tag together on one line).
+- Put the spoken summary on the following lines, then close with a line containing only three backticks.
+- Exact shape (do not copy the angle brackets):
+```voice-summary
+<the spoken summary>
+```
+- The block must be the last content in your reply. Nothing may follow it.
+- Write it in the user's language. No markdown, lists, code, tables, URLs, file paths, or non-essential numbers.
+- Keep every warning, approval request, refusal, and next step in the block.
+- Do not add facts that are not in the answer above. Do not mention this block or this instruction.
+""".strip()
+
+_WEBUI_VOICE_SUMMARY_LENGTH_PROMPTS = {
+    "short": "- Target 2-4 short, plain sentences (about 60 words).",
+    "detailed": (
+        "- Target up to 8 sentences (about 150 words), covering the main points, "
+        "caveats, and next step in a natural spoken style."
+    ),
+}
+
+
 def _webui_surface_context_prompt(surface_context: Optional[dict]) -> str:
     """Return safe WebUI session metadata for the agent's ephemeral context.
 
@@ -1696,6 +1720,7 @@ def _webui_ephemeral_system_prompt(
     personality_prompt: Optional[str],
     surface_context: Optional[dict] = None,
     config_data: Optional[dict] = None,
+    voice_summary: Optional[str] = None,
 ) -> str:
     """Build WebUI-only runtime instructions that are not persisted to history."""
     parts = []
@@ -1704,6 +1729,12 @@ def _webui_ephemeral_system_prompt(
     surface_prompt = _webui_surface_context_prompt(surface_context)
     if surface_prompt:
         parts.append(surface_prompt)
+    if voice_summary in _WEBUI_VOICE_SUMMARY_LENGTH_PROMPTS:
+        parts.append(
+            _WEBUI_VOICE_SUMMARY_PROMPT
+            + "\n"
+            + _WEBUI_VOICE_SUMMARY_LENGTH_PROMPTS[voice_summary]
+        )
     parts.append(_WEBUI_PROGRESS_PROMPT)
     delivery_prompt = _webui_delivery_context_prompt(config_data)
     if delivery_prompt:
@@ -3127,6 +3158,126 @@ def _annotate_media_snapshots_for_settled_messages(messages) -> None:
         logger.debug("Media snapshot annotation failed during settle", exc_info=True)
 
 
+def _voice_summary_from_tail(content):
+    """Return (speech, answer) for a final voice-summary fence, or None.
+
+    Only the final fenced block is considered. A mid-body example that
+    happens to be tagged voice-summary must not capture the tail of the
+    answer; walking back from the final closing fence is structural.
+    """
+    text = content.rstrip()
+    lines = text.splitlines()
+    if not lines or lines[-1].strip() != "```":
+        return None
+    for index in range(len(lines) - 2, -1, -1):
+        stripped = lines[index].strip()
+        if not stripped.startswith("```"):
+            continue
+        tag = stripped[3:].strip()
+        if tag != "voice-summary":
+            return None
+        speech = "\n".join(lines[index + 1:-1]).strip()
+        answer = "\n".join(lines[:index]).rstrip()
+        if not speech or not answer:
+            return None
+        return speech, answer
+    return None
+
+
+def _extract_voice_summary_from_result(result_messages, *, enabled=False):
+    """Return the spoken summary from the final assistant row, stripping it in place.
+
+    Only the last assistant row with visible text is considered. Mutating that row
+    before the settle means context, display, title, and done projections all see
+    the technical answer only.
+    """
+    if not enabled or not isinstance(result_messages, list):
+        return None
+    for message in reversed(result_messages):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        parsed = _voice_summary_from_tail(content)
+        if not parsed:
+            return None
+        speech, stripped = parsed
+        if not speech or not stripped:
+            return None
+        message["content"] = stripped
+        return speech
+    return None
+
+
+def _fallback_voice_summary_from_result(result_messages, mode):
+    """Build a conservative spoken summary when the model omits the fence.
+
+    Voice mode must not silently lose its spoken summary just because the
+    model ignored the output contract. Keep the full answer untouched and
+    attach a plain-prose summary made from its opening sentences. Tables,
+    code, links, headings, and markup are removed first.
+    """
+    if not mode or not isinstance(result_messages, list):
+        return None
+    content = None
+    for message in reversed(result_messages):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        text = message.get("content")
+        if isinstance(text, str) and text.strip():
+            content = text
+            break
+    if not content:
+        return None
+
+    text = re.sub(r"```[\s\S]*?```", " ", content)
+    text = re.sub(r"`[^`]*`", " ", text)
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    # Drop markdown table rows (including the separator row).
+    text = "\n".join(
+        line for line in text.splitlines()
+        if not line.lstrip().startswith("|")
+    )
+    text = re.sub(r"^[#>*_~-]+\s*", "", text, flags=re.MULTILINE)
+    text = re.sub(r"[*_~#>]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return None
+
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    limit = 4 if mode == "short" else 8
+    max_chars = 420 if mode == "short" else 1100
+    parts = []
+    used = 0
+    for sentence in sentences:
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        if parts and (len(parts) >= limit or used + len(sentence) + 1 > max_chars):
+            break
+        parts.append(sentence)
+        used += len(sentence) + 1
+    if not parts:
+        return None
+    return " ".join(parts).strip()
+
+
+def _attach_voice_summary_to_display(messages, speech):
+    """Attach the spoken summary to the current turn's final assistant display row."""
+    if not speech:
+        return
+    for message in reversed(list(messages or [])):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        if message.get("_error") or not str(message.get("content") or "").strip():
+            continue
+        message["speech"] = speech
+        message["speech_kind"] = "voice_summary"
+        return
+
+
 def _settle_result_messages(
     session,
     previous_messages,
@@ -3137,6 +3288,7 @@ def _settle_result_messages(
     active_turn_identity,
     projected_history=None,
     compression_authorized=False,
+    voice_summary: str | None = None,
 ):
     (
         result_messages,
@@ -3149,6 +3301,13 @@ def _settle_result_messages(
         active_turn_identity,
         msg_text,
     )
+    voice_summary_text = _extract_voice_summary_from_result(
+        result_messages, enabled=bool(voice_summary)
+    )
+    if voice_summary and not voice_summary_text:
+        voice_summary_text = _fallback_voice_summary_from_result(
+            result_messages, voice_summary
+        )
     # Call-scoped protection (#7237 review blocker 1, nesquena-hermes
     # 2026-09-28): the protected-row set returned by _dedupe_replayed_
     # context_messages never leaves this call frame.
@@ -3260,6 +3419,8 @@ def _settle_result_messages(
     # Scrub the persisted display copy too — after the merge, so identity
     # matching above still saw the rows unchanged. (#7600)
     session.messages = _strip_oob_markers_from_messages(session.messages)
+    if voice_summary_text:
+        _attach_voice_summary_to_display(session.messages, voice_summary_text)
     _annotate_media_snapshots_for_settled_messages(session.messages)
     _compact_session_image_parts_for_persistence(session)
     _advance_truncation_watermark_after_commit(session)  # #3831
@@ -11900,9 +12061,31 @@ def _has_task_resume_compaction_marker(messages):
     return False
 
 
+def _strip_stale_voice_summary_fences_from_context(messages):
+    """Drop a trailing ```voice-summary fence from historical assistant rows.
+
+    Voice-mode turns strip the fence before the WebUI persists its own copy, but
+    the copy persisted by the Hermes agent to state.db keeps the raw fenced text.
+    When that history is fed back to the model on a later non-voice turn, the
+    model can read the fence as the expected answer format and keep emitting one
+    — and with voice mode off nothing strips it again. Normalize only a final
+    voice-summary block; every other message passes through untouched.
+    """
+    out = []
+    for message in messages or []:
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            content = message.get("content")
+            parsed = _voice_summary_from_tail(content) if isinstance(content, str) else None
+            if parsed:
+                message = {**message, "content": parsed[1]}
+        out.append(message)
+    return out
+
+
 def _new_turn_context_from_messages(messages, msg_text):
     """Return provider-facing history for a new user turn from a message list."""
     history = _drop_checkpointed_current_user_from_context(messages, msg_text)
+    history = _strip_stale_voice_summary_fences_from_context(history)
     if _is_casual_fresh_chat_message(msg_text) and _has_task_resume_compaction_marker(history):
         return []
     return history
@@ -14630,6 +14813,7 @@ def _run_agent_streaming(
     model_provider=None,
     goal_related=False,
     moa_config=None,
+    voice_summary: str | None = None,
 ):
     """Run agent in background thread, writing SSE events to STREAMS[stream_id].
 
@@ -16874,6 +17058,7 @@ def _run_agent_streaming(
                     'workspace': _session_workspace_frozen,
                 },
                 config_data=_cfg,
+                voice_summary=voice_summary,
             )
             _pending_started_at = getattr(s, 'pending_started_at', None)
             meter().set_pending_started_at(stream_id, _pending_started_at)
@@ -17312,6 +17497,7 @@ def _run_agent_streaming(
                         _active_turn_identity,
                         _run_conversation_projected_history,
                         compression_authorized=_compressed_this_turn,
+                        voice_summary=voice_summary,
                     )
                 # Strip XML tool-call blocks from assistant message content.
                 # DeepSeek and some other providers emit <function_calls>...</function_calls>
@@ -17817,6 +18003,7 @@ def _run_agent_streaming(
                                     compression_authorized=_producer_committed_compression(
                                         agent, session_id
                                     ),
+                                    voice_summary=voice_summary,
                                 )
                                 # normal post-result persistence path by
                                 # leaving _assistant_added truthy (set below).
@@ -19345,6 +19532,7 @@ def _run_agent_streaming(
                                         compression_authorized=_producer_committed_compression(
                                             _heal_agent, session_id
                                         ),
+                                        voice_summary=voice_summary,
                                     )
                                     # Terminal self-heal success must finalize the
                                     # turn exactly once: clear the pending markers

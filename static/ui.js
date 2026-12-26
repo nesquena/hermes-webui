@@ -12919,6 +12919,12 @@ function _playEdgeTtsChunked(text, btn){
   _playOne(0);
 }
 
+function _ttsSourceForRow(row){
+  const speech=row&&row.dataset?String(row.dataset.speechText||'').trim():'';
+  return speech||(row&&row.dataset?String(row.dataset.rawText||''):'');
+}
+window._ttsSourceForRow=_ttsSourceForRow;
+
 function speakMessage(btn){
   if(btn&&btn.dataset.speaking==='1'){
     stopTTS();
@@ -12927,7 +12933,7 @@ function speakMessage(btn){
   stopTTS();
 
   const row=btn?btn.closest('[data-raw-text]'):null;
-  const text=row?row.dataset.rawText:'';
+  const text=(typeof _ttsSourceForRow==='function')?_ttsSourceForRow(row):String((row&&row.dataset&&(row.dataset.speechText||row.dataset.rawText))||'');
   if(!text) return;
 
   const clean=_stripForTTS(text);
@@ -13304,7 +13310,7 @@ function autoReadLastAssistant(){
   const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
   if(!rows.length) return;
   const last=rows[rows.length-1];
-  const text=last.dataset.rawText||'';
+  const text=(typeof _ttsSourceForRow==='function')?_ttsSourceForRow(last):String((last&&last.dataset&&(last.dataset.speechText||last.dataset.rawText))||'');
   if(!text.trim()) return;
   const clean=_stripForTTS(text);
   if(!clean) return;
@@ -16139,6 +16145,13 @@ function _formatTurnTps(value){
 function isTpsDisplayEnabled(){
   return window._showTps===true;
 }
+function _spokenSummaryHtml(text){
+  const clean=String(text||'').trim();
+  if(!clean) return '';
+  const label=(typeof t==='function'?(t('spoken_summary_label')||''):'')||'Spoken summary';
+  return `<div class="spoken-summary" data-spoken-summary="1"><div class="spoken-summary-label">${esc(label)}</div><div class="spoken-summary-body">${esc(clean).replace(/\n/g,'<br>')}</div></div>`;
+}
+
 function _assistantRoleHtml(tsTitle='', tpsText=''){
   const _bn=assistantDisplayName();
   const tps=(isTpsDisplayEnabled()&&tpsText)?`<span class="msg-tps-inline" title="Tokens per second">${esc(tpsText)}</span>`:'';
@@ -23342,6 +23355,10 @@ function renderMessages(options){
         if(_ERR_MSG_RE.test(String(partDisplayText||'').trim())) orderedSeg.dataset.error='1';
         if(!firstSeg&&thinkingText&&window._showThinking!==false&&!((isCompactWorklogMode()||isTransparentStream())&&_assistantThinkingBelongsInWorklog(m, rawIdx, toolCallAssistantIdxs))) orderedSeg.insertAdjacentHTML('beforeend', _thinkingCardHtml(thinkingText));
         const isLastTextPart=partIdx===lastTextPartIdx;
+        const partSpeechText=(isLastTextPart&&!m._live&&m&&typeof m.speech==='string')
+          ?String(m.speech).trim():'';
+        if(partSpeechText) orderedSeg.dataset.speechText=partSpeechText;
+        const partSpeechHtml=partSpeechText?_spokenSummaryHtml(partSpeechText):'';
         const partBodyHtml=_getCachedRender(partDisplayText,false);
         // Message-level media snapshots: transparent ordered segments carry the
         // same per-message path→digest map as the main transcript; stamp it so
@@ -23352,6 +23369,13 @@ function renderMessages(options){
           orderedSeg.insertAdjacentHTML('beforeend', statusHtml);
         }
         _insertSegmentBlock(orderedSeg, `${isLastTextPart?filesHtml:''}<div class="msg-body">${(typeof m!=='undefined'&&m&&m._media_snapshots&&typeof m._media_snapshots==='object')?_stampMediaSnapshots(partBodyHtml,m._media_snapshots):partBodyHtml}</div>${isLastTextPart?footHtml:''}`);
+        const _partSpeechText=(isLastTextPart&&typeof m!=='undefined'&&m&&!m._live&&typeof m.speech==='string')?String(m.speech).trim():'';
+        if(_partSpeechText){
+          const _partSpeechHtml=_spokenSummaryHtml(_partSpeechText);
+          const _speechBody=orderedSeg.querySelector&&orderedSeg.querySelector('.msg-body');
+          if(_speechBody) _speechBody.insertAdjacentHTML('afterend',_partSpeechHtml);
+          else orderedSeg.insertAdjacentHTML('beforeend',_partSpeechHtml);
+        }
         blocks.appendChild(orderedSeg);
         if(!firstSeg) firstSeg=orderedSeg;
       });
@@ -23409,11 +23433,25 @@ function renderMessages(options){
       else if(window._showThinking!==false) seg.insertAdjacentHTML('beforeend', _thinkingCardHtml(thinkingText));
     }
     const hasVisibleBody=!!(String(content||'').trim()||filesHtml||recoveryHtml);
+    const speechText=(typeof m!=='undefined'&&m&&m.role!=='user'&&!m._live&&typeof m.speech==='string')
+      ?String(m.speech).trim():'';
+    const speechHtml=speechText?_spokenSummaryHtml(speechText):'';
+    if(speechText) seg.dataset.speechText=speechText;
     if(statusHtml){
       seg.insertAdjacentHTML('beforeend', statusHtml);
       if(hasVisibleBody) _insertSegmentBlock(seg, `${filesHtml}<div class="msg-body">${bodyHtml}</div>${footHtml}`);
+      if(speechHtml){
+        const _speechBody=seg.querySelector&&seg.querySelector('.msg-body');
+        if(_speechBody) _speechBody.insertAdjacentHTML('afterend',speechHtml);
+        else seg.insertAdjacentHTML('beforeend',speechHtml);
+      }
     }else if(hasVisibleBody){
       _insertSegmentBlock(seg, `${filesHtml}<div class="msg-body">${bodyHtml}</div>${footHtml}`);
+      if(speechHtml){
+        const _speechBody=seg.querySelector&&seg.querySelector('.msg-body');
+        if(_speechBody) _speechBody.insertAdjacentHTML('afterend',speechHtml);
+        else seg.insertAdjacentHTML('beforeend',speechHtml);
+      }
     }else if(!(thinkingText&&window._showThinking!==false&&!isSimplifiedToolCalling())){
       seg.classList.add('assistant-segment-anchor');
     }
