@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 
 from api import models
 from api.models import Session
@@ -205,3 +206,45 @@ def test_refresh_eligible_late_profile_sidecar_keeps_real_owner(tmp_path, monkey
     )
     assert refreshed[0]["profile"] == "work"
     assert sidecar_path.read_bytes() == original_bytes
+
+
+def test_pending_row_keeps_late_profile_on_legacy_cache_hit(tmp_path, monkeypatch):
+    index_file = tmp_path / "_index.json"
+    monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", index_file)
+    monkeypatch.setattr(models, "SESSIONS", {})
+    monkeypatch.setattr(models, "_LEGACY_SIDECAR_FACTS", OrderedDict())
+
+    sid = "legacy-late-profile"
+    path = tmp_path / f"{sid}.json"
+    # A legacy prefix has neither message_count nor anchor_scene_index.
+    sidecar = {
+        "session_id": sid,
+        "title": "Work session",
+        "created_at": 1.0,
+        "updated_at": 1.6,
+        "messages": [
+            {"role": "user", "content": "hi", "timestamp": 1.0},
+            {"role": "assistant", "content": "hello", "timestamp": 1.6},
+        ],
+        "profile": "work",
+    }
+    original_bytes = json.dumps(sidecar).encode("utf-8")
+    path.write_bytes(original_bytes)
+    # Warm the legacy facts cache through a real read-only listing load.
+    assert models._load_session_for_listing(sid).profile == "work"
+    row = {
+        "session_id": sid,
+        "title": "Old title",
+        "profile": "work",
+        "message_count": 2,
+        "last_message_at": 1.6,
+        "has_pending_user_message": True,
+    }
+    index_file.write_text(json.dumps([row]), encoding="utf-8")
+
+    [refreshed] = models.all_sessions(include_lineage_metadata=False)
+
+    assert refreshed["title"] == "Work session"
+    assert refreshed["profile"] == "work"
+    assert path.read_bytes() == original_bytes

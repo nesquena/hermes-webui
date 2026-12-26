@@ -2812,6 +2812,7 @@ class Session:
                     session = cls(**parsed)
                     session._metadata_message_count = _parse_nonnegative_int(_facts.get('message_count'))
                     session._loaded_metadata_only = True
+                    session._metadata_profile_present = _metadata_profile_present
                     if _names_other_session:
                         session._sidecar_names_other_session = sid
                     return session
