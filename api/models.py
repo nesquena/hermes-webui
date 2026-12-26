@@ -9525,11 +9525,418 @@ def _apply_sidebar_state_db_override_metadata(
         _SIDEBAR_RECONCILE_MEMO.reset(memo_token)
 
 
-def _apply_sidebar_state_db_override_rows(
+def _apply_sidebar_state_db_override_metadata_partial(
     sessions: list[dict],
     metadata: dict[str, dict],
 ) -> None:
-    for session in sessions:
+    """Apply a partial-row-set overlay that is not a store census (#9497 r4).
+
+    The lineage and old-fork passes supply source/title/lineage metadata for a
+    capped or per-owner subset of the store. They carry no message counts, so
+    they cannot perform a deferred transcript reconciliation, and they are not
+    a complete store census, so they must never prune proved totals or drop
+    deferred entries for sessions outside their view.
+    """
+    memo_token = _SIDEBAR_RECONCILE_MEMO.set({})
+    try:
+        _apply_sidebar_state_db_override_rows(
+            sessions, metadata, store_census=False
+        )
+    finally:
+        _SIDEBAR_RECONCILE_MEMO.reset(memo_token)
+
+
+# #9493: aggregate wall-clock budget for the sidebar transcript reconciliation
+# walk. Env-overridable so an operator can trade freshness for latency on a huge
+# store without a code change; read at call time.
+_SIDEBAR_RECONCILE_BUDGET_SECONDS_DEFAULT = 1.0
+
+# #9497: bounded, thread-safe FIFO registry of session IDs whose transcript
+# reconciliation walk was deferred by the aggregate budget. The next build
+# claims and retries them first inside its own budget so tail rows make
+# bounded progress without another state.db append.
+_SIDEBAR_RECONCILE_DEFERRED_LOCK = threading.Lock()
+_SIDEBAR_RECONCILE_DEFERRED: "collections.OrderedDict[tuple[str, str], None]" = collections.OrderedDict()
+_SIDEBAR_RECONCILE_DEFERRED_MAX = 4096
+_SIDEBAR_RECONCILE_DEFERRED_FALLBACK_SCOPE = "__default__"
+
+# #9497 r3: bounded, thread-safe registry of visible counts proved by a
+# completed reconciliation walk, keyed by (store_scope, sid) and bound to the
+# source revision they were proved for. When a later build spends its walk
+# budget before reaching the row, a matching proof prevents rolling the row
+# back to the sidecar's stale visible_message_count.
+_SIDEBAR_RECONCILE_PROVED_LOCK = threading.Lock()
+_SIDEBAR_RECONCILE_PROVED: "collections.OrderedDict[tuple[str, str], tuple[tuple[object, ...], int]]" = (
+    collections.OrderedDict()
+)
+_SIDEBAR_RECONCILE_PROVED_MAX = _SIDEBAR_RECONCILE_DEFERRED_MAX
+
+
+def _sidebar_reconcile_store_scope() -> str:
+    """Return a stable store key for the active profile's state.db."""
+    try:
+        path = _active_state_db_path()
+    except Exception:
+        return _SIDEBAR_RECONCILE_DEFERRED_FALLBACK_SCOPE
+    if path is None:
+        return _SIDEBAR_RECONCILE_DEFERRED_FALLBACK_SCOPE
+    text = str(path)
+    return text or _SIDEBAR_RECONCILE_DEFERRED_FALLBACK_SCOPE
+
+
+def _claim_deferred_sidebar_reconciles(
+    present_sids: set[str],
+    store_scope: str,
+    *,
+    prune_absent: bool = True,
+) -> list[str]:
+    """Return and clear retained deferred session IDs for *store_scope* present in this build.
+
+    When *prune_absent* is true (a complete store census), stale entries for
+    *store_scope* whose session ID is absent from ``present_sids`` are dropped
+    so deleted or out-of-scope sessions do not accumulate. Entries belonging
+    to other stores are always left untouched.
+    """
+    with _SIDEBAR_RECONCILE_DEFERRED_LOCK:
+        if not _SIDEBAR_RECONCILE_DEFERRED:
+            return []
+        claimed: list[str] = []
+        to_delete: list[tuple[str, str]] = []
+        for key in _SIDEBAR_RECONCILE_DEFERRED:
+            scope, sid = key
+            if scope == store_scope:
+                if sid in present_sids:
+                    claimed.append(sid)
+                    to_delete.append(key)
+                elif prune_absent:
+                    to_delete.append(key)
+        for key in to_delete:
+            del _SIDEBAR_RECONCILE_DEFERRED[key]
+        return claimed
+
+
+def _record_deferred_sidebar_reconciles(
+    session_ids: list[str],
+    store_scope: str,
+) -> None:
+    """Record budget-deferred session IDs for *store_scope* in FIFO order, bounded to max size."""
+    if not session_ids:
+        return
+    with _SIDEBAR_RECONCILE_DEFERRED_LOCK:
+        for sid in session_ids:
+            key = (store_scope, sid)
+            if key in _SIDEBAR_RECONCILE_DEFERRED:
+                _SIDEBAR_RECONCILE_DEFERRED.move_to_end(key)
+            else:
+                _SIDEBAR_RECONCILE_DEFERRED[key] = None
+        while len(_SIDEBAR_RECONCILE_DEFERRED) > _SIDEBAR_RECONCILE_DEFERRED_MAX:
+            _SIDEBAR_RECONCILE_DEFERRED.popitem(last=False)
+
+
+def _prune_proved_sidebar_reconciles(
+    present_sids: set[str],
+    store_scope: str,
+) -> None:
+    """Drop proved visible-count entries for *store_scope* absent from this build."""
+    with _SIDEBAR_RECONCILE_PROVED_LOCK:
+        if not _SIDEBAR_RECONCILE_PROVED:
+            return
+        to_delete = [
+            key
+            for key in _SIDEBAR_RECONCILE_PROVED
+            if key[0] == store_scope and key[1] not in present_sids
+        ]
+        for key in to_delete:
+            del _SIDEBAR_RECONCILE_PROVED[key]
+
+
+def _lookup_proved_sidebar_reconcile(
+    session_id: str,
+    store_scope: str,
+    revision: tuple[object, ...],
+) -> int | None:
+    """Return the proved visible total for (*store_scope*, *session_id*) if *revision* matches."""
+    key = (store_scope, session_id)
+    with _SIDEBAR_RECONCILE_PROVED_LOCK:
+        entry = _SIDEBAR_RECONCILE_PROVED.get(key)
+        if entry is None:
+            return None
+        proved_revision, proved_total = entry
+        if proved_revision != revision:
+            return None
+        return proved_total
+
+
+def _sidebar_reconcile_revision_is_growth(
+    older: tuple[object, ...],
+    newer: tuple[object, ...],
+) -> bool:
+    """Return True when *newer* cannot have lowered the visible total.
+
+    The count, active-count, timestamp and truncation boundary are the shrink
+    signals. A pending-turn change (``pending_source`` /
+    ``pending_hidden_materialized``) only adds rows -- a hidden wakeup row or a
+    visible pending turn -- so it never lowers the visible total and must not
+    drop a proved floor: a deferred build that sees the wakeup turn would
+    otherwise fall back to the sidecar's stale count and regress.
+    """
+    if not isinstance(older, tuple) or not isinstance(newer, tuple):
+        return False
+    if len(older) != 6 or len(newer) != 6:
+        return False
+    (
+        old_count_raw,
+        old_active_raw,
+        old_last_raw,
+        old_boundary,
+        _old_pending,
+        _old_hidden,
+    ) = older
+    (
+        new_count_raw,
+        new_active_raw,
+        new_last_raw,
+        new_boundary,
+        _new_pending,
+        _new_hidden,
+    ) = newer
+    if (
+        old_count_raw is None
+        or new_count_raw is None
+        or old_active_raw is None
+        or new_active_raw is None
+        or old_last_raw is None
+        or new_last_raw is None
+    ):
+        return False
+    if any(
+        isinstance(val, bool)
+        for val in (
+            old_count_raw,
+            new_count_raw,
+            old_active_raw,
+            new_active_raw,
+            old_last_raw,
+            new_last_raw,
+        )
+    ):
+        return False
+    try:
+        old_count = int(old_count_raw)
+        new_count = int(new_count_raw)
+        old_active = int(old_active_raw)
+        new_active = int(new_active_raw)
+        old_last = float(old_last_raw)
+        new_last = float(new_last_raw)
+    except (TypeError, ValueError):
+        return False
+    if not (new_count >= old_count and new_active >= old_active and new_last >= old_last):
+        return False
+    if new_boundary != old_boundary:
+        return False
+    return True
+
+
+def _proved_sidebar_reconcile_floor(
+    session_id: str,
+    store_scope: str,
+    revision: tuple[object, ...],
+) -> int | None:
+    """Return the proved visible total when *revision* matches or is an append-only growth."""
+    key = (store_scope, session_id)
+    with _SIDEBAR_RECONCILE_PROVED_LOCK:
+        entry = _SIDEBAR_RECONCILE_PROVED.get(key)
+        if entry is None:
+            return None
+        proved_revision, proved_total = entry
+        if proved_revision == revision or _sidebar_reconcile_revision_is_growth(
+            proved_revision,
+            revision,
+        ):
+            return proved_total
+        del _SIDEBAR_RECONCILE_PROVED[key]
+        return None
+
+
+def _record_proved_sidebar_reconcile(
+    session_id: str,
+    store_scope: str,
+    revision: tuple[object, ...],
+    visible_total: int,
+) -> None:
+    """Record a completed reconciliation visible total for (*store_scope*, *session_id*) and *revision*."""
+    key = (store_scope, session_id)
+    with _SIDEBAR_RECONCILE_PROVED_LOCK:
+        _SIDEBAR_RECONCILE_PROVED[key] = (revision, visible_total)
+        _SIDEBAR_RECONCILE_PROVED.move_to_end(key)
+        while len(_SIDEBAR_RECONCILE_PROVED) > _SIDEBAR_RECONCILE_PROVED_MAX:
+            _SIDEBAR_RECONCILE_PROVED.popitem(last=False)
+
+
+def _sidebar_reconcile_budget_seconds() -> float:
+    try:
+        value = float(
+            os.environ.get(
+                "HERMES_WEBUI_SIDEBAR_RECONCILE_BUDGET_SECONDS",
+                _SIDEBAR_RECONCILE_BUDGET_SECONDS_DEFAULT,
+            )
+        )
+    except (TypeError, ValueError):
+        return _SIDEBAR_RECONCILE_BUDGET_SECONDS_DEFAULT
+    return max(0.0, value)
+
+
+def _apply_sidebar_state_db_override_rows(
+    sessions: list[dict],
+    metadata: dict[str, dict],
+    *,
+    store_census: bool = True,
+) -> None:
+    # #9493: the transcript reconciliation below is the only UNBOUNDED part of
+    # a sidebar build: one full sidecar+state.db merge per grown row, measured
+    # at ~0.19 s for a 1576-message row (the comment further down used to
+    # claim a ``reconcile_ids`` bound; that bound was removed in 3855ef34d and
+    # the walk now runs for every grown row). A power user with hundreds of
+    # grown rows turns one build into minutes, and because every concurrent
+    # /api/sessions request that misses the cache runs its own build, requests
+    # look like they never return and the in-flight marker ratchets.
+    #
+    # Bound the AGGREGATE walk wall-clock per build. Rows past the budget keep
+    # the visible_message_count they already had (#9497: a deferred row is not
+    # an unreadable one, so the raw state.db delta -- which includes archived
+    # rows -- is never credited as visible growth) and are retained for priority
+    # retry on the next build. The overlay's other tiers stay unbudgeted: they
+    # are cheap sessions-table reads and they decide row visibility.
+    #
+    # #9497 r4: capability + census gates. Source/title/lineage-only overlays
+    # (no message-count keys in metadata) cannot reconcile transcripts and must
+    # never consume deferred retries or prune proved totals. Partial-row-set
+    # overlays (``store_census=False``, used by the lineage and old-fork passes
+    # through ``_apply_sidebar_state_db_override_metadata_partial``) must never
+    # delete proved totals or deferred entries for sessions outside their view.
+    # The default stays census because the full store overlay is the
+    # pre-existing behaviour.
+    has_count_metadata = any(
+        isinstance(entry, dict)
+        and (
+            entry.get('_state_db_message_count') is not None
+            or entry.get('_state_db_active_message_count') is not None
+            or entry.get('_state_db_last_message_at') is not None
+        )
+        for entry in metadata.values()
+    )
+    store_scope = _sidebar_reconcile_store_scope() if has_count_metadata else ""
+    reconcile_deadline = (
+        time.monotonic() + _sidebar_reconcile_budget_seconds()
+        if has_count_metadata
+        else 0.0
+    )
+    reconcile_skipped = 0
+    deferred_this_build: list[str] = []
+    if has_count_metadata:
+        present_sids = {str(s.get('session_id')) for s in sessions if s.get('session_id')}
+        if store_census:
+            _prune_proved_sidebar_reconciles(present_sids, store_scope)
+        claimed_deferred = _claim_deferred_sidebar_reconciles(
+            present_sids,
+            store_scope,
+            prune_absent=store_census,
+        )
+    else:
+        claimed_deferred = []
+    if claimed_deferred:
+        deferred_rank = {sid: idx for idx, sid in enumerate(claimed_deferred)}
+        deferred_sessions: list[dict] = []
+        remaining_sessions: list[dict] = []
+        for session in sessions:
+            row_sid = session.get('session_id')
+            if row_sid and str(row_sid) in deferred_rank:
+                deferred_sessions.append(session)
+            else:
+                remaining_sessions.append(session)
+        deferred_sessions.sort(key=lambda s: deferred_rank[str(s.get('session_id'))])
+        base_sessions = deferred_sessions + remaining_sessions
+    else:
+        base_sessions = sessions
+
+    def _row_has_proved_reconcile(session: dict) -> bool:
+        row_sid = session.get('session_id')
+        if not row_sid or row_sid not in metadata:
+            return False
+        entry = metadata[row_sid]
+        if entry.get('_state_db_source') not in ('webui', 'subagent'):
+            return False
+        try:
+            current_count = max(0, int(session.get('message_count') or 0))
+            state_count = max(0, int(entry.get('_state_db_message_count') or 0))
+        except (TypeError, ValueError):
+            current_count = 0
+            state_count = 0
+        try:
+            current_last = max(
+                float(session.get('last_message_at') or 0),
+                float(session.get('updated_at') or 0),
+            )
+        except (TypeError, ValueError):
+            current_last = 0.0
+        try:
+            state_last = float(entry.get('_state_db_last_message_at') or 0)
+        except (TypeError, ValueError):
+            state_last = 0.0
+        if not (state_count > current_count and (state_last <= 0 or state_last > current_last)):
+            return False
+        try:
+            raw_visible = session.get('visible_message_count')
+            old_visible = int(raw_visible) if raw_visible is not None else None
+            current_visible = (
+                old_visible if (old_visible is not None and old_visible >= 0) else None
+            )
+        except (TypeError, ValueError):
+            current_visible = None
+        if current_visible is None:
+            return False
+        expected_state_count = None
+        raw_active_count = entry.get('_state_db_active_message_count')
+        if raw_active_count is not None:
+            try:
+                expected_state_count = max(0, int(raw_active_count))
+            except (TypeError, ValueError):
+                expected_state_count = None
+        pending_source = str(session.get('pending_user_source') or '').strip().lower()
+        pending_hidden_materialized = (
+            pending_source == 'delegation_wakeup'
+            and _pending_hidden_row_materialized(session)
+        )
+        truncation_boundary = session.get('truncation_boundary') or 0
+        reconcile_revision: tuple[object, ...] = (
+            state_count,
+            expected_state_count,
+            state_last,
+            truncation_boundary,
+            pending_source,
+            pending_hidden_materialized,
+        )
+        return (
+            _lookup_proved_sidebar_reconcile(
+                str(row_sid),
+                store_scope,
+                reconcile_revision,
+            )
+            is not None
+        )
+
+    if has_count_metadata:
+        unproved_sessions: list[dict] = []
+        proved_sessions: list[dict] = []
+        for session in base_sessions:
+            if _row_has_proved_reconcile(session):
+                proved_sessions.append(session)
+            else:
+                unproved_sessions.append(session)
+        ordered_sessions = unproved_sessions + proved_sessions
+    else:
+        ordered_sessions = base_sessions
+    for session in ordered_sessions:
         sid = session.get('session_id')
         if sid not in metadata:
             continue
@@ -9624,7 +10031,8 @@ def _apply_sidebar_state_db_override_rows(
             # Only the transcript reconciliation is expensive (one full
             # sidecar+state.db merge per grown row: measured 98 rows x 0.19 s
             # = 18.8 s of a 20 s build, 307k _cached_message_key calls), so
-            # only that call is bounded by ``reconcile_ids``.
+            # only that call is bounded by the per-build aggregate wall-clock
+            # budget (#9493).
             # The timestamp guard is load-bearing: it is what keeps a
             # TRUNCATED session truncated. Without it, the state.db rows for
             # the removed suffix still carry an older ``last_message_at`` and
@@ -9695,6 +10103,14 @@ def _apply_sidebar_state_db_override_rows(
                     # metadata prefix carries the truncation boundary (state.db
                     # is append-only and cannot refute it).
                     truncation_boundary = session.get('truncation_boundary') or 0
+                    reconcile_revision: tuple[object, ...] = (
+                        state_count,
+                        expected_state_count,
+                        state_last,
+                        truncation_boundary,
+                        pending_source,
+                        pending_hidden_materialized,
+                    )
                     # #7882 re-gate round-3 must-fix 2: derive the visible
                     # total from the reconciled, provenance-stamped rows for
                     # the owning profile instead of delta arithmetic. The
@@ -9722,82 +10138,115 @@ def _apply_sidebar_state_db_override_rows(
                     # while state.db has not advanced again. The raw delta
                     # survives only as the fallback when the sources cannot be
                     # read at all (``None``), never as a proven total.
-                    reconciled_visible = _reconciled_visible_count_for_sidebar(
-                        session.get('session_id'),
-                        expected_state_count=expected_state_count,
-                        expected_last_message_at=state_last or None,
-                        fresh_if_unchanged_state_count=(
-                            current_count,
-                            current_visible,
-                        ),
-                    )
-                    if reconciled_visible is not None:
-                        # The walk returns its count together with whether it
-                        # already excluded the pending hidden row. A bare int
-                        # is a test double that cannot express the flag; it
-                        # keeps the pre-existing behaviour (no proof, so the
-                        # caller takes the discount itself).
-                        reconciled_count = cast(
-                            int, getattr(reconciled_visible, 'visible', reconciled_visible)
-                        )
-                        reconciled_hidden_excluded = bool(
-                            getattr(reconciled_visible, 'hidden_excluded', False)
-                        )
-                        visible_total = min(
-                            state_count,
-                            max(current_visible, reconciled_count),
-                        )
-                        if (
-                            pending_source == 'delegation_wakeup'
-                            and not pending_hidden_materialized
-                            and not reconciled_hidden_excluded
-                        ):
-                            # The walk already paid this discount whenever it
-                            # could identify the pending hidden row as hidden
-                            # (``hidden_excluded``); subtracting again here made
-                            # a deferred wakeup count 2 instead of 3 (#7882
-                            # re-gate). The subtraction is still owed for a row
-                            # the walk could NOT stamp, so that shape keeps the
-                            # explicit control and its own test.
-                            visible_total = max(current_visible, visible_total - 1)
-                        session['visible_message_count'] = visible_total
-                    else:
-                        # The outer guard already ensures state_count > current_count.
-                        #
-                        # Two cheap invariants keep the fallback honest without
-                        # the reconciled walk:
-                        #
-                        # 1. A hidden row the sidecar ALREADY materialised (an
-                        #    eager-checkpointed delegation wakeup) is already
-                        #    discounted by ``current_visible``; subtracting it
-                        #    again when the delta is the visible reply
-                        #    undercounts. Only a hidden row that produced no
-                        #    sidecar message is still owed a discount.
-                        # 2. A truncated sidecar is authoritative for its own
-                        #    shrink: append-only state.db rows must not
-                        #    re-credit a removed suffix. With a truncation
-                        #    boundary the delta is not evidence of visible
-                        #    growth at all.
-                        #    state.db carries no truncation metadata, so this
-                        #    branch never credits growth the sidecar refutes.
-                        if truncation_boundary:
-                            hidden_pending_delta = 0
-                            growth = 0
-                        else:
-                            hidden_pending_delta = (
-                                1
-                                if pending_source == 'delegation_wakeup'
-                                and not pending_hidden_materialized
-                                else 0
+                    if time.monotonic() >= reconcile_deadline:
+                        # #9493 / #9497: the aggregate walk budget is spent.
+                        # Re-apply a proved total for this store, session and
+                        # exact or append-only-grown source revision when
+                        # available; otherwise keep the existing
+                        # visible_message_count (never credit the raw state.db
+                        # delta, which includes archived rows) and retain the
+                        # session for priority retry next build.
+                        proved_total = (
+                            _proved_sidebar_reconcile_floor(
+                                str(sid),
+                                store_scope,
+                                reconcile_revision,
                             )
-                            growth = max(0, state_count - current_count - hidden_pending_delta)
-                        session['visible_message_count'] = min(
-                            state_count,
-                            max(
+                            if sid
+                            else None
+                        )
+                        if proved_total is not None:
+                            session['visible_message_count'] = min(
+                                state_count,
+                                max(current_visible, proved_total),
+                            )
+                        if sid:
+                            deferred_this_build.append(str(sid))
+                        reconcile_skipped += 1
+                    else:
+                        reconciled_visible = _reconciled_visible_count_for_sidebar(
+                            session.get('session_id'),
+                            expected_state_count=expected_state_count,
+                            expected_last_message_at=state_last or None,
+                            fresh_if_unchanged_state_count=(
+                                current_count,
                                 current_visible,
-                                current_visible + growth,
                             ),
                         )
+                        if reconciled_visible is not None:
+                            # The walk returns its count together with whether it
+                            # already excluded the pending hidden row. A bare int
+                            # is a test double that cannot express the flag; it
+                            # keeps the pre-existing behaviour (no proof, so the
+                            # caller takes the discount itself).
+                            reconciled_count = cast(
+                                int, getattr(reconciled_visible, 'visible', reconciled_visible)
+                            )
+                            reconciled_hidden_excluded = bool(
+                                getattr(reconciled_visible, 'hidden_excluded', False)
+                            )
+                            visible_total = min(
+                                state_count,
+                                max(current_visible, reconciled_count),
+                            )
+                            if (
+                                pending_source == 'delegation_wakeup'
+                                and not pending_hidden_materialized
+                                and not reconciled_hidden_excluded
+                            ):
+                                # The walk already paid this discount whenever it
+                                # could identify the pending hidden row as hidden
+                                # (``hidden_excluded``); subtracting again here made
+                                # a deferred wakeup count 2 instead of 3 (#7882
+                                # re-gate). The subtraction is still owed for a row
+                                # the walk could NOT stamp, so that shape keeps the
+                                # explicit control and its own test.
+                                visible_total = max(current_visible, visible_total - 1)
+                            session['visible_message_count'] = visible_total
+                            if sid:
+                                _record_proved_sidebar_reconcile(
+                                    str(sid),
+                                    store_scope,
+                                    reconcile_revision,
+                                    visible_total,
+                                )
+                        else:
+                            # The outer guard already ensures state_count > current_count.
+                            #
+                            # Two cheap invariants keep the unreadable-source fallback
+                            # honest without the reconciled walk:
+                            #
+                            # 1. A hidden row the sidecar ALREADY materialised (an
+                            #    eager-checkpointed delegation wakeup) is already
+                            #    discounted by ``current_visible``; subtracting it
+                            #    again when the delta is the visible reply
+                            #    undercounts. Only a hidden row that produced no
+                            #    sidecar message is still owed a discount.
+                            # 2. A truncated sidecar is authoritative for its own
+                            #    shrink: append-only state.db rows must not
+                            #    re-credit a removed suffix. With a truncation
+                            #    boundary the delta is not evidence of visible
+                            #    growth at all.
+                            #    state.db carries no truncation metadata, so this
+                            #    branch never credits growth the sidecar refutes.
+                            if truncation_boundary:
+                                hidden_pending_delta = 0
+                                growth = 0
+                            else:
+                                hidden_pending_delta = (
+                                    1
+                                    if pending_source == 'delegation_wakeup'
+                                    and not pending_hidden_materialized
+                                    else 0
+                                )
+                                growth = max(0, state_count - current_count - hidden_pending_delta)
+                            session['visible_message_count'] = min(
+                                state_count,
+                                max(
+                                    current_visible,
+                                    current_visible + growth,
+                                ),
+                            )
         title = session.get('title')
         if (
             state_db_title
@@ -9812,6 +10261,13 @@ def _apply_sidebar_state_db_override_rows(
             and ' '.join(str(title or '').split()) == 'Subagent Session'
         ):
             session['display_title'] = state_db_display_title
+    if has_count_metadata:
+        _record_deferred_sidebar_reconciles(deferred_this_build, store_scope)
+    if reconcile_skipped:
+        logger.debug(
+            "sidebar reconcile walk budget spent; %d grown row(s) deferred to a later build",
+            reconcile_skipped,
+        )
 
 
 def _overlay_old_fork_sources_by_owner(fork_rows: list[dict]) -> None:
@@ -9853,7 +10309,7 @@ def _overlay_old_fork_sources_by_owner(fork_rows: list[dict]) -> None:
         # Keep this fallback source/title-only, including for stale rows.
         for entry in source_metadata.values():
             entry.pop('_state_db_message_count', None)
-        _apply_sidebar_state_db_override_metadata(rows, source_metadata)
+        _apply_sidebar_state_db_override_metadata_partial(rows, source_metadata)
 
 
 def _enrich_sidebar_lineage_metadata(sessions: list[dict]) -> None:
@@ -9904,7 +10360,7 @@ def _enrich_sidebar_lineage_metadata(sessions: list[dict]) -> None:
         )
     except Exception:
         return
-    _apply_sidebar_state_db_override_metadata(owned, metadata)
+    _apply_sidebar_state_db_override_metadata_partial(owned, metadata)
     for session in owned:
         sid = session.get('session_id')
         if sid in metadata:
