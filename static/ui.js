@@ -26173,6 +26173,30 @@ function _syncToolRowsContainer(tools, isLiveWorklog){
   const existingGroup=tools.querySelector(':scope > .tool-worklog-tool-group,:scope > .tool-group[data-tool-worklog-tool-group="1"]');
   const wasOpen=!!(existingGroup&&existingGroup.classList&&existingGroup.classList.contains('open'));
   const rows=_directWorklogToolRows(tools);
+  let groupKey='group';
+  if(tools.parentElement){
+    const steps=Array.from(tools.parentElement.children).filter(child=>child.classList&&child.classList.contains('wl-step-tools')&&child.getAttribute('data-worklog-tools')==='1');
+    const stepIdx=steps.indexOf(tools);
+    if(stepIdx>=0) groupKey=`step:${stepIdx}`;
+  }
+  // A summary-only update must not replace the group, header, or body. Reuse
+  // the single unchanged group and update just its derived label/icon/key.
+  if(existingGroup&&rows.length>1&&tools.children.length===1&&tools.firstElementChild===existingGroup&&!existingGroup.querySelector('.tool-group,.tool-worklog-tool-group')){
+    const groupedRows=Array.from(existingGroup.querySelectorAll('.tool-card-row'));
+    if(groupedRows.length===rows.length&&groupedRows.every((row,i)=>row===rows[i])){
+      const summary=_toolWorklogSummary(rows,{live:isLiveWorklog,toolCount:rows.length});
+      const label=existingGroup.querySelector('.tool-worklog-tool-group-label');
+      if(label&&label.textContent!==summary) label.textContent=summary;
+      const icon=existingGroup.querySelector('.tool-worklog-tool-group-icon');
+      if(icon){
+        const iconHtml=_toolGroupIcon(rows);
+        if(icon.innerHTML!==iconHtml) icon.innerHTML=iconHtml;
+      }
+      if(existingGroup.getAttribute('data-tool-group-disclosure-key')!==groupKey)
+        existingGroup.setAttribute('data-tool-group-disclosure-key',groupKey);
+      return;
+    }
+  }
   _unwrapNestedToolGroups(tools);
   rows.forEach(row=>{ if(row.parentElement) row.remove(); });
   tools.querySelectorAll(':scope > .tool-card-row').forEach(row=>row.remove());
@@ -26185,12 +26209,6 @@ function _syncToolRowsContainer(tools, isLiveWorklog){
   const group=document.createElement('div');
   group.className='tool-group'+(shouldOpen?' open':' tool-worklog-tool-group-collapsed');
   group.setAttribute('data-tool-worklog-tool-group','1');
-  let groupKey='group';
-  if(tools.parentElement){
-    const steps=Array.from(tools.parentElement.children).filter(child=>child.classList&&child.classList.contains('wl-step-tools')&&child.getAttribute('data-worklog-tools')==='1');
-    const stepIdx=steps.indexOf(tools);
-    if(stepIdx>=0) groupKey=`step:${stepIdx}`;
-  }
   group.setAttribute('data-tool-group-disclosure-key',groupKey);
   const summary=_toolWorklogSummary(rows,{live:isLiveWorklog, toolCount:rows.length});
   group.innerHTML=`<button type="button" class="tool-group-head tool-worklog-tool-group-head" aria-expanded="${shouldOpen?'true':'false'}" onclick="_toggleToolWorklogGroup(this)"><span class="tool-worklog-tool-group-icon tg-icon">${_toolGroupIcon(rows)}</span><span class="tg-sum tool-worklog-tool-group-label">${esc(summary)}</span><span class="tool-call-group-chevron tg-caret">${li('chevron-right',12)}</span></button><div class="tool-group-body tool-worklog-tool-group-body"><div class="tg-rows tool-worklog-tool-group-rows"></div></div>`;
