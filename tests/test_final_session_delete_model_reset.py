@@ -139,6 +139,7 @@ globalThis._allSessions = [{session_id: 'active-session'}];
 globalThis._pendingSessionReflowPositions = null;
 globalThis._selectedSessions = new Set(['active-session']);
 const _composerDraftLocalFallbackBySid = new Map();
+const _composerDraftLatestSavedBySid = new Map();
 const _composerDraftLatestIntentSequenceBySid = new Map();
 let _composerDraftIntentSequence = 0;
 globalThis.api = async url => {
