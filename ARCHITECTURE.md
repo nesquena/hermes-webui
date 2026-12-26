@@ -246,12 +246,10 @@ Session is a plain Python class (not a dataclass, not SQLAlchemy):
 
     get_session(sid): checks SESSIONS cache, loads from disk on miss, raises KeyError
     new_session(workspace, model): creates Session, caches in SESSIONS, saves, returns
-    all_sessions(): scans SESSION_DIR/*.json + SESSIONS, deduplicates, sorts by updated_at,
-                    returns list of compact() dicts
-
-    all_sessions() does a full directory scan on every call.
-    With 10 sessions: negligible. With 1000+: will be slow.
-    See Architecture Phase C for the index file fix.
+    all_sessions(): reads _index.json, overlays SESSIONS, refreshes selected rows
+                    from sidecars and returns a sorted list of compact rows.
+                    Falls back to a full scan if the index is unusable.
+                    See Phase C for the _index.format upgrade check.
 
 title_from(): takes messages list, finds first user message, returns first 64 chars.
 Called after run_conversation() completes to set the session title retroactively.
@@ -1209,7 +1207,7 @@ in `api/` that is not an allowlisted writer or loader internal.
 | TD3 | High     | No test coverage                                     | PARTIAL Sprint 1 | 19 HTTP integration tests added; unit tests pending Phase A split |
 | TD4 | Medium   | All code in one file (HTML/CSS/JS/Python mingled)    | FIXED Sprint 5   | JS extracted to static/app.js in Sprint 5 (Sprint 9: app.js deleted, replaced by 6 modules). Phase A complete. |
 | TD5 | Medium   | No request validation (KeyError -> 500 + traceback)  | FIXED Sprint 4   | All endpoints hardened: /api/list, /api/file, /api/crons/* all return clean 400/404 |
-| TD6 | Low      | all_sessions() full directory scan every call        | FIXED Sprint 5   | Session index file (_index.json) built on every save. all_sessions() reads index O(1). Phase C partial. |
+| TD6 | Low      | all_sessions() full directory scan every call        | FIXED Sprint 5   | Ordinary polls read `_index.json` and refresh selected rows. See Phase C for the upgrade rebuild. |
 | TD7 | Low      | No structured logging                                | FIXED Sprint 1   | log_request() override emits JSON per request |
 
 ---
@@ -1284,8 +1282,8 @@ All three problems fixed in Sprint 5:
 
 1. SESSIONS cache: OrderedDict with LRU cap of 100, oldest evicted automatically.
 2. LOCK: all SESSIONS dict reads/writes wrapped with LOCK (from Sprint 1).
-3. Session index: `sessions/_index.json` maintained on every save/delete.
-   `all_sessions()` reads the index file (O(1)) instead of scanning all JSONs.
+3. Session saves and deletes update `sessions/_index.json`. `all_sessions()`
+   checks `sessions/_index.format` to decide whether an upgrade needs a rebuild.
 
 ### Phase D: Input Validation and Error Handling -- COMPLETE
 
@@ -2165,11 +2163,22 @@ Process-level os.environ writes still exist as fallback (needed until terminal t
 
 #### Phase C: Session Index File
 
-SESSION_INDEX_FILE = SESSION_DIR / '_index.json'.
-_write_session_index(): builds compact() list from SESSIONS + disk files, writes JSON.
-Called in Session.save() -- keeps index always current.
-all_sessions(): reads index JSON first (one file read); overlays in-memory SESSIONS; falls back to full glob scan on error.
-Index files starting with '_' are skipped during full scan to avoid recursion.
+Sprint 5 introduced `SESSION_INDEX_FILE` (`SESSION_DIR / '_index.json'`),
+a JSON array of compact session rows. Full scans skip names starting with
+`_` so the index itself never becomes a session.
+
+The current `_write_session_index()` writes version `2` to the sibling
+`_index.format` file after a full rebuild. Incremental updates leave the marker
+unchanged. If the marker is missing or outdated **and** a row explicitly contains
+`"profile": null`, `all_sessions()` synchronously rebuilds and rereads the
+index before returning the list. This corrects complete rows that would
+otherwise skip refresh. Once the marker is current, a null owner alone
+does not trigger another rebuild.
+
+For rows selected for refresh, the sidecar determines `profile`, including an
+explicit null for the root profile. If a metadata-only stub reports that its
+prefix omitted `profile`, refresh uses the read-only `_load_session_for_listing()`
+to find an owner stored after `messages`. This also applies to legacy cache hits.
 
 #### New Workspace Infrastructure
 
