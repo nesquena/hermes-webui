@@ -183,6 +183,48 @@ function extractFunc(src, name) {
 }
 """
 
+# #8777: the browser's webui-marker list in _isCliSession must keep EVERY
+# source field the server may carry a webui marker on. The old fixture rows
+# also carried session_source: "webui", so dropping source_tag or source_label
+# from that list kept the tests green. One row per marker, carrying that
+# marker alone, pins each entry.
+
+_IS_CLI_SESSION = _EXTRACT_FUNC + r"""
+const src = require('fs').readFileSync(process.argv[1], 'utf8');
+eval(src.match(/const _MESSAGING_RAW_SOURCES = [^;]*;/)[0].replace('const ', 'global.'));
+eval(extractFunc(src, '_isCliSession'));
+eval(extractFunc(src, '_isMessagingSession'));
+const rows = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+console.log(JSON.stringify(rows.map(r => _isCliSession(r))));
+"""
+
+_WEBUI_MARKER_ROWS = [
+    {"session_id": "mk-session-source", "session_source": "webui", "is_cli_session": True},
+    {"session_id": "mk-source-tag", "source_tag": "webui", "is_cli_session": True},
+    {"session_id": "mk-raw-source", "raw_source": "webui", "is_cli_session": True},
+    {"session_id": "mk-source", "source": "webui", "is_cli_session": True},
+    {"session_id": "mk-source-label", "source_label": "WebUI", "is_cli_session": True},
+]
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.parametrize("row", _WEBUI_MARKER_ROWS, ids=lambda row: row["session_id"])
+def test_browser_treats_a_webui_marker_row_as_non_cli(row):
+    # Every marker the server may carry a webui tag on must keep the row out of
+    # the CLI bucket on its own. The row also claims is_cli_session, so the
+    # marker list is the only thing holding it out of the CLI bucket: drop one
+    # entry and the row falls through to the is_cli_session claim (#8762).
+    proc = subprocess.run(
+        [NODE, "-e", _IS_CLI_SESSION, str(SESSIONS_JS)],
+        input=json.dumps([row]),
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    assert json.loads(proc.stdout.strip().splitlines()[-1]) == [False], row
+
 _SIDEBAR = _EXTRACT_FUNC + r"""
 const src = require('fs').readFileSync(process.argv[1], 'utf8');
 const payloads = JSON.parse(require('fs').readFileSync(0, 'utf8'));
@@ -281,7 +323,7 @@ console.log(JSON.stringify({tricky, after, run}));
 # The copy defers to its own state.db row only. Run the real builder with crafted rows for the two guards.
 
 
-def _copy_row(sid: str, *, profile: str, message_count: int) -> dict:
+def _copy_row(sid: str, *, profile: str, message_count) -> dict:
     return {
         "session_id": sid,
         "profile": profile,
@@ -295,6 +337,28 @@ def _copy_row(sid: str, *, profile: str, message_count: int) -> dict:
         "user_message_count": 0,
         "pinned": True,
         "updated_at": 2,
+    }
+
+
+def _cron_state_row(sid: str, *, profile: str) -> dict:
+    # A background row: the state.db source changed to cron after the import
+    # stamped the copy cli/desktop. is_cli_session_row_visible() returns True
+    # for it (it is not CLI-family at all), which is exactly the hole #8777
+    # closes.
+    return {
+        "session_id": sid,
+        "profile": profile,
+        "source_tag": "cron",
+        "raw_source": "cron",
+        "session_source": "cron",
+        "source_label": "Cron",
+        "is_cli_session": False,
+        "title": "Cron Session",
+        "message_count": 2,
+        "actual_message_count": 2,
+        "actual_user_message_count": 1,
+        "pinned": False,
+        "updated_at": 1,
     }
 
 
@@ -378,3 +442,29 @@ def test_copy_never_revives_a_hidden_state_row(monkeypatch):
     rows = _build(monkeypatch, [_copy_row("stub", profile="default", message_count=2)],
                   [_state_row("stub", profile="default", user_turns=0)])
     assert rows == []
+
+
+def test_cli_copy_cannot_borrow_visibility_from_a_cron_state_row(monkeypatch):
+    # #8777: the copy was stamped cli/desktop at import, but the state.db row
+    # later became a cron row. is_cli_session_row_visible() returns True for
+    # every non-CLI row, so the copy used to borrow the cron row's visibility
+    # and the background row surfaced while show_cron_sessions was off.
+    rows = _build(monkeypatch, [_copy_row("cronish", profile="default", message_count=2)],
+                  [_cron_state_row("cronish", profile="default")])
+    assert rows == []
+
+
+def test_copy_counts_a_fractional_message_count_as_messages(monkeypatch):
+    # #8777: the copy's own count drives the fallback, so a "3.0"-shaped value
+    # must count as three messages rather than being rejected outright.
+    rows = _build(monkeypatch, [_copy_row("frac", profile="default", message_count="3.0")],
+                  [_state_row("frac", profile="default")])
+    assert [(row["session_id"], row["pinned"]) for row in rows] == [("frac", True)]
+
+
+def test_copy_with_a_boolean_message_count_is_not_visible(monkeypatch):
+    # #8777: a True count is not a message count; the numeric helper reads it
+    # as 0, so the copy is dropped and the bare state.db row stands in.
+    rows = _build(monkeypatch, [_copy_row("boolish", profile="default", message_count=True)],
+                  [_state_row("boolish", profile="default")])
+    assert [(row["session_id"], row["pinned"]) for row in rows] == [("boolish", False)]
