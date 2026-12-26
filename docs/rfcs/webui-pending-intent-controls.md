@@ -77,8 +77,9 @@ If the current session has a waiting Queue message, Stop may be upgraded into
 Stop-and-send.
 
 If the current run has already received a Steer, Stop only stops that run. The
-delivered Steer does not automatically become Queue and is not sent as the next
-turn.
+delivered Steer does not automatically become Queue or send as the next turn.
+If the run returns it as an un-drained leftover, WebUI restores it to the
+composer as a pending steer so the user can edit, delete, or explicitly resend it.
 
 ### Stop-and-send
 
@@ -248,11 +249,11 @@ normal user message before dispatch.
 
 Steer belongs to the active run.
 
-Once delivered, Steer is no longer Queue. It cannot be edited, deleted as
-pending Queue, or used for Stop-and-send.
-
-Steer renders like a user message, but metadata must preserve that it is Steer,
-not a next-turn user message.
+Once drained into the live transcript, Steer is no longer pending Queue. While
+it remains pending, it can still be deleted; an un-drained leftover restored by
+the runtime returns to the composer as a pending steer, not an automatic Queue
+entry. Steer renders like a user message once drained, but metadata must
+preserve that it is Steer, not a next-turn user message.
 
 Stop belongs to the active run.
 
@@ -292,7 +293,9 @@ Steer requirements:
 - survives refresh/replay
 - remains inspectable after settled render
 - does not duplicate as two user messages
-- does not remain editable as Queue after delivery
+- does not remain pending Queue after it is drained into the transcript
+- if the runtime returns an un-drained leftover, restores it to the composer as
+  an editable pending steer rather than automatically calling `queueSessionMessage()`
 - if delivery fails, preserves user input through Queue fallback or visible
   failure state
 
@@ -325,8 +328,9 @@ that run ended.
 The RFC distinguishes three cases:
 
 - Not delivered: preserve the text through Queue fallback or visible failure.
-- Delivered but returned by runtime as leftover: convert it into Queue with
-  source metadata.
+- Delivered but returned by runtime as leftover: restore it to the composer as
+  a pending steer with its session/stream identity. Do not automatically call
+  `queueSessionMessage()`; the user can edit, delete, or explicitly resend it.
 - Delivered but not proven applied: show only delivered, not applied.
 
 WebUI must not silently discard leftover Steer. It also must not claim the
