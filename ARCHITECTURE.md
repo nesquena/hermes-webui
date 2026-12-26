@@ -419,6 +419,20 @@ GET /api/approval/pending:
     - Returns {pending: entry} or {pending: null}
     - Called by the browser every 1500ms while S.busy is true (polling fallback)
 
+GET /api/approval/pending/all:
+    - Read-only list of every pending approval across sessions (#9111), for clients that
+      show one queue instead of polling each session
+    - Takes _lock, runs the same per-session reconciliation, and lists each _pending
+      entry plus any _gateway_queues producer without a mirror (so a producer and its
+      mirror are one row); nothing is popped or resolved
+    - Returns {approvals: [row, ...], count}; each row has session_id, approval_id,
+      command, description, pattern_key(s), run_id, mirror_token and respond
+    - mirror_token is the entry's _gateway_mirror_token; respond is the exact
+      identity body (session_id, approval_id, plus run_id + mirror_token as a pair)
+      to POST to /api/approval/respond with choice, or null when no exact id exists
+    - Rows are limited to sessions visible to the request's active profile; a session
+      whose owner cannot be read is omitted (fail closed)
+
 POST /api/approval/respond:
     - Pops _pending[sid] (removes it)
     - For choice "once" or "session": calls approve_session(sid, pattern_key) for each key
@@ -1864,6 +1878,9 @@ Complete list of all HTTP endpoints as of Sprint 1 (v0.3).
     /api/chat/stream/status    ?stream_id=X -> {"active": true/false, "stream_id": X}
     /api/approval/pending      ?session_id=X -> {"pending": entry_or_null}. The approval/clarify
                                fallback pollers stop on a 409 session_profile_mismatch.
+    /api/approval/pending/all  -> {"approvals": [row, ...], "count": N}. Every pending approval in
+                               the active profile's sessions; answer a row by POSTing its
+                               respond object plus choice to /api/approval/respond.
     /api/git-info              ?session_id=X -> {"git": status_or_null}. State.db-only sessions
                                (CLI, subagents) use their stored workspace if it resolves via
                                resolve_trusted_workspace; missing/untrusted -> {"git": null}.
