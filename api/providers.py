@@ -1292,7 +1292,8 @@ def _write_env_file(env_path: Path, updates: dict[str, str | None]) -> None:
     calls (each reading the same file baseline and overwriting the other's key).
     Also serialises os.environ mutations with streaming sessions.
     """
-    from api.streaming import _ENV_LOCK
+    from api.profiles import get_process_profile_home
+    from api.streaming import _ENV_LOCK, _TURN_ENV_OVERLAY
     import stat as _stat
 
     with _ENV_LOCK:
@@ -1314,11 +1315,13 @@ def _write_env_file(env_path: Path, updates: dict[str, str | None]) -> None:
 
         output_lines = list(existing_lines)
         new_keys: list[str] = []
+        saved: dict[str, str | None] = {}
 
         for key, value in updates.items():
             if value is None:
                 # Mark the line for removal (None sentinel) and clear env.
                 os.environ.pop(key, None)
+                saved[key] = None
                 if key in existing_key_indices:
                     output_lines[existing_key_indices[key]] = None  # type: ignore[assignment]
                 continue
@@ -1329,6 +1332,7 @@ def _write_env_file(env_path: Path, updates: dict[str, str | None]) -> None:
             if "\n" in clean or "\r" in clean:
                 raise ValueError("API key must not contain newline characters.")
             os.environ[key] = clean
+            saved[key] = clean
 
             if key in existing_key_indices:
                 output_lines[existing_key_indices[key]] = f"{key}={clean}"
@@ -1375,6 +1379,10 @@ def _write_env_file(env_path: Path, updates: dict[str, str | None]) -> None:
             env_path.chmod(_mode)
         except OSError:
             pass
+        home = Path(env_path).parent
+        _TURN_ENV_OVERLAY.rebase(
+            home, saved, lasting=home.resolve() == get_process_profile_home().resolve()
+        )
 
 
 def _provider_has_key(provider_id: str) -> bool:

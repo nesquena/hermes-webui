@@ -528,6 +528,117 @@ def _cancel_event_payload(
 # (api/profiles.py:715).
 _ENV_LOCK = threading.Lock()
 
+
+class _ProcessEnvOverlay:
+    """Shared registry of per-turn ``os.environ`` overrides.
+
+    A chat turn mirrors its per-turn settings (working directory, session id
+    and similar: ``TERMINAL_CWD``, ``HERMES_EXEC_ASK``, ``HERMES_SESSION_*``,
+    ``HERMES_HOME``) into the process environment for code that reads
+    ``os.environ`` directly. Turns of different sessions, background workers
+    and the synchronous chat path can overlap, so each of them restoring its
+    own start-of-turn snapshot is order dependent: when the earlier one ends
+    first it removes a value the later one still uses, and the later one then
+    restores the earlier one's value after both ended.
+
+    For each variable the overlay remembers the value from before the first
+    active override (the baseline) and the ordered list of active overrides.
+    ``apply`` records the baseline when the variable has no active override
+    and makes the new value current; a value of ``None`` removes the variable
+    while that override is active. ``release`` drops one owner's overrides:
+    the variable then shows the most recent remaining override, or returns to
+    its baseline (unset when it was unset) once none remain. ``rebase``
+    records a value saved in Settings while overrides are active. A single
+    owner that does not overlap another behaves like snapshot/restore, except
+    that a saved value is kept.
+
+    Callers hold ``_ENV_LOCK`` around every method call.
+    ``release`` is idempotent: releasing an unknown or already released owner
+    is a no-op.
+    """
+
+    def __init__(self, environ=None):
+        # None means "use os.environ at call time".
+        self._environ = environ
+        self._baselines = {}  # key -> value before the first active override
+        self._active = {}  # key -> [(owner, value), ...] oldest first
+        self._owner_keys = {}  # owner -> keys it overrides, in apply order
+
+    def _env(self):
+        return os.environ if self._environ is None else self._environ
+
+    @staticmethod
+    def _write(environ, key, value):
+        if value is None:
+            environ.pop(key, None)
+        else:
+            environ[key] = value
+
+    def server_values(self, home):
+        """Overrides that show the server's own values to work for the profile at *home*.
+
+        Empty when the current values already are that profile's own, which
+        ``HERMES_HOME`` tells: every owner of another profile sets it. The
+        running turn's directory and session variables are left alone.
+        """
+        if self._env().get("HERMES_HOME") == str(home):
+            return {}
+        return {
+            key: value for key, value in self._baselines.items()
+            if key not in ("TERMINAL_CWD", "HERMES_EXEC_ASK") and not key.startswith("HERMES_SESSION_")
+        }
+
+    def rebase(self, home, changes, *, lasting):
+        """Record *changes* saved to the profile at *home* while owners are active.
+
+        Owners running under *home* take the new values, so none of them brings
+        back an old one. The original values change only when *lasting*, i.e. the
+        server itself runs as that profile. ``None`` means the variable was removed.
+        With *home* ``None`` no running owner's values change.
+        """
+        home = str(home)
+        owners = {id(owner) for owner, value in self._active.get("HERMES_HOME", ()) if value == home}
+        for key, new in changes.items():
+            if key not in self._active:
+                continue
+            if lasting:
+                self._baselines[key] = new
+            self._active[key] = [
+                (owner, new if id(owner) in owners else value) for owner, value in self._active[key]
+            ]
+
+    def apply(self, owner, overrides):
+        """Set every ``key: value`` in *overrides* on behalf of *owner*.
+
+        A value of ``None`` removes the variable while the override is active.
+        """
+        environ = self._env()
+        # Read them all first: names that differ only in case are one variable on Windows.
+        previous = {key: environ.get(key) for key in overrides}
+        for key, value in overrides.items():
+            self._write(environ, key, value)
+            entries = self._active.get(key)
+            if not entries:
+                self._baselines[key] = previous[key]
+                entries = self._active[key] = []
+            entries.append((owner, value))
+            self._owner_keys.setdefault(owner, []).append(key)
+
+    def release(self, owner):
+        """Drop *owner*'s overrides and settle each affected variable."""
+        environ = self._env()
+        for key in dict.fromkeys(self._owner_keys.pop(owner, ())):
+            remaining = [entry for entry in self._active.get(key, ()) if entry[0] != owner]
+            if remaining:
+                self._active[key] = remaining
+                self._write(environ, key, remaining[-1][1])
+                continue
+            self._active.pop(key, None)
+            self._write(environ, key, self._baselines.pop(key, None))
+
+
+_TURN_ENV_OVERLAY = _ProcessEnvOverlay()
+
 _STREAM_WRITEBACK_DIAG_DEFAULT_THRESHOLD_MS = 250.0
 
 _STREAMING_CRON_PROFILE_HOME: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -14695,13 +14806,9 @@ def _run_agent_streaming(
             logger.debug("Failed to append worker_started turn journal event", exc_info=True)
     s = None
     _rt = {}
-    old_cwd = None
-    old_exec_ask = None
-    old_session_key = None
-    old_session_id = None
-    old_session_platform = None
-    old_hermes_home = None
-    old_profile_env = {}
+    # Owner handle for this turn's process env overrides in _TURN_ENV_OVERLAY.
+    # Set just before they are applied; released (idempotently) on every exit.
+    _turn_env_owner = None
     result = None
     _result_partial_pre_call_context = []
 
@@ -15480,25 +15587,19 @@ def _run_agent_streaming(
                 # failures can unwind without leaking either state.
                 _streaming_skill_home_snapshot = snapshot_skill_home_modules()
                 patch_skill_home_modules(Path(_profile_home))
-            old_profile_env = {key: os.environ.get(key) for key in _safe_profile_runtime_env}
-            old_cwd = os.environ.get('TERMINAL_CWD')
-            old_exec_ask = os.environ.get('HERMES_EXEC_ASK')
-            old_session_key = os.environ.get('HERMES_SESSION_KEY')
-            old_session_id = os.environ.get('HERMES_SESSION_ID')
-            old_session_platform = os.environ.get('HERMES_SESSION_PLATFORM')
-            old_session_chat_id = os.environ.get('HERMES_SESSION_CHAT_ID')
-            old_hermes_home = os.environ.get('HERMES_HOME')
-            os.environ.update(_safe_profile_runtime_env)
-            os.environ['TERMINAL_CWD'] = str(s.workspace)
-            os.environ['HERMES_EXEC_ASK'] = '1'
-            os.environ['HERMES_SESSION_KEY'] = session_id
-            os.environ['HERMES_SESSION_ID'] = session_id
-            os.environ['HERMES_SESSION_PLATFORM'] = 'webui'
+            # Overrides go through the shared overlay so overlapping turns
+            # restore each variable correctly (see _ProcessEnvOverlay).
+            _turn_env_overrides = dict(_safe_profile_runtime_env)
+            _turn_env_overrides['TERMINAL_CWD'] = str(s.workspace)
+            _turn_env_overrides['HERMES_EXEC_ASK'] = '1'
+            _turn_env_overrides['HERMES_SESSION_KEY'] = session_id
+            _turn_env_overrides['HERMES_SESSION_ID'] = session_id
+            _turn_env_overrides['HERMES_SESSION_PLATFORM'] = 'webui'
             # process_complete wiring (ours-original, Option B): see
             # _build_agent_thread_env above.
-            os.environ['HERMES_SESSION_CHAT_ID'] = str(session_id)
+            _turn_env_overrides['HERMES_SESSION_CHAT_ID'] = str(session_id)
             if _profile_home:
-                os.environ['HERMES_HOME'] = _profile_home
+                _turn_env_overrides['HERMES_HOME'] = _profile_home
                 # Prefer context-local Hermes-home overrides when available.
                 # In that mode, tools.skills_tool._skills_dir() and
                 # tools.skill_manager_tool._skills_dir() can resolve the active
@@ -15507,6 +15608,8 @@ def _run_agent_streaming(
                 # succeeds for both modules, skip process-cache patching.
                 # If either module is static/missing/raises, the legacy path
                 # above has already snapshotted and patched under this lock.
+            _turn_env_owner = object()
+            _TURN_ENV_OVERLAY.apply(_turn_env_owner, _turn_env_overrides)
         # Lock released — agent runs without holding it
         # ── MCP Server Discovery (lazy import, idempotent) ──
         # MUST run AFTER the HERMES_HOME mutation above — `discover_mcp_tools()`
@@ -18957,23 +19060,7 @@ def _run_agent_streaming(
                 except Exception:
                     logger.debug("Failed to unregister clarify callback")
             with _ENV_LOCK:
-                for _key, _old_value in old_profile_env.items():
-                    if _old_value is None: os.environ.pop(_key, None)
-                    else: os.environ[_key] = _old_value
-                if old_cwd is None: os.environ.pop('TERMINAL_CWD', None)
-                else: os.environ['TERMINAL_CWD'] = old_cwd
-                if old_exec_ask is None: os.environ.pop('HERMES_EXEC_ASK', None)
-                else: os.environ['HERMES_EXEC_ASK'] = old_exec_ask
-                if old_session_key is None: os.environ.pop('HERMES_SESSION_KEY', None)
-                else: os.environ['HERMES_SESSION_KEY'] = old_session_key
-                if old_session_id is None: os.environ.pop('HERMES_SESSION_ID', None)
-                else: os.environ['HERMES_SESSION_ID'] = old_session_id
-                if old_session_platform is None: os.environ.pop('HERMES_SESSION_PLATFORM', None)
-                else: os.environ['HERMES_SESSION_PLATFORM'] = old_session_platform
-                if old_session_chat_id is None: os.environ.pop('HERMES_SESSION_CHAT_ID', None)
-                else: os.environ['HERMES_SESSION_CHAT_ID'] = old_session_chat_id
-                if old_hermes_home is None: os.environ.pop('HERMES_HOME', None)
-                else: os.environ['HERMES_HOME'] = old_hermes_home
+                _TURN_ENV_OVERLAY.release(_turn_env_owner)
 
     except Exception as e:
         print('[webui] stream error:\n' + traceback.format_exc(), flush=True)
@@ -19649,6 +19736,12 @@ def _run_agent_streaming(
             except Exception:
                 logger.debug("Failed to schedule session cwd sync", exc_info=True)
         _clear_thread_env()  # TD1: always clear thread-local context
+        # Release this turn's process env overrides. Normally a no-op (the
+        # inner finally already released them); covers a setup failure after
+        # the overrides were applied but before that finally was reached.
+        if _turn_env_owner is not None:
+            with _ENV_LOCK:
+                _TURN_ENV_OVERLAY.release(_turn_env_owner)
         if _streaming_cron_profile_home_token is not None:
             _STREAMING_CRON_PROFILE_HOME.reset(_streaming_cron_profile_home_token)
         if _restore_streaming_skill_home_modules and _streaming_skill_home_snapshot is not None:

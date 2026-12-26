@@ -886,6 +886,20 @@ def install_cron_scheduler_profile_isolation() -> None:
     _cs.run_job = _webui_profile_isolated_run_job
 
 
+def _apply_cron_home(owner, home: Path) -> None:
+    from api.streaming import _ENV_LOCK, _TURN_ENV_OVERLAY
+
+    with _ENV_LOCK:
+        _TURN_ENV_OVERLAY.apply(owner, {'HERMES_HOME': str(home)})
+
+
+def _release_cron_home(owner) -> None:
+    from api.streaming import _ENV_LOCK, _TURN_ENV_OVERLAY
+
+    with _ENV_LOCK:
+        _TURN_ENV_OVERLAY.release(owner)
+
+
 class cron_profile_context_for_home:
     """Context manager that pins HERMES_HOME to an explicit profile home path.
 
@@ -901,8 +915,7 @@ class cron_profile_context_for_home:
         _cron_env_lock.acquire()
         _push_cron_profile_context_depth()
         try:
-            self._prev_env = os.environ.get('HERMES_HOME')
-            os.environ['HERMES_HOME'] = str(self._home)
+            _apply_cron_home(self, self._home)
 
             # Re-patch cron.jobs module-level constants (see main context manager
             # below for the rationale).
@@ -935,6 +948,7 @@ class cron_profile_context_for_home:
             except (ImportError, AttributeError):
                 logger.debug("cron_profile_context_for_home: cron.scheduler unavailable")
         except Exception:
+            _release_cron_home(self)
             _pop_cron_profile_context_depth()
             _cron_env_lock.release()
             raise
@@ -942,10 +956,7 @@ class cron_profile_context_for_home:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         try:
-            if self._prev_env is None:
-                os.environ.pop('HERMES_HOME', None)
-            else:
-                os.environ['HERMES_HOME'] = self._prev_env
+            _release_cron_home(self)
             if self._prev_cj is not None:
                 try:
                     import cron.jobs as _cj
@@ -980,9 +991,8 @@ class cron_profile_context:
         _cron_env_lock.acquire()
         _push_cron_profile_context_depth()
         try:
-            self._prev_env = os.environ.get('HERMES_HOME')
             home = get_active_hermes_home()
-            os.environ['HERMES_HOME'] = str(home)
+            _apply_cron_home(self, home)
 
             # Re-patch cron.jobs module-level constants. They are snapshot at
             # import time (line 68-71 of cron/jobs.py) and don't participate in
@@ -1013,6 +1023,7 @@ class cron_profile_context:
             except (ImportError, AttributeError):
                 logger.debug("cron_profile_context: cron.scheduler unavailable; env-var only")
         except Exception:
+            _release_cron_home(self)
             _pop_cron_profile_context_depth()
             _cron_env_lock.release()
             raise
@@ -1021,10 +1032,7 @@ class cron_profile_context:
     def __exit__(self, exc_type, exc_val, exc_tb):
         try:
             # Restore env var
-            if self._prev_env is None:
-                os.environ.pop('HERMES_HOME', None)
-            else:
-                os.environ['HERMES_HOME'] = self._prev_env
+            _release_cron_home(self)
 
             # Restore cron.jobs module constants
             if self._prev_cj is not None:
@@ -1906,20 +1914,6 @@ def _profile_secret_env_names(profile_home_path: Path) -> set[str]:
     return names
 
 
-def _apply_profile_env_to_process(
-    process_env,
-    safe_runtime_env: dict[str, str],
-    *,
-    secret_env_names: set[str],
-) -> dict[str, Optional[str]]:
-    scoped_keys = set(safe_runtime_env) | set(secret_env_names)
-    previous_env = {key: process_env.get(key) for key in scoped_keys}
-    for key in secret_env_names:
-        if key not in safe_runtime_env:
-            process_env.pop(key, None)
-    return previous_env
-
-
 _secret_scope_available = None
 
 
@@ -2036,13 +2030,24 @@ def profile_env_for_background_worker(
     raw_profile = session if isinstance(session, str) else getattr(session, "profile", "")
     profile = str(raw_profile or "").strip()
     if not profile or profile == "default":
-        yield
+        from api.streaming import _ENV_LOCK, _TURN_ENV_OVERLAY
+
+        # The process env is this worker's own, unless another profile's turn or
+        # worker is running; then use the server's values until this one ends.
+        owner = object()
+        with _ENV_LOCK:
+            _TURN_ENV_OVERLAY.apply(owner, _TURN_ENV_OVERLAY.server_values(_DEFAULT_HERMES_HOME))
+        try:
+            yield
+        finally:
+            with _ENV_LOCK:
+                _TURN_ENV_OVERLAY.release(owner)
         return
 
     try:
         # Lazy imports avoid a module-load cycle: streaming imports this helper.
         from api.config import _clear_thread_env, _set_thread_env, _thread_ctx
-        from api.streaming import _ENV_LOCK
+        from api.streaming import _ENV_LOCK, _TURN_ENV_OVERLAY
 
         profile_home_path = Path(get_hermes_home_for_profile(profile))
         runtime_env = get_profile_runtime_env(profile_home_path)
@@ -2066,9 +2071,7 @@ def profile_env_for_background_worker(
     # os.getenv() directly for provider credentials.  Keep the _ENV_LOCK scope
     # narrow: serialize only setup/restore, not the whole worker body.
     skill_home_snapshot = None
-    old_runtime_env: dict[str, Optional[str]] = {}
-    old_hermes_home = None
-    had_hermes_home = False
+    env_owner = object()
     previous_thread_env = getattr(_thread_ctx, "env", {}).copy()
     previous_block_process_env = bool(
         getattr(_thread_ctx, "block_process_env_fallback", False)
@@ -2147,28 +2150,17 @@ def profile_env_for_background_worker(
                 skill_home_snapshot = snapshot_skill_home_modules()
                 patch_skill_home_modules(profile_home_path)
 
-            old_runtime_env = _apply_profile_env_to_process(
-                os.environ,
-                safe_runtime_env,
-                secret_env_names=secret_env_names,
-            )
-            had_hermes_home = "HERMES_HOME" in os.environ
-            old_hermes_home = os.environ.get("HERMES_HOME")
-            os.environ.update(safe_runtime_env)
-            os.environ["HERMES_HOME"] = str(profile_home_path)
+            # Provider variables the profile doesn't set are removed (None).
+            _TURN_ENV_OVERLAY.apply(env_owner, {
+                **dict.fromkeys(secret_env_names),
+                **safe_runtime_env,
+                "HERMES_HOME": str(profile_home_path),
+            })
         yield
     finally:
         try:
             with _ENV_LOCK:
-                for key, old_value in old_runtime_env.items():
-                    if old_value is None:
-                        os.environ.pop(key, None)
-                    else:
-                        os.environ[key] = old_value
-                if had_hermes_home:
-                    os.environ["HERMES_HOME"] = old_hermes_home or ""
-                else:
-                    os.environ.pop("HERMES_HOME", None)
+                _TURN_ENV_OVERLAY.release(env_owner)
                 if should_restore_skill_modules and skill_home_snapshot is not None:
                     restore_skill_home_modules(skill_home_snapshot)
         finally:
@@ -2546,6 +2538,28 @@ def _reload_dotenv(home: Path):
         logger.debug("Failed to reload dotenv from %s", env_path)
 
 
+def _reload_process_env(home: Path, *, switch: bool = False) -> None:
+    """Reload the server's own environment from *home* while turns may be running.
+
+    With *switch* the server also starts running as that profile. The change is
+    recorded as lasting, so a turn or worker that started earlier doesn't bring
+    the previous values back when it ends.
+    """
+    from api.streaming import _ENV_LOCK, _TURN_ENV_OVERLAY
+
+    with _ENV_LOCK:
+        changed = set(_loaded_profile_env_keys)
+        if switch:
+            _set_hermes_home(home)
+            changed.add('HERMES_HOME')
+        _reload_dotenv(home)
+        changed |= _loaded_profile_env_keys
+        if Path(home).resolve() == get_process_profile_home().resolve():
+            _TURN_ENV_OVERLAY.rebase(
+                None, {key: os.environ.get(key) for key in changed}, lasting=True
+            )
+
+
 def init_profile_state() -> None:
     """Initialize profile state at server startup.
 
@@ -2716,8 +2730,7 @@ def switch_profile(name: str, *, process_wide: bool = True) -> dict:
         if process_wide:
             global _active_profile
             _active_profile = name
-            _set_hermes_home(home)
-            _reload_dotenv(home)
+            _reload_process_env(home, switch=True)
 
     if process_wide:
         # Write sticky default for CLI consistency
