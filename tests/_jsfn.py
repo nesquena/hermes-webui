@@ -12,14 +12,18 @@ closes at the real function end. A template-literal stack that SKIPS those brace
 leaves the depth one short and the body never closes.
 """
 
+import re
+
 
 def function_body(src: str, name: str) -> str:
     """Return the full ``function name(...) { ... }`` source text via a state-aware
     brace scan. Returns from the ``function`` keyword through the matching close
     brace, so callers can assert on either the signature or the body."""
-    marker = f"function {name}"
-    start = src.find(marker)
-    assert start != -1, f"{name} not found"
+    match = re.search(
+        rf"(?m)^\s*(?:async\s+)?function\s+{re.escape(name)}\s*\(", src
+    )
+    assert match is not None, f"{name} not found"
+    start = match.start()
     # Skip the parameter list so a default value like `options={}` is not mistaken
     # for the start of the function body — otherwise the first `{` is the default's
     # opening brace and the body closes at its `}`, truncating the function.
