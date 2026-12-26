@@ -918,3 +918,226 @@ def test_gateway_stop_projection_keeps_split_reasoning_masked(
     assert "reasoning" not in names[cancel_index + 1 :], (
         f"Stop must keep the guard against late reasoning events: {emitted!r}"
     )
+
+
+# ── 5. Greptile round-4: feed + projection + mirror share STREAMS_LOCK ─────
+#
+# cancel_stream() snapshots STREAM_REASONING_TEXT + STREAM_REASONING_CANCEL_TAIL
+# under STREAMS_LOCK. Before the fix the reasoning producer advanced the
+# redactor, refreshed the projection, and only later appended the released
+# text to the mirror — three steps outside that lock. A Stop interleaving
+# between them could snapshot a pair from different moments (old mirror + new
+# held tail drops the text just released) and persist truncated reasoning.
+#
+# The tests below pause INSIDE that producer section, between redactor.feed()
+# and the projection/mirror writes, by hooking StreamDeltaRedactor.snapshot_tail
+# (called by the shared feed helper after feed() and before either write).
+# With the shared synchronization boundary the REAL Stop blocks on STREAMS_LOCK
+# until the whole update lands, then snapshots the complete reasoning.
+
+
+class _GatedSseResponse:
+    """Yield the first frame, then wait on ``gate`` before the next line.
+
+    After ``resume`` lets the paused producer finish, the worker must not race
+    ahead to a successful-terminal writeback before Stop returns; the gate
+    holds the socket read open until the Stop has completed.
+    """
+
+    def __init__(self, lines, gate):
+        self._lines = list(lines)
+        self._gate = gate
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def __iter__(self):
+        for index, line in enumerate(self._lines):
+            if index == 1 and self._gate is not None:
+                if not self._gate.wait(30):
+                    raise AssertionError("SSE gate timed out")
+            yield line
+
+
+@pytest.fixture
+def gateway_stop_snapshot_race(monkeypatch, tmp_path):
+    """Real _run_gateway_chat_streaming + real Stop with a mid-feed pause."""
+    import api.models as models
+
+    session_id = "issue9226race_" + uuid.uuid4().hex[:8]
+    stream_id = "stream-" + uuid.uuid4().hex[:8]
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", session_dir / "_index.json")
+    saved = []
+
+    class ReloadingSession(models.Session):
+        def save(self, *args, **kwargs):
+            super().save(*args, **kwargs)
+            reloaded = models.Session.load(self.session_id)
+            assert reloaded is not None, "Session.save() must write a reloadable sidecar"
+            saved.append(copy.deepcopy(reloaded.messages))
+
+    session = ReloadingSession(
+        session_id=session_id,
+        title="race",
+        workspace="/tmp",
+        model="gpt-test",
+        active_stream_id=stream_id,
+        pending_user_message="hello",
+        context_length=0,
+        threshold_tokens=0,
+        last_prompt_tokens=0,
+        llm_title_generated=True,
+    )
+
+    queue = config_mod.create_stream_channel()
+    with config_mod.STREAMS_LOCK:
+        config_mod.STREAMS[stream_id] = queue
+        config_mod.CANCEL_FLAGS[stream_id] = threading.Event()
+        config_mod.STREAM_PARTIAL_TEXT[stream_id] = ""
+        config_mod.STREAM_REASONING_TEXT[stream_id] = ""
+        getattr(config_mod, "STREAM_REASONING_CANCEL_TAIL", {})[stream_id] = ""
+        config_mod.STREAM_LIVE_TOOL_CALLS[stream_id] = []
+
+    monkeypatch.setattr(models, "get_session", lambda sid, **kw: session)
+    monkeypatch.setattr(gateway_chat, "get_session", lambda sid: session)
+    monkeypatch.setattr(streaming, "get_session", lambda sid, **kw: session)
+    monkeypatch.setattr(
+        gateway_chat, "_get_session_agent_lock", lambda sid: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        streaming, "_get_session_agent_lock", lambda sid: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(gateway_sessions, "config_for_session", lambda d: {})
+    monkeypatch.setattr(
+        gateway_chat, "_gateway_endpoint_for_profile", lambda p: ("http://gw.invalid", "")
+    )
+    monkeypatch.setattr(
+        gateway_chat, "_gateway_reasoning_effort_for_request", lambda *a, **k: None
+    )
+    monkeypatch.setattr(gateway_chat, "_gateway_reasoning_body_fields", lambda *a, **k: {})
+    monkeypatch.setattr(gateway_chat, "release_stream_owned_registries", lambda *a, **k: None)
+    monkeypatch.setattr(gateway_chat, "release_gateway_stream_state", lambda *a, **k: None)
+
+    def run(lines, mode):
+        entered = threading.Event()
+        resume = threading.Event()
+        gate = threading.Event()
+        original_snapshot_tail = StreamDeltaRedactor.snapshot_tail
+        paused = {"hit": False}
+
+        def paused_snapshot_tail(self):
+            value = original_snapshot_tail(self)
+            if not paused["hit"]:
+                paused["hit"] = True
+                entered.set()
+                assert resume.wait(30), "snapshot_tail pause timed out"
+            return value
+
+        monkeypatch.setattr(StreamDeltaRedactor, "snapshot_tail", paused_snapshot_tail)
+        resp = _GatedSseResponse(lines, gate)
+        if mode == "direct":
+            monkeypatch.setattr(gateway_sessions, "configured", lambda *a, **k: False)
+            monkeypatch.setattr(gateway_chat, "_gateway_use_runs_api_enabled", lambda cfg: False)
+            monkeypatch.setattr(gateway_chat, "gateway_supports_approval", lambda *a, **k: False)
+            monkeypatch.setattr(
+                gateway_chat.urllib.request, "urlopen", lambda req, timeout=0: resp
+            )
+        elif mode == "runs":
+            monkeypatch.setattr(gateway_sessions, "configured", lambda *a, **k: False)
+            monkeypatch.setattr(gateway_chat, "_gateway_use_runs_api_enabled", lambda cfg: True)
+            monkeypatch.setattr(gateway_chat, "gateway_supports_approval", lambda *a, **k: True)
+            monkeypatch.setattr(gateway_chat, "_admit_gateway_run", lambda *a, **k: "run-1")
+            monkeypatch.setattr(gateway_chat, "_open_gateway_run_events", lambda *a, **k: resp)
+        else:
+            raise AssertionError(f"unknown mode {mode!r}")
+
+        thread = threading.Thread(
+            target=gateway_chat._run_gateway_chat_streaming,
+            args=(session_id, "hello", "gpt-test", "/tmp", stream_id),
+            kwargs={"model_provider": None},
+            daemon=True,
+        )
+        thread.start()
+        return thread, entered, resume, gate
+
+    yield session, stream_id, run, saved
+
+    with config_mod.STREAMS_LOCK:
+        config_mod.STREAMS.pop(stream_id, None)
+        config_mod.CANCEL_FLAGS.pop(stream_id, None)
+        config_mod.STREAM_PARTIAL_TEXT.pop(stream_id, None)
+        config_mod.STREAM_REASONING_TEXT.pop(stream_id, None)
+        getattr(config_mod, "STREAM_REASONING_CANCEL_TAIL", {}).pop(stream_id, None)
+        config_mod.STREAM_LIVE_TOOL_CALLS.pop(stream_id, None)
+        config_mod.AGENT_INSTANCES.pop(stream_id, None)
+        config_mod.STREAM_LAST_EVENT_ID.pop(stream_id, None)
+
+
+@pytest.mark.parametrize(
+    ("mode", "lines"),
+    [
+        (
+            "direct",
+            _sse_lines([{"choices": [{"delta": {"reasoning_content": REASONING}}]}])
+            + [b"data: [DONE]\n\n"],
+        ),
+        (
+            "runs",
+            _sse_lines(
+                [
+                    {"event": "reasoning.available", "text": REASONING},
+                    {"event": "run.completed", "output": "done"},
+                ]
+            ),
+        ),
+    ],
+)
+def test_stop_cannot_snapshot_between_feed_and_snapshot_input_updates(
+    gateway_stop_snapshot_race, mode, lines
+):
+    """Stop must share the producer's STREAMS_LOCK boundary (Greptile round-4).
+
+    Pause the reasoning feed right after redactor.feed() advances the tail and
+    before the held-tail projection / released mirror are updated, then have a
+    real Stop try to snapshot. With the old unsynchronised code Stop completed
+    immediately and persisted the pre-feed pair (missing the feed's text); with
+    the shared lock Stop blocks until the feed's whole critical section lands
+    and persists the complete reasoning.
+    """
+    _session, stream_id, run, saved = gateway_stop_snapshot_race
+    thread, entered, resume, gate = run(lines, mode)
+    assert entered.wait(20), "worker must reach the reasoning feed's snapshot_tail call"
+
+    stop_started = threading.Event()
+    stop_done = threading.Event()
+    stop_result = []
+
+    def _stop():
+        stop_started.set()
+        stop_result.append(streaming.cancel_stream(stream_id))
+        stop_done.set()
+
+    stopper = threading.Thread(target=_stop, daemon=True)
+    stopper.start()
+    assert stop_started.wait(10), "Stop thread must start"
+    assert not stop_done.wait(0.5), (
+        "Stop returned while the reasoning feed sat between the redactor "
+        "advance and the projection/mirror updates"
+    )
+
+    resume.set()
+    assert stop_done.wait(20), "Stop must complete after the feed critical section"
+    assert stop_result == [True], "real Stop must cancel the live stream"
+    gate.set()
+    thread.join(20)
+    assert not thread.is_alive(), "worker must exit after Stop"
+    assert _saved_snapshots_reasoning(saved) == REASONING, (
+        "Stop interleaving must persist the COMPLETE reasoning, got "
+        f"{_saved_snapshots_reasoning(saved)!r}"
+    )

@@ -45,6 +45,7 @@ Contract verified here:
 """
 import queue
 import sys
+import threading
 import types
 import uuid
 from pathlib import Path
@@ -2113,3 +2114,217 @@ def test_streaming_path_holds_a_split_env_key_name(
     )
     assert _PLAIN_TOKEN_VALUE[-40:] not in tokens
     assert " done" in tokens
+
+
+def test_local_agent_stop_cannot_snapshot_between_feed_and_snapshot_input_updates(
+    fallback_only, monkeypatch, cleanup_test_sessions
+):
+    """Local Agent feed + projection + mirror share the Stop sync boundary.
+
+    Greptile round-4: the local Agent callback advanced its reasoning redactor,
+    refreshed STREAM_REASONING_CANCEL_TAIL and only later appended the released
+    text to STREAM_REASONING_TEXT — all outside STREAMS_LOCK. A Stop between
+    those steps could snapshot a pair from different moments and persist
+    truncated reasoning. Pause at snapshot_tail() (after feed(), before the
+    projection/mirror writes) while a REAL cancel_stream() runs; the Stop must
+    block on the producer's lock and then persist the complete reasoning.
+    """
+    import api.streaming as streaming
+
+    run_suffix = uuid.uuid4().hex[:8]
+    stream_id = "stream_issue8901_midfeed_" + run_suffix
+    entered = threading.Event()
+    resume = threading.Event()
+    gate = threading.Event()
+    original_snapshot_tail = helpers.StreamDeltaRedactor.snapshot_tail
+    paused = {"hit": False}
+
+    def paused_snapshot_tail(self):
+        value = original_snapshot_tail(self)
+        if not paused["hit"]:
+            paused["hit"] = True
+            entered.set()
+            assert resume.wait(30), "snapshot_tail pause timed out"
+        return value
+
+    monkeypatch.setattr(
+        helpers.StreamDeltaRedactor, "snapshot_tail", paused_snapshot_tail
+    )
+
+    class FakeSession:
+        def __init__(self):
+            self.session_id = "issue8901_midfeed_" + run_suffix
+            self.title = "Mid-feed stop"
+            self.workspace = "/tmp"
+            self.model = "gpt-test"
+            self.model_provider = None
+            self.profile = None
+            self.personality = None
+            self.messages = []
+            self.context_messages = []
+            self.input_tokens = 0
+            self.output_tokens = 0
+            self.estimated_cost_usd = 0.0
+            self.cache_read_tokens = 0
+            self.cache_write_tokens = 0
+            self.tool_calls = []
+            self.gateway_routing = None
+            self.gateway_routing_history = []
+            self.active_stream_id = stream_id
+            self.pending_user_message = "scan"
+            self.pending_attachments = []
+            self.pending_started_at = None
+            self.context_length = 0
+            self.threshold_tokens = 0
+            self.last_prompt_tokens = 0
+            self.llm_title_generated = True
+
+        def save(self, *args, **kwargs):
+            pass
+
+        def compact(self):
+            return {"session_id": self.session_id}
+
+    class PausingAgent:
+        def __init__(
+            self,
+            *,
+            stream_delta_callback=None,
+            reasoning_callback=None,
+            tool_progress_callback=None,
+            clarify_callback=None,
+            interim_assistant_callback=None,
+            **_kwargs,
+        ):
+            self.stream_delta_callback = stream_delta_callback
+            self.reasoning_callback = reasoning_callback
+            self.tool_progress_callback = tool_progress_callback
+            self.interim_assistant_callback = interim_assistant_callback
+            self.context_compressor = None
+            self.session_prompt_tokens = 0
+            self.session_completion_tokens = 0
+            self.session_estimated_cost_usd = 0
+            self.session_cache_read_tokens = 0
+            self.session_cache_write_tokens = 0
+            self.reasoning_config = None
+            self.ephemeral_system_prompt = None
+            self._last_error = None
+
+        def run_conversation(self, **kwargs):
+            assert self.reasoning_callback is not None
+            self.reasoning_callback("Let me think")
+            # Keep the worker from racing to a successful writeback between
+            # releasing the feed lock and Stop returning.
+            if not gate.wait(30):
+                raise AssertionError("worker gate timed out")
+            history = kwargs.get("conversation_history", [])
+            return {
+                "messages": history + [
+                    {"role": "user", "content": kwargs["persist_user_message"]},
+                    {"role": "assistant", "content": "done"},
+                ]
+            }
+
+        def interrupt(self, _message):
+            pass
+
+    fake_session = FakeSession()
+    fake_queue = queue.Queue()
+    fake_runtime_module = types.ModuleType("hermes_cli.runtime_provider")
+    runtime_payload = {"provider": "openai", "base_url": None, "platform": None}
+    runtime_payload["api_" + "key"] = "***"
+    fake_runtime_module.__dict__["resolve_runtime_provider"] = mock.Mock(
+        return_value=runtime_payload
+    )
+    fake_hermes_cli = types.ModuleType("hermes_cli")
+    fake_hermes_cli.__dict__["runtime_provider"] = fake_runtime_module
+    fake_hermes_state = types.ModuleType("hermes_state")
+    fake_hermes_state.__dict__["SessionDB"] = mock.Mock(return_value=None)
+    injected = {
+        "hermes_cli": fake_hermes_cli,
+        "hermes_cli.runtime_provider": fake_runtime_module,
+        "hermes_state": fake_hermes_state,
+    }
+    saved_modules = {k: sys.modules.get(k, _MISSING) for k in injected}
+    sys.modules.update(injected)
+    try:
+        with mock.patch.multiple(
+            "api.streaming",
+            get_session=mock.Mock(return_value=fake_session),
+            _get_ai_agent=mock.Mock(return_value=PausingAgent),
+            resolve_model_provider=mock.Mock(
+                return_value=("gpt-test", "openai", None)
+            ),
+        ), mock.patch("api.config.get_config", return_value={}), mock.patch(
+            "api.config._resolve_cli_toolsets", return_value=[]
+        ):
+            streaming.STREAMS[stream_id] = fake_queue
+            worker = threading.Thread(
+                target=streaming._run_agent_streaming,
+                kwargs={
+                    "session_id": fake_session.session_id,
+                    "msg_text": "scan",
+                    "model": "gpt-test",
+                    "workspace": "/tmp",
+                    "stream_id": stream_id,
+                },
+                daemon=True,
+            )
+            worker.start()
+            assert entered.wait(20), (
+                "local worker must reach the reasoning feed's snapshot_tail call"
+            )
+
+            stop_started = threading.Event()
+            stop_done = threading.Event()
+            stop_result = []
+
+            def _stop():
+                stop_started.set()
+                stop_result.append(streaming.cancel_stream(stream_id))
+                stop_done.set()
+
+            stopper = threading.Thread(target=_stop, daemon=True)
+            stopper.start()
+            assert stop_started.wait(10), "Stop thread must start"
+            assert not stop_done.wait(0.5), (
+                "local Stop returned while the reasoning feed sat between the "
+                "redactor advance and the projection/mirror updates"
+            )
+            resume.set()
+            assert stop_done.wait(20), (
+                "local Stop must complete after the feed critical section"
+            )
+            assert stop_result == [True], "real Stop must cancel the local stream"
+            gate.set()
+            worker.join(20)
+            assert not worker.is_alive(), "local worker must exit after Stop"
+    finally:
+        streaming.STREAMS.pop(stream_id, None)
+        for _registry_name in (
+            "CANCEL_FLAGS",
+            "STREAM_PARTIAL_TEXT",
+            "STREAM_REASONING_TEXT",
+            "STREAM_REASONING_CANCEL_TAIL",
+            "STREAM_LIVE_TOOL_CALLS",
+            "STREAM_LAST_EVENT_ID",
+            "AGENT_INSTANCES",
+        ):
+            _registry = getattr(streaming, _registry_name, None)
+            if isinstance(_registry, dict):
+                _registry.pop(stream_id, None)
+        for k, prev in saved_modules.items():
+            if prev is _MISSING:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
+    partials = [
+        msg for msg in fake_session.messages
+        if isinstance(msg, dict) and msg.get("role") == "assistant" and msg.get("_partial")
+    ]
+    assert partials, "real Stop must persist a partial assistant message"
+    assert partials[-1].get("reasoning") == "Let me think", (
+        "local Stop interleaving must persist the COMPLETE reasoning, got "
+        f"{partials[-1]!r}"
+    )

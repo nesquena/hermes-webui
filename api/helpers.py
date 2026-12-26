@@ -1641,6 +1641,70 @@ def flush_stream_delta_tail(delta_redactor, put) -> bool:
     return True
 
 
+def _reasoning_snapshot_registries():
+    """Return the live (lock, mirror, held projection) for reasoning snapshots.
+
+    Resolved through ``api.config`` on every call, mirroring ``cancel_stream``:
+    a registry rebound at runtime must be the one both writers and the Stop
+    snapshot see.
+    """
+    from api import config as _live_config
+
+    return (
+        _live_config.STREAMS_LOCK,
+        _live_config.STREAM_REASONING_TEXT,
+        _live_config.STREAM_REASONING_CANCEL_TAIL,
+    )
+
+
+def feed_stream_reasoning(stream_id: str, redactor, delta: str) -> str:
+    """Feed one reasoning delta and refresh Stop's snapshot inputs atomically.
+
+    #9226 (Greptile round-4): ``cancel_stream()`` reads the released reasoning
+    mirror (STREAM_REASONING_TEXT) plus the held-tail projection
+    (STREAM_REASONING_CANCEL_TAIL) under STREAMS_LOCK. The redactor advance,
+    the projection refresh and the mirror append must all happen inside that
+    SAME critical section: a Stop landing between two of them observes a pair
+    that belongs to different moments (old mirror + new tail drops the text
+    just released; new mirror + old tail duplicates it) and persists truncated
+    reasoning. Returns the redacted text safe to publish now.
+
+    The projection is only refreshed when the stream already owns a row in it
+    (registered streams initialize it), so a direct relay caller with no
+    registered stream never creates a permanent global entry.
+    """
+    lock, mirror, projection = _reasoning_snapshot_registries()
+    with lock:
+        safe = redactor.feed(delta)
+        if stream_id in projection:
+            projection[stream_id] = redactor.snapshot_tail()
+        if safe and stream_id in mirror:
+            mirror[stream_id] += safe
+        return safe
+
+
+def release_stream_reasoning_tail(stream_id: str, redactor) -> str:
+    """Release the held reasoning tail and update Stop's snapshot atomically.
+
+    #9226: ``flush()`` empties the redactor tail, so clearing the projection
+    and appending the released text to the mirror must share ONE STREAMS_LOCK
+    critical section with it — Stop's snapshot reads both under that lock. A
+    Stop in between would see the tail already cleared from the projection
+    while the released characters had not reached the mirror yet.
+
+    The returned text is already redacted and must not be fed through the
+    redactor again.
+    """
+    lock, mirror, projection = _reasoning_snapshot_registries()
+    with lock:
+        held = redactor.flush()
+        if stream_id in projection:
+            projection[stream_id] = ""
+        if held and stream_id in mirror:
+            mirror[stream_id] += held
+        return held
+
+
 def redact_stream_boundary_text(text: str, *, enabled: bool | None = None) -> str:
     """Redact a whole segment before it is re-sent as a boundary frame.
 

@@ -311,6 +311,14 @@ it. `cancel_stream()` snapshots the released reasoning mirror plus this
 projection under `STREAMS_LOCK`, so Stop persists the complete redacted
 reasoning rather than only the released prefix.
 
+Every reasoning producer (Gateway workers and the local Agent callback) advances
+the redactor, refreshes the held-tail projection and appends the released text
+to the mirror inside ONE `STREAMS_LOCK` critical section, the same lock
+`cancel_stream()` snapshots under. A held-tail release (`flush()`) clears the
+projection and appends the released text to the mirror in one section too, so
+Stop can never observe a mirror/projection pair that belongs to different
+moments and persist truncated reasoning.
+
 ## Long-Running Edge Cases
 
 ### Auto Compression

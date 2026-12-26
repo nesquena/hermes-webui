@@ -40,7 +40,13 @@ from api.config import (
     unregister_stream_owner,
     update_active_run,
 )
-from api.helpers import _redact_text, StreamDeltaRedactor, flush_stream_delta_tail
+from api.helpers import (
+    _redact_text,
+    StreamDeltaRedactor,
+    feed_stream_reasoning,
+    flush_stream_delta_tail,
+    release_stream_reasoning_tail,
+)
 from api.models import clear_process_wakeup_pause, get_session, merge_session_messages_append_only
 from api.run_journal import RunJournalWriter, bound_run_journal_snapshot_args
 from api.turn_journal import append_turn_journal_event_for_stream
@@ -1124,11 +1130,12 @@ def _relay_gateway_run_events(
         after "Let me think"). Only a stream the WebUI registered may write
         the projection: a direct relay caller with no registered stream must
         not create a permanent global entry nobody ever clears.
+        #9226 (Greptile round-4): the feed, the projection refresh and the
+        released-mirror append all move inside ONE STREAMS_LOCK critical
+        section (helpers.feed_stream_reasoning), the same lock Stop's
+        snapshot holds, so Stop can never observe a half-updated pair.
         """
-        safe = reasoning_redactor.feed(delta)
-        if stream_id in STREAM_REASONING_CANCEL_TAIL:
-            STREAM_REASONING_CANCEL_TAIL[stream_id] = reasoning_redactor.snapshot_tail()
-        return safe
+        return feed_stream_reasoning(stream_id, reasoning_redactor, delta)
 
     def flush_reasoning_tail():
         """Release the reasoning redactor's held tail as a reasoning frame.
@@ -1137,13 +1144,12 @@ def _relay_gateway_run_events(
         reasoning stream, so a held marker prefix must be released before it —
         otherwise the secret's head is swallowed and the rest arrives with no
         marker for ``_redact_text`` to recognise.
+
+        #9226: flush, projection clear and mirror append are one atomic
+        STREAMS_LOCK section too, so Stop cannot catch the cleared tail
+        before the released text reaches the mirror.
         """
-        held = reasoning_redactor.flush()
-        if stream_id in STREAM_REASONING_CANCEL_TAIL:
-            # #9226 (round-3 review): releasing the tail ends the held window,
-            # so Stop's projection must not keep advertising text that is no
-            # longer held (the released frame already reached the live mirror).
-            STREAM_REASONING_CANCEL_TAIL[stream_id] = ""
+        held = release_stream_reasoning_tail(stream_id, reasoning_redactor)
         if held:
             emit("reasoning", {"text": held})
 
@@ -3396,13 +3402,16 @@ def _run_gateway_chat_streaming(
     _reasoning_redactor = StreamDeltaRedactor()
 
     def feed_reasoning(delta):
-        """Redact one reasoning delta and refresh Stop's held-tail snapshot."""
-        safe = _reasoning_redactor.feed(delta)
-        # Live/replay consumers still see only ``safe``. Stop's authoritative
-        # snapshot additionally reads this redacted, non-destructive projection
-        # of text already received but not yet safe to publish as its own frame.
-        STREAM_REASONING_CANCEL_TAIL[stream_id] = _reasoning_redactor.snapshot_tail()
-        return safe
+        """Redact one reasoning delta and refresh Stop's held-tail snapshot.
+
+        #9226: live/replay consumers still see only the returned ``safe``.
+        Stop's authoritative snapshot additionally reads the redacted,
+        non-destructive projection of text already received but not yet safe
+        to publish. The feed, projection refresh and released-mirror append
+        are ONE STREAMS_LOCK critical section (helpers.feed_stream_reasoning),
+        so cancel_stream() can never snapshot a pair from different feeds.
+        """
+        return feed_stream_reasoning(stream_id, _reasoning_redactor, delta)
 
     def release_reasoning_tail():
         """Release the held reasoning tail as one reasoning frame.
@@ -3415,9 +3424,10 @@ def _run_gateway_chat_streaming(
         The released text comes out of ``flush()`` already redacted, so it
         goes straight to the sink: feeding it back through the redactor
         would re-open a tail window and hold the very text we just released.
+        #9226 (Greptile round-4): flush, projection clear and mirror append
+        share one STREAMS_LOCK section with Stop's snapshot.
         """
-        held = _reasoning_redactor.flush()
-        STREAM_REASONING_CANCEL_TAIL[stream_id] = ""
+        held = release_stream_reasoning_tail(stream_id, _reasoning_redactor)
         if held:
             put_gateway_event("reasoning", {"text": held})
         return bool(held)
@@ -3425,12 +3435,6 @@ def _run_gateway_chat_streaming(
     def put_gateway_event(event, data):
         if cancel_event.is_set() and not success_writeback_committed and event not in ("cancel", "error", "apperror"):
             return
-        if event == "reasoning" and isinstance(data, dict):
-            # #8901: every reasoning frame that leaves this stream has already
-            # been masked at its producer; mirror it into the live snapshot the
-            # reconnect path replays. Doing it here (not at each call site)
-            # keeps the snapshot on exactly the text the browser received.
-            _note_live_gateway_event(stream_id, "reasoning", data)
         # #8901: release any held-back delta tail before the stream settles,
         # so a secret-shaped prefix is never swallowed at end of turn. The
         # released text is redacted and journaled like any other delta.
@@ -3573,21 +3577,26 @@ def _run_gateway_chat_streaming(
                     def emit_redacted_token(event_name, data):
                         # #8901: token and reasoning frames both stream live and
                         # land in the run journal — each gets its own tail window.
-                        _redactor = None
-                        if event_name == "token":
-                            _redactor = _delta_redactor
-                        elif event_name == "reasoning":
-                            _redactor = _reasoning_redactor
+                        # #9226 (Greptile round-4): reasoning feeds through
+                        # feed_reasoning() so the redactor advance, Stop's
+                        # held-tail projection and the released mirror share one
+                        # STREAMS_LOCK section; tokens keep the mirror in
+                        # STREAM_PARTIAL_TEXT and need only their redactor.
                         if (
-                            _redactor is not None
+                            event_name == "reasoning"
                             and isinstance(data, dict)
                             and isinstance(data.get("text"), str)
                         ):
-                            _safe_delta = _redactor.feed(data["text"])
-                            if event_name == "reasoning":
-                                STREAM_REASONING_CANCEL_TAIL[stream_id] = (
-                                    _reasoning_redactor.snapshot_tail()
-                                )
+                            _safe_delta = feed_reasoning(data["text"])
+                            if not _safe_delta:
+                                return
+                            data = {**data, "text": _safe_delta}
+                        elif (
+                            event_name == "token"
+                            and isinstance(data, dict)
+                            and isinstance(data.get("text"), str)
+                        ):
+                            _safe_delta = _delta_redactor.feed(data["text"])
                             if not _safe_delta:
                                 return
                             data = {**data, "text": _safe_delta}

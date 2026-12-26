@@ -75,7 +75,9 @@ from api.helpers import (
     scrub_internal_replay_fields,
     _redact_text,
     StreamDeltaRedactor,
+    feed_stream_reasoning,
     flush_stream_delta_tail,
+    release_stream_reasoning_tail,
     redact_stream_boundary_text,
     _is_client_disconnect_error,
     _as_client_disconnect,
@@ -15689,13 +15691,16 @@ def _run_agent_streaming(
             _tool_boundary_advanced = False
 
             def _feed_reasoning(delta):
-                """Redact reasoning and refresh Stop's non-destructive tail snapshot."""
-                safe = _reasoning_redactor.feed(delta)
-                # cancel_stream() reads this projection under STREAMS_LOCK. Keep
-                # it on the same redacted held tail as the Gateway workers so a
-                # local Agent Stop cannot persist only the released prefix.
-                STREAM_REASONING_CANCEL_TAIL[stream_id] = _reasoning_redactor.snapshot_tail()
-                return safe
+                """Redact reasoning and refresh Stop's non-destructive tail snapshot.
+
+                #9226: cancel_stream() reads STREAM_REASONING_TEXT +
+                STREAM_REASONING_CANCEL_TAIL under STREAMS_LOCK. The redactor
+                advance, the held-tail projection refresh and the released
+                mirror append are ONE STREAMS_LOCK critical section
+                (helpers.feed_stream_reasoning), so a Stop cannot snapshot a
+                released/held pair from different feeds.
+                """
+                return feed_stream_reasoning(stream_id, _reasoning_redactor, delta)
 
             # Segment ownership: tool_call_id -> segment streamed before each start
             # of that ID (None = its step streamed no thinking; IDs can repeat
@@ -15731,9 +15736,14 @@ def _run_agent_streaming(
                 # character from the persisted reasoning. A reasoning.available
                 # frame continues the same stream, so it may drain the coalesced
                 # safe buffer without releasing this cross-delta window.
-                held = _reasoning_redactor.flush() if release_held else ''
-                if release_held:
-                    STREAM_REASONING_CANCEL_TAIL[stream_id] = ''
+                # #9226 (Greptile round-4): the flush, the projection clear and
+                # the released-mirror append share ONE STREAMS_LOCK section with
+                # Stop's snapshot (release_stream_reasoning_tail); doing them
+                # here without the lock let Stop interleave and lose the tail.
+                held = (
+                    release_stream_reasoning_tail(stream_id, _reasoning_redactor)
+                    if release_held else ''
+                )
                 if held:
                     _reasoning_buffer[0] += held
                     _reasoning_buffer_index.append(held)
@@ -15743,8 +15753,6 @@ def _run_agent_streaming(
                     _reasoning_segment_indexes.setdefault(
                         _current_reasoning_idx, _CompactEchoIndex()
                     ).append(held)
-                    if stream_id in STREAM_REASONING_TEXT:
-                        STREAM_REASONING_TEXT[stream_id] += held
                     _stream_reasoning_index.append(held)
                 if _reasoning_buffer[0]:
                     put('reasoning', {'text': _reasoning_buffer[0]})
@@ -15794,8 +15802,13 @@ def _run_agent_streaming(
                 if stream_id in STREAM_REASONING_TEXT:
                     cut = _stream_reasoning_index.cut_to(text)
                     if cut is not None:
-                        next_text = STREAM_REASONING_TEXT.get(stream_id, '')[:cut].rstrip()
-                        STREAM_REASONING_TEXT[stream_id] = next_text
+                        # #9226: the mirror is read by cancel_stream under
+                        # STREAMS_LOCK; trim it under the same lock so Stop
+                        # sees either the pre-trim or post-trim text, never a
+                        # concurrent write.
+                        with STREAMS_LOCK:
+                            next_text = STREAM_REASONING_TEXT.get(stream_id, '')[:cut].rstrip()
+                            STREAM_REASONING_TEXT[stream_id] = next_text
                         _stream_reasoning_index.reset()
                         _stream_reasoning_index.append(next_text)
                         removed = True
@@ -15912,12 +15925,11 @@ def _run_agent_streaming(
                 _reasoning_segment_indexes.setdefault(
                     _current_reasoning_idx, _CompactEchoIndex()
                 ).append(reasoning_delta)
-                # Mirror full concatenation to shared dict so cancel_stream() can persist
-                # it (#1361 §A). Cancel only creates one partial message, so the flat
-                # concatenation is correct there.
-                # Lock-free GIL-atomic mirror — see the STREAMS_LOCK contract in on_token.
-                if stream_id in STREAM_REASONING_TEXT:
-                    STREAM_REASONING_TEXT[stream_id] += reasoning_delta
+                # The STREAM_REASONING_TEXT mirror cancel_stream() persists from
+                # is updated atomically with STREAM_REASONING_CANCEL_TAIL inside
+                # _feed_reasoning()'s STREAMS_LOCK section (#9226 round-4), so
+                # this callback must not append it a second time — that would
+                # both double the reasoning and reopen the interleave window.
                 _stream_reasoning_index.append(reasoning_delta)
                 # Accumulate into a coalescing buffer so every delta reaches the
                 # browser — reasoning deltas are incremental, not idempotent.
@@ -16100,9 +16112,9 @@ def _run_agent_streaming(
                             _current_reasoning_idx, _CompactEchoIndex()
                         ).append(reason_delta)
                         # Mirror full concatenation to shared dict (#1361 §A)
-                        # Lock-free GIL-atomic mirror — see STREAMS_LOCK contract in on_token.
-                        if stream_id in STREAM_REASONING_TEXT:
-                            STREAM_REASONING_TEXT[stream_id] += reason_delta
+                        # #9226 (Greptile round-4): _feed_reasoning() already
+                        # appended the released text to the mirror inside its
+                        # STREAMS_LOCK section — no second append here.
                         _stream_reasoning_index.append(reason_delta)
                         put('reasoning', {'text': reason_delta})
                         _metering_reasoning_deltas[0] += 1
