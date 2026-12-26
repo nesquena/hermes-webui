@@ -1,11 +1,7 @@
 import json
 import urllib.request
 
-import pytest
-
 from api import config
-
-pytestmark = pytest.mark.usefixtures("probe_transport_via_urlopen")
 
 
 def test_custom_provider_model_field_does_not_block_remote_catalog(monkeypatch, tmp_path):

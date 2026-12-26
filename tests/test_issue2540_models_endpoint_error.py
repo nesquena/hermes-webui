@@ -2,11 +2,7 @@ import urllib.error
 import urllib.request
 from email.message import Message
 
-import pytest
-
 from api import config
-
-pytestmark = pytest.mark.usefixtures("probe_transport_via_urlopen")
 
 
 class _ConfigState:

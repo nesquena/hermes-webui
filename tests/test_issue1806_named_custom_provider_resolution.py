@@ -19,8 +19,6 @@ import pytest
 
 import api.config as config
 
-pytestmark = pytest.mark.usefixtures("probe_transport_via_urlopen")
-
 
 @pytest.fixture(autouse=True)
 def _isolate_models_cache(tmp_path, monkeypatch):

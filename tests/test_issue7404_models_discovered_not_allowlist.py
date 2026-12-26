@@ -6,10 +6,6 @@ strict allowlist.  It should fall through to the live ``/v1/models`` probe,
 matching the upstream Hermes Agent behaviour.
 """
 
-import pytest
-
-pytestmark = pytest.mark.usefixtures("probe_transport_via_urlopen")
-
 
 def _mock_named_catalog(monkeypatch, model_ids):
     """Mock the named-custom HTTP boundary, not the retired raw-ID producer."""

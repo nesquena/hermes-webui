@@ -26,12 +26,8 @@ import json
 import sys
 import types
 
-import pytest
-
 import api.config as config
 import api.profiles as profiles
-
-pytestmark = pytest.mark.usefixtures("probe_transport_via_urlopen")
 
 
 def _install_fake_hermes_cli(monkeypatch, *, with_load_pool: bool = False, pool_data: dict | None = None):

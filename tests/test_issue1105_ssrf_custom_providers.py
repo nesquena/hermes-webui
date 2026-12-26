@@ -8,8 +8,6 @@ and adds them to the trusted set, so user-explicitly configured local endpoints
 import os
 import pytest
 
-pytestmark = pytest.mark.usefixtures("probe_transport_via_urlopen")
-
 
 # ---------- Source-code analysis tests ----------
 

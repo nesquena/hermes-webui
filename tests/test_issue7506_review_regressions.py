@@ -17,8 +17,6 @@ from tests.test_issue7481_custom_probe_budget_fairness import (
     isolate_models_catalog_state as _catalog_fixture,
 )
 
-pytestmark = pytest.mark.usefixtures("probe_transport_via_urlopen")
-
 
 isolate_models_catalog_state = _catalog_fixture
 _REAL_GETADDRINFO = socket.getaddrinfo

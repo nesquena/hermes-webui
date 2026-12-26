@@ -3,8 +3,7 @@
 These tests use real HTTP on loopback: endpoint A answers the probe with a 3xx
 pointing at endpoint B on another port, and B must receive nothing. They cover
 the shared helper, the live picker's custom-provider probe, the live picker's
-fixed-endpoint fallback and the cold catalog's custom-endpoint probe. This
-module deliberately does not use the probe_transport_via_urlopen fixture.
+fixed-endpoint fallback and the cold catalog's custom-endpoint probe.
 """
 
 import http.server

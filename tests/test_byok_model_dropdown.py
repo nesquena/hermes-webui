@@ -19,8 +19,6 @@ import unittest.mock as mock
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("probe_transport_via_urlopen")
-
 REPO = pathlib.Path(__file__).parent.parent
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO.parent / ".hermes" / "hermes-agent"))

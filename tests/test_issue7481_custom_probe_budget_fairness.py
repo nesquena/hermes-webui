@@ -35,8 +35,6 @@ import pytest
 import api.config as cfg
 import api.profiles as profiles
 
-pytestmark = pytest.mark.usefixtures("probe_transport_via_urlopen")
-
 
 # Models the reachable gateway advertises — what the picker must show in-band.
 _GATEWAY_MODELS = ["gateway-model-a", "gateway-model-b"]

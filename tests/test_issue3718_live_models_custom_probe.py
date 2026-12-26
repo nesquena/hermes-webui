@@ -31,8 +31,6 @@ from urllib.parse import urlparse
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("probe_transport_via_urlopen")
-
 
 def _install_provider_model_ids(monkeypatch, fn):
     """Stub hermes_cli.models.provider_model_ids (returns [] for custom:*)."""
