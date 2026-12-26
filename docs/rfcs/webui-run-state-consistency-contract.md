@@ -380,8 +380,38 @@ mutation. The browser loads the continuation through normal session access
 checks and restores the rejected text and attachments as a draft. The user
 sends again explicitly; there is no automatic POST replay or migration of the
 parent's workspace binding. Clients without this handling must reload the
-session before retrying. Server wakeups, regeneration semantics and Gateway
-routing are not silently retargeted by this recovery path.
+session before retrying. Regeneration semantics and Gateway routing are not
+silently retargeted by this recovery path.
+
+Server-side turn starts (`start_session_turn`: process-completion wakeups,
+deferred-wakeup drains, retry timers, and gateway delegation wakeups) resolve
+the same durable compression lineage before any turn state, workspace, or model
+state is built. A snapshot with a durable seal or a verified continuation is
+retargeted to its live continuation, bounded by the lineage hop limit; a
+legacy snapshot with neither keeps running on the parent as before. A
+continuation whose durable row is explicitly closed (`session_reset` etc.) or
+gone never authorizes a redirect: the wakeup key is preserved and admission
+refuses terminally (HTTP 404), the same as a sealed parent whose tip is
+confirmed closed. A durable row that cannot be read on this pass leaves the
+closure unknown: fail closed, so the redirect is refused too, retryably (HTTP
+409, `compression_continuation_unconfirmed`, `retryable: true`). The lineage
+walk classifies each edge exactly once and carries that verdict
+(`closed_confirmed`, `unconfirmed`, or an unusable target) out to admission,
+which acts on the verdict rather than re-reading the row: a second unlocked
+read can disagree with the first and turn an unknown closure into a redirect
+onto an archived intermediate. A seal met mid-walk is a refusal of its own —
+after a verified edge the requested id is itself an archived snapshot, so
+falling back to it would reopen archived history. The selected target is
+rechecked under its session lock after the locked reload.
+When the target is sealed by then (`compression_continuation_rotated`), when a
+durable seal names no confirmable continuation tip
+(`compression_continuation_unconfirmed`), or when the hop budget is spent while
+a verified continuation lies ahead (`compression_continuation_lineage_pending`),
+admission refuses retryably (HTTP 409, `retryable: true`); pending turn state
+is never written onto a snapshot sealed by then. The deferred-wakeup caller
+re-defers the prompt under the admission's validated target and arms one
+bounded retry drain for the rotated and unconfirmed refusals. Regeneration
+semantics and Gateway routing remain unretargeted.
 
 Composer draft writes follow a marked compression snapshot only when the child
 profile and `parent_session_id` confirm the complete transition chain. A stale
