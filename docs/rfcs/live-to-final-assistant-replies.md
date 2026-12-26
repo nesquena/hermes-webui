@@ -289,6 +289,42 @@ should win over the generic fallback. For example, `cancelled`,
 flattened into a plain `error` only because the turn also failed to produce a
 final answer.
 
+### Streaming redaction and Stop projection
+
+Token and reasoning deltas are redacted before they enter live SSE or the run
+journal. Each stream owns a `StreamDeltaRedactor` for visible tokens and a
+separate instance for reasoning, so a held marker prefix from one channel
+cannot splice onto the other. Released text is already redacted and must not
+be fed through the redactor again.
+
+The redactor intentionally holds a raw tail until a later delta or a real
+boundary proves it safe. Visible-token tails flush at terminal and paragraph
+boundaries. Reasoning tails flush at real tool and terminal boundaries;
+`reasoning.available` continues the same prose and must not flush between
+consecutive reasoning frames.
+
+If the runtime redaction policy cannot be read or applied, the redactor holds
+text instead of assuming no plugin-registered secret can start there. A later
+healthy delta rescans the complete held buffer. If the policy is still
+unavailable at a terminal flush or Stop projection, the held text is replaced
+with `[REDACTED: policy unavailable]` rather than emitted or persisted raw.
+
+`STREAM_REASONING_CANCEL_TAIL` is the Stop snapshot's authoritative projection
+of reasoning text already received but not yet safe to publish. The streaming
+worker initializes it with the other stream-owned registries, every reasoning
+feed refreshes it, releasing a held tail clears it, and stream teardown removes
+it. `cancel_stream()` snapshots the released reasoning mirror plus this
+projection under `STREAMS_LOCK`, so Stop persists the complete redacted
+reasoning rather than only the released prefix.
+
+Every reasoning producer (Gateway workers and the local Agent callback) advances
+the redactor, refreshes the held-tail projection and appends the released text
+to the mirror inside ONE `STREAMS_LOCK` critical section, the same lock
+`cancel_stream()` snapshots under. A held-tail release (`flush()`) clears the
+projection and appends the released text to the mirror in one section too, so
+Stop can never observe a mirror/projection pair that belongs to different
+moments and persist truncated reasoning.
+
 ## Long-Running Edge Cases
 
 ### Auto Compression

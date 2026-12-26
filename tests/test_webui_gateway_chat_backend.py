@@ -288,6 +288,8 @@ def test_gateway_chat_worker_translates_sse_and_persists_session(tmp_path, monke
             return False
 
         def __iter__(self):
+            yield b'event: reasoning.available\n'
+            yield b'data: {"text":"Let me think"}\n\n'
             yield b'event: hermes.tool.progress\n'
             yield b'data: {"tool":"terminal","label":"terminal: pytest","toolCallId":"call-1","status":"running"}\n\n'
             yield b'data: {"choices":[{"delta":{"content":"hel"}}]}\n\n'
@@ -403,6 +405,18 @@ def test_gateway_chat_worker_translates_sse_and_persists_session(tmp_path, monke
     while not subscriber.empty():
         events.append(subscriber.get_nowait())
     event_pairs = [(item[0], item[1]) for item in events]
+    first_tool = next(
+        index for index, (name, _data) in enumerate(event_pairs) if name == "tool"
+    )
+    reasoning_before_tool = "".join(
+        data["text"]
+        for name, data in event_pairs[:first_tool]
+        if name == "reasoning" and isinstance(data, dict)
+    )
+    assert reasoning_before_tool == "Let me think", (
+        "the direct path must release the held reasoning tail before the first "
+        f"real tool row, got {reasoning_before_tool!r}"
+    )
     assert ("tool", {
         "event_type": "tool.started",
         "name": "terminal",
@@ -411,8 +425,15 @@ def test_gateway_chat_worker_translates_sse_and_persists_session(tmp_path, monke
         "is_error": False,
         "tid": "call-1",
     }) in event_pairs
-    assert ("reasoning", {"text": "Thinking from tool progress"}) in event_pairs
-    assert ("reasoning", {"text": "Reasoning preview"}) in event_pairs
+    # #8901: reasoning frames pass a redactor that may hold a marker opening
+    # letter at a frame edge ("progress" -> "progres" + "s"), so assert the
+    # reconstructed text, not the frame boundaries — the client concatenates
+    # reasoning deltas and frame atomicity was never the contract.
+    reasoning_text = "".join(
+        item[1]["text"] for item in event_pairs if item[0] == "reasoning"
+    )
+    assert "Thinking from tool progress" in reasoning_text
+    assert "Reasoning preview" in reasoning_text
     assert ("tool_complete", {
         "event_type": "tool.completed",
         "name": "terminal",
@@ -886,7 +907,10 @@ def test_gateway_chat_worker_preserves_reasoning_delta_whitespace_and_persists_r
         item = subscriber.get_nowait()
         if item[0] == "reasoning":
             reasoning_events.append(item[1]["text"])
-    assert reasoning_events == ["Let me", " think", " more"]
+    # #8901: the redactor may split a frame at a held marker opening letter;
+    # the client concatenates reasoning deltas, so the reconstructed text is
+    # the contract.
+    assert "".join(reasoning_events) == "Let me think more"
     assert not any("debug" in text for text in reasoning_events)
 
 
@@ -940,7 +964,8 @@ def test_gateway_chat_worker_reads_reasoning_content_deltas_from_chat_completion
         item = subscriber.get_nowait()
         if item[0] == "reasoning":
             reasoning_events.append(item[1]["text"])
-    assert reasoning_events == ["Let me ", "think"]
+    # #8901: same reconstructed-text contract as above.
+    assert "".join(reasoning_events) == "Let me think"
 
 
 def test_gateway_chat_worker_emits_goal_continue_for_goal_related_turn(tmp_path, monkeypatch):

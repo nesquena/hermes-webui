@@ -357,7 +357,9 @@ class SessionRelay:
                 self.emit("token", {"text": text})
         elif kind in {"reasoning.delta", "thinking.delta"}:
             data = {"text": payload.get("text") or payload.get("delta") or ""}
-            _note_live_gateway_event(self.stream_id, "reasoning", data)
+            # #8901: the emit wrapper redacts the frame AND mirrors the masked
+            # text into the live snapshot. Noting it here would store the raw
+            # delta, which a reconnect would replay to the browser.
             self.emit("reasoning", data)
         elif kind in {"tool.start", "tool.complete"}:
             name = "tool" if kind == "tool.start" else "tool_complete"
