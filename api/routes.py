@@ -7599,25 +7599,28 @@ def _share_snapshot_messages_for_session(session, *, cli_meta: dict | None = Non
         or _is_messaging_session_record(cli_meta)
     )
     if is_messaging or not current_messages:
+        marked_copy = (
+            not is_messaging
+            and (
+                getattr(session, "truncation_state_db_row_frontier", None) is not None
+                or getattr(session, "truncation_state_db_row_count", None) is not None
+            )
+        )
+        if marked_copy:
+            # A cleared/truncated claimed copy must not snapshot the full
+            # origin transcript.  Read it once with durable identity and use
+            # the same fail-closed admission as chat-start/import refresh,
+            # on a copy so a read-only share does not mutate the live sidecar.
+            snapshot_session = copy.copy(session)
+            marked = _refresh_marked_cli_origin_rows(
+                snapshot_session,
+                _read_cli_session_messages_with_row_identity(sid, profile=profile),
+            )
+            return marked if marked is not None else current_messages
         cli_messages = get_cli_session_messages(sid, profile=profile)
         if cli_messages:
             if is_messaging:
                 return _merged_session_messages_for_display(session, cli_messages)
-            if (
-                getattr(session, "truncation_state_db_row_frontier", None) is not None
-                or getattr(session, "truncation_state_db_row_count", None) is not None
-            ):
-                # A cleared/truncated claimed copy must not snapshot the full
-                # origin transcript.  Use the same fail-closed admission as
-                # chat-start/import refresh, on a copy so a read-only share
-                # does not mutate the live sidecar's translated marker.
-                snapshot_session = copy.copy(session)
-                marked = _refresh_marked_cli_origin_rows(
-                    snapshot_session,
-                    _read_cli_session_messages_with_row_identity(sid, profile=profile),
-                )
-                if marked is not None:
-                    return marked
             return list(cli_messages)
     return current_messages
 

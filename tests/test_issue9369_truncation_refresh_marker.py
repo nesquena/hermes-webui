@@ -1140,7 +1140,14 @@ def test_public_share_snapshot_respects_truncation_frontier(tmp_path, monkeypatc
         _state_db_row(3, "user", "new", 3.0),
         _state_db_row(4, "assistant", "new reply", 4.0),
     ]
-    _install_origin_rows(monkeypatch, origin_rows)
+    reads = []
+
+    def _reader(_sid, *, profile=None, include_row_identity=False):
+        reads.append(include_row_identity)
+        return [dict(row) for row in origin_rows]
+
+    monkeypatch.setattr(routes, "get_cli_session_messages", _reader)
+    monkeypatch.setattr(models, "get_cli_session_messages", _reader)
     session.messages = []
     session.truncation_state_db_row_frontier = 2
     session.truncation_state_db_row_count = 2
@@ -1148,6 +1155,7 @@ def test_public_share_snapshot_respects_truncation_frontier(tmp_path, monkeypatc
     snapshot = routes._share_snapshot_messages_for_session(session)
 
     assert _contents(snapshot) == ["new", "new reply"]
+    assert reads == [True]
     assert session.messages == []
     assert session.truncation_state_db_row_frontier == 2
     assert session.truncation_state_db_row_count == 2
