@@ -30,7 +30,7 @@ let _currentCronDetail='existing',_currentCronDetailKey='existing',_cronMode='de
 let renders=0,clears=0,opened=null,writes=[],renderedJob=null;const pending=[];
 let _cronDetailRefreshKey = null,_cronLatestLoadSettled=Promise.resolve();
 const localStorage = {getItem(){return null;},setItem(){}};
-let _currentPanel = 'tasks';
+let _currentPanel = 'tasks', _cronModelPickerTouched = false, _cronFormTouched = new Set();
 function api(url,opts){if(opts){writes.push(url);return Promise.resolve({id:'saved'});}return new Promise((resolve,reject)=>pending.push({resolve,reject}));}
 async function loadCronProfiles(){} function loadCronGatewayNotice(){}
 function esc(s){return String(s);} function t(s){return s;} function showToast(){}
@@ -41,7 +41,7 @@ function _appendCronProfileToggle(){} function _clearCronDetail(){clears++;outpu
 function _renderCronDetail(job){renders++;renderedJob=job;output.innerHTML='Rebuilt';output.open=false;}
 function openCronDetail(job){if(typeof job==='string')job=_cronList.find(j=>j.id===job);if(!job)return;opened=job;_cronMode='detail';}
 function loadCrons(){return Promise.resolve();}
-eval(extract('loadCrons'));eval(extract('saveCronForm'));eval(extract('cancelCronForm'));
+eval(extract('loadCrons'));eval(extract('_cronScheduleForEdit'));eval(extract('_cronFormControlText'));eval(extract('_cronEditChangedFields'));eval(extract('saveCronForm'));eval(extract('cancelCronForm'));
 eval(extract('cronPause'));eval(extract('cronResume'));
 async function waitRequests(n){for(let i=0;i<50&&pending.length<n;i++)await Promise.resolve();assert.equal(pending.length,n);}
 """
