@@ -14809,25 +14809,22 @@ def resolve_wakeup_session_id(session_id: str) -> str:
     except KeyError:
         return session_id
     try:
-        _verified_session, continuation_sid, _lineage_pending = (
+        _verified_session, continuation_sid, _lineage_pending, _lineage_refusal = (
             _verified_wakeup_continuation_session(session)
         )
     except Exception:
         _verified_session = None
         continuation_sid = None
         _lineage_pending = False
-    if _lineage_pending:
-        # The budget ran out with a continuation still ahead (#9380 review).
-        # The deepest node reached is an archived intermediate that names a
-        # continuation of its own, so it is not the live endpoint: parking the
-        # prompt under it would hand the wakeup to a sealed row whose teardown
-        # never drains. Keep the recorded key and let admission refuse
-        # retryably, which preserves wakeup/retry ownership.
-        return session_id
-    if _verified_session is None:
-        # A verified edge whose continuation cannot serve as a target
-        # (unloadable, inconsistent, or explicitly closed) must not receive
-        # the queued wakeup: keep the recorded key and let admission refuse.
+        _lineage_refusal = None
+    if _lineage_pending or _lineage_refusal:
+        # Either the budget ran out with a continuation still ahead, or a
+        # verified edge could not be followed to a live endpoint (#9380
+        # review). The deepest node reached is an archived intermediate and the
+        # requested id is an archived snapshot, so re-keying onto either would
+        # park the prompt on a row whose teardown never drains it. Keep the
+        # recorded key and let admission refuse on the carried verdict, which
+        # preserves wakeup/retry ownership.
         return session_id
     if continuation_sid and continuation_sid != session_id:
         return continuation_sid
@@ -14853,17 +14850,34 @@ def _verified_wakeup_continuation_session(session):
         continuation AND the continuation's ``parent_session_id`` and profile
         confirm it (``_draft_pre_compression_continuation_session_authority``).
 
-    Returns ``(session, sid, pending)``.
+    Returns ``(session, sid, pending, refusal)``.
+
+    ``refusal`` is the walk's verdict on a lineage it could not follow to a
+    live endpoint, and it is the ONLY thing callers may act on in that case.
+    Re-deriving the verdict with a second read is what let a transiently
+    unknown closure be "promoted" into a usable redirect (#9380 review,
+    greptile P1 — turns start on archived sessions):
+
+      ``None``               -- no refusal.
+      ``"closed_confirmed"`` -- the next lineage node was read cleanly and is
+                                explicitly closed or deleted. Terminal.
+      ``"unconfirmed"``      -- the next node's closure could not be confirmed
+                                on this pass (failed read, tip churn, cycle).
+                                Retryable.
+      ``"unusable"``         -- the edge names a continuation that cannot
+                                serve as a target (unloadable, inconsistent).
+                                Terminal.
+
+    A refusal is never reported as ``(None, None, ...)``: once the walk has
+    verified an edge, the session the callers asked about is an archived
+    snapshot, and "no edge" reads as permission to reopen it (#9380 review,
+    greptile P1 — wakeups reopen archived parents).
 
     ``pending=False`` with a session: the deepest verified continuation, i.e.
-    the walk stopped because that node names no further continuation. A
-    verified edge whose continuation cannot be loaded — or whose durable row
-    is explicitly closed or unknown (``session_reset`` etc., checked through
-    ``continuation_closure_state`` for sidecar edges) — returns ``(None, sid,
-    False)`` so admission fails closed instead of resurrecting the sealed
-    parent or redirecting onto the closed conversation.
-    ``(None, None, False)`` means no edge verified; callers then keep the
-    requested session, which preserves the conversation's recorded ownership.
+    the walk stopped because that node names no further continuation.
+    ``(None, None, False, None)`` means no edge was verified at all; callers
+    then keep the requested session, which preserves the conversation's
+    recorded ownership.
 
     ``pending=True`` means the budget ran out while a verified continuation was
     still ahead (#9380 review, lineage budget). Every node reached is then an
@@ -14876,7 +14890,7 @@ def _verified_wakeup_continuation_session(session):
     current = session
     current_sid = _safe_first(getattr(session, "session_id", None))
     if not current_sid or not is_safe_session_id(current_sid):
-        return None, None, False
+        return None, None, False, None
     seen: set[str] = {current_sid}
     verified_session = None
     verified_sid = None
@@ -14884,14 +14898,14 @@ def _verified_wakeup_continuation_session(session):
     pending = False
     while True:
         from api.compression_continuation import (
+            compression_seal_state,
             continuation_closure_state,
-            durable_compression_continuation,
         )
 
         try:
-            sealed, durable_tip = durable_compression_continuation(current)
+            sealed, durable_tip, seal_state = compression_seal_state(current)
         except Exception:
-            sealed, durable_tip = False, None
+            sealed, durable_tip, seal_state = False, None, "unsealed"
         next_session = None
         next_sid = None
         if sealed:
@@ -14901,17 +14915,26 @@ def _verified_wakeup_continuation_session(session):
                 or durable_tip in seen
             ):
                 # Durable sealing authority exists but names no resumable
-                # continuation: the lineage is explicitly closed (or could not
-                # be confirmed). A sidecar link must NOT redirect the wakeup
+                # continuation: the lineage is explicitly closed or could not
+                # be confirmed. A sidecar link must NOT redirect the wakeup
                 # onto a closed conversation — "explicit closures and unknown
                 # terminal reasons do not authorize a redirect" (AGENTS.md).
-                # Leaving the caller on the sealed session lets its own
-                # terminal refusal run (404 confirmed-closed / 409 unconfirmed).
-                return None, None, False
+                # This is a REFUSAL, not "no edge": the walk already verified
+                # an edge into this node, so reporting nothing would let the
+                # callers fall back onto the archived snapshot they were asked
+                # about and reopen it (#9380 review, greptile P1).
+                return (
+                    None,
+                    None,
+                    False,
+                    "closed_confirmed"
+                    if seal_state == "closed_confirmed"
+                    else "unconfirmed",
+                )
             try:
                 next_session = get_session(durable_tip)
             except KeyError:
-                return None, durable_tip, False
+                return None, durable_tip, False, "unusable"
             next_sid = durable_tip
         elif getattr(current, "pre_compression_snapshot", False):
             current_profile = getattr(current, "profile", None)
@@ -14926,11 +14949,15 @@ def _verified_wakeup_continuation_session(session):
                     # The sidecar edge names a continuation whose durable row
                     # is explicitly closed, gone, or unreadable on this pass.
                     # Explicit closures and unknown states must not authorize a
-                    # redirect (AGENTS.md), so report it like an unusable
-                    # target: admission refuses instead of running the wakeup
-                    # on the closed conversation or reopening the archived
-                    # parent.
-                    return None, candidate_sid, False
+                    # redirect (AGENTS.md): the refusal carries WHICH of the
+                    # two it was, so admission does not have to re-read the row
+                    # and risk a different answer on the second pass.
+                    return (
+                        None,
+                        candidate_sid,
+                        False,
+                        _closure,
+                    )
                 next_session = candidate_session
                 next_sid = candidate_sid
             elif (
@@ -14943,7 +14970,7 @@ def _verified_wakeup_continuation_session(session):
                 # The edge is proven on disk but the continuation cannot serve
                 # as a target (unloadable or inconsistent) — refuse, never fall
                 # back to the sealed parent.
-                return None, candidate_sid, False
+                return None, candidate_sid, False, "unusable"
             else:
                 break
         if not next_session or not next_sid:
@@ -14976,7 +15003,7 @@ def _verified_wakeup_continuation_session(session):
                 )
             )
         )
-    return verified_session, verified_sid, pending
+    return verified_session, verified_sid, pending, None
 
 
 def _draft_compression_edge_is_authorized(snapshot_sid, continuation_sid, request_profile) -> bool:
@@ -32113,14 +32140,19 @@ def start_session_turn(
     if _sealed_parent:
         _continuation_sid = _durable_tip
         _lineage_pending = False
+        _lineage_refusal = None
     else:
         try:
-            _verified_continuation_session, _continuation_sid, _lineage_pending = (
-                _verified_wakeup_continuation_session(s)
-            )
+            (
+                _verified_continuation_session,
+                _continuation_sid,
+                _lineage_pending,
+                _lineage_refusal,
+            ) = _verified_wakeup_continuation_session(s)
         except Exception:
             _continuation_sid = None
             _lineage_pending = False
+            _lineage_refusal = None
     if _lineage_pending:
         # Budget exhaustion is NOT a live endpoint and NOT a confirmed closure
         # (#9380 review, lineage budget). The deepest node reached is an
@@ -32154,6 +32186,38 @@ def start_session_turn(
             "_status": 409,
             "retryable": True,
         }
+    if _lineage_refusal:
+        # The walk PROVED an edge and could not follow it to a live endpoint.
+        # Its verdict is carried out of that single walk; admission must not
+        # re-derive it with a second read, which can transiently disagree and
+        # hand the turn to an archived intermediate the walk stopped short of
+        # (#9380 review, greptile P1 — turns start on archived sessions).
+        # Falling back to the requested id is equally wrong: it is the
+        # archived snapshot the wakeup was keyed to (same finding, other leg).
+        if _lineage_refusal == "unconfirmed":
+            # Not confirmable on this pass, so not terminal: the 409 re-defers
+            # the prompt under its recorded key and arms the bounded retry
+            # drain (background_process), and ``retryable: True`` refunds the
+            # delegation delivery budget.
+            logger.warning(
+                "start_session_turn: %s names a compression continuation whose "
+                "closure could not be confirmed on this read; refusing "
+                "retryably",
+                session_id,
+            )
+            return {
+                "error": "compression_continuation_unconfirmed",
+                "_status": 409,
+                "retryable": True,
+            }
+        logger.warning(
+            "start_session_turn: %s names a compression continuation that "
+            "cannot serve as a wakeup target (%s); refusing to start on the "
+            "archived snapshot",
+            session_id,
+            _lineage_refusal,
+        )
+        return {"error": "Session not found", "_status": 404}
     if _continuation_sid and _continuation_sid != session_id:
         try:
             _continuation_session = get_session(_continuation_sid)
@@ -32180,42 +32244,15 @@ def start_session_turn(
                 session_id,
             )
             return {"error": "Session not found", "_status": 404}
-        from api.compression_continuation import continuation_closure_state
-
-        if not _sealed_parent:
-            _closure_state = continuation_closure_state(s, _continuation_sid)
-            if _closure_state == "closed_confirmed":
-                # The continuation this sidecar edge names is explicitly
-                # closed in the profile DB (session_reset etc.) or its row is
-                # gone. Explicit closures must not authorize a redirect
-                # (AGENTS.md): running the turn on the closed conversation and
-                # reopening the archived parent are both wrong — terminal
-                # refusal, like a sealed parent with a confirmed-closed tip
-                # (the wakeup callers' 404 branch clears queued state).
-                logger.warning(
-                    "start_session_turn: continuation %s of %s is explicitly "
-                    "closed; refusing to start",
-                    _continuation_sid,
-                    session_id,
-                )
-                return {"error": "Session not found", "_status": 404}
-            if _closure_state == "unconfirmed":
-                # The continuation's durable row could not be read on this
-                # pass. Unknown is not allowed (fail closed), but it is not
-                # terminal either: refuse retryably so the wakeup callers'
-                # 409 branch re-defers the prompt and arms the bounded retry
-                # drain instead of dropping it as a confirmed closure.
-                logger.warning(
-                    "start_session_turn: closure of continuation %s of %s "
-                    "could not be confirmed on this read; refusing retryably",
-                    _continuation_sid,
-                    session_id,
-                )
-                return {
-                    "error": "compression_continuation_unconfirmed",
-                    "_status": 409,
-                    "retryable": True,
-                }
+        # No second closure read here on purpose: the lineage walk already
+        # classified this edge once and its verdict is what the code above
+        # acted on. A second unlocked read of the same row can disagree with
+        # the first (a failed read turning into a clean one, or the tip
+        # churning between passes), and that disagreement is how an
+        # unconfirmable closure used to be redirected onto an archived
+        # intermediate (#9380 review, greptile P1). What may still change
+        # between here and the write is the target rotating again, and that is
+        # rechecked UNDER the session lock below.
         logger.info(
             "start_session_turn: %s is an archived compression snapshot; "
             "retargeting server-side turn to continuation %s",

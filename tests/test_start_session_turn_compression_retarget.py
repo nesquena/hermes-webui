@@ -1420,3 +1420,159 @@ def test_sidecar_unreadable_continuation_row_refuses_retryably(
     }
     assert started == []
 
+
+def test_transient_closure_read_never_promotes_an_archived_intermediate(
+    _stub_routes, monkeypatch
+):
+    """Greptile P1 on 537d6b422: one flaky read must not become a turn on B.
+
+    On A -> B -> C (sidecar edges only) the walk's closure read on B fails on
+    this pass, so the walk stops with an UNCONFIRMED verdict. Admission used to
+    re-read the same row, get a clean answer, retarget onto B and start the
+    turn there — B being an archived intermediate whose own continuation C was
+    never visited. The walk's verdict is now the single decision: the refusal
+    is retryable, nothing starts, and the row is classified exactly once.
+    """
+    from api import compression_continuation as cc_mod
+
+    routes_mod, started = _stub_routes
+    _compression_chain(routes_mod, edges=2)
+
+    classified = []
+
+    def _flaky(_session, sid):
+        classified.append(sid)
+        return "unconfirmed" if len(classified) == 1 else "open"
+
+    monkeypatch.setattr(cc_mod, "continuation_closure_state", _flaky)
+
+    resp = routes_mod.start_session_turn(
+        "chain0000", "background process finished", source="process_wakeup"
+    )
+
+    assert resp == {
+        "error": "compression_continuation_unconfirmed",
+        "_status": 409,
+        "retryable": True,
+    }, "an unknown closure fails closed but stays retryable"
+    assert started == [], "an archived intermediate must never get the turn"
+    assert classified == ["chain0001"], (
+        "admission must not classify the edge a second time: a second read can "
+        "disagree with the first and promote an unknown state into a redirect"
+    )
+
+    # The queued prompt also stays under its recorded key while the verdict is
+    # unconfirmed — re-keying onto B would park it on a row that never drains.
+    classified.clear()
+    assert routes_mod.resolve_wakeup_session_id("chain0000") == "chain0000"
+
+
+def test_verified_edge_into_a_sealed_dead_end_refuses_retryably(
+    _stub_routes, monkeypatch, tmp_path
+):
+    """Greptile P1 on 537d6b422: a mid-lineage seal must not reopen the parent.
+
+    A names B through the sidecar and B is itself durably sealed by
+    compression while naming no resumable tip yet (the rotation write has not
+    landed). The walk used to report "no edge" there, so admission kept the
+    request on A and started a turn on the archived snapshot — the exact
+    resurrection this admission prevents. The refusal is now carried out of the
+    walk, and because the tip merely could not be confirmed it stays retryable.
+    """
+    state = pytest.importorskip("hermes_state")
+    from api import profiles
+
+    monkeypatch.syspath_prepend(str(Path(state.__file__).parent))
+    db = state.SessionDB(tmp_path / "state.db")
+    db.create_session("parent000001", source="webui")
+    db.create_session("child0000001", source="webui", parent_session_id="parent000001")
+    db.end_session("child0000001", "compression")
+    db.close()
+    monkeypatch.setattr(
+        profiles, "_resolve_profile_home_for_name", lambda name: str(tmp_path)
+    )
+
+    routes_mod, started = _stub_routes
+    parent = _FakeSession("parent000001", snap=True, continuation="child0000001",
+                          profile="default", updated=100.0)
+    sealed_child = _FakeSession("child0000001", parent="parent000001",
+                                profile="default", updated=200.0)
+    sessions = {parent.session_id: parent, sealed_child.session_id: sealed_child}
+    routes_mod.get_session = lambda sid: sessions[sid]
+    routes_mod.SESSIONS = collections.OrderedDict(sessions)
+    _write_sidecar(
+        tmp_path, "parent000001", profile="default",
+        pre_compression_snapshot=True,
+        pre_compression_continuation_session_id="child0000001",
+    )
+    _write_sidecar(
+        tmp_path, "child0000001", profile="default", parent_session_id="parent000001"
+    )
+
+    assert routes_mod.resolve_wakeup_session_id("parent000001") == "parent000001", (
+        "the archived snapshot must not be re-keyed onto the sealed row"
+    )
+
+    resp = routes_mod.start_session_turn(
+        "parent000001", "background process finished", source="process_wakeup"
+    )
+
+    assert started == [], "the archived parent must not receive the turn"
+    assert resp == {
+        "error": "compression_continuation_unconfirmed",
+        "_status": 409,
+        "retryable": True,
+    }
+
+
+def test_verified_edge_into_a_confirmed_closed_lineage_is_terminal(
+    _stub_routes, monkeypatch, tmp_path
+):
+    """The same dead end read CLEANLY is terminal, not retryable.
+
+    B is durably sealed and its tip row exists but ended with an explicit
+    ``session_reset``: the lineage is confirmed dead past a verified edge.
+    Neither B (closed) nor A (archived snapshot) is a legal target, so
+    admission refuses with the terminal 404 that lets the wakeup callers clear
+    the queued state instead of re-deferring forever.
+    """
+    state = pytest.importorskip("hermes_state")
+    from api import profiles
+
+    monkeypatch.syspath_prepend(str(Path(state.__file__).parent))
+    db = state.SessionDB(tmp_path / "state.db")
+    db.create_session("parent000001", source="webui")
+    db.create_session("child0000001", source="webui", parent_session_id="parent000001")
+    db.create_session("tipclosed001", source="webui", parent_session_id="child0000001")
+    db.end_session("child0000001", "compression")
+    db.end_session("tipclosed001", "session_reset")
+    db.close()
+    monkeypatch.setattr(
+        profiles, "_resolve_profile_home_for_name", lambda name: str(tmp_path)
+    )
+
+    routes_mod, started = _stub_routes
+    parent = _FakeSession("parent000001", snap=True, continuation="child0000001",
+                          profile="default", updated=100.0)
+    sealed_child = _FakeSession("child0000001", parent="parent000001",
+                                profile="default", updated=200.0)
+    sessions = {parent.session_id: parent, sealed_child.session_id: sealed_child}
+    routes_mod.get_session = lambda sid: sessions[sid]
+    routes_mod.SESSIONS = collections.OrderedDict(sessions)
+    _write_sidecar(
+        tmp_path, "parent000001", profile="default",
+        pre_compression_snapshot=True,
+        pre_compression_continuation_session_id="child0000001",
+    )
+    _write_sidecar(
+        tmp_path, "child0000001", profile="default", parent_session_id="parent000001"
+    )
+
+    assert routes_mod.resolve_wakeup_session_id("parent000001") == "parent000001"
+
+    resp = routes_mod.start_session_turn(
+        "parent000001", "background process finished", source="process_wakeup"
+    )
+
+    assert started == []
+    assert resp == {"error": "Session not found", "_status": 404}

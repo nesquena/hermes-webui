@@ -394,8 +394,15 @@ gone never authorizes a redirect: the wakeup key is preserved and admission
 refuses terminally (HTTP 404), the same as a sealed parent whose tip is
 confirmed closed. A durable row that cannot be read on this pass leaves the
 closure unknown: fail closed, so the redirect is refused too, retryably (HTTP
-409, `compression_continuation_unconfirmed`, `retryable: true`). The selected
-target is rechecked under its session lock after the locked reload.
+409, `compression_continuation_unconfirmed`, `retryable: true`). The lineage
+walk classifies each edge exactly once and carries that verdict
+(`closed_confirmed`, `unconfirmed`, or an unusable target) out to admission,
+which acts on the verdict rather than re-reading the row: a second unlocked
+read can disagree with the first and turn an unknown closure into a redirect
+onto an archived intermediate. A seal met mid-walk is a refusal of its own —
+after a verified edge the requested id is itself an archived snapshot, so
+falling back to it would reopen archived history. The selected target is
+rechecked under its session lock after the locked reload.
 When the target is sealed by then (`compression_continuation_rotated`), when a
 durable seal names no confirmable continuation tip
 (`compression_continuation_unconfirmed`), or when the hop budget is spent while
