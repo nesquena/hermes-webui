@@ -157,16 +157,42 @@ def test_truncation_records_state_db_row_count(tmp_path, monkeypatch):
         _state_db_row(4, "assistant", "reply second", 4.0),
     ]
 
-    # Mock the state.db read so truncate sees 4 rows.
+    # Mock the identity-bearing state.db read so truncate sees 4 rows.
+    origin_rows = [dict(row) for row in session.messages]
     monkeypatch.setattr(
-        "api.session_ops._state_db_row_count_for_session",
-        lambda _sid, *, profile=None: 4,
+        "api.session_ops._state_db_rows_for_session",
+        lambda _sid, *, profile=None: [dict(row) for row in origin_rows],
     )
 
     _truncate(session, 2)
 
     assert session.truncation_state_db_row_count == 4
     assert len(session.messages) == 2
+
+
+def test_empty_origin_does_not_invoke_count_fallback(tmp_path, monkeypatch):
+    """An empty origin is proven data, not a failed read requiring a fallback."""
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, "trunc-empty-origin")
+    session.messages = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+    ]
+    monkeypatch.setattr(
+        "api.session_ops._state_db_rows_for_session",
+        lambda _sid, *, profile=None: [],
+    )
+
+    def _unexpected_fallback(*_args, **_kwargs):
+        raise AssertionError("empty origin must not trigger a second transcript read")
+
+    monkeypatch.setattr(
+        "api.session_ops._state_db_row_count_for_session",
+        _unexpected_fallback,
+    )
+
+    _truncate(session, 1)
+
+    assert session.truncation_state_db_row_count == 0
 
 
 def test_truncation_records_state_db_row_frontier(tmp_path, monkeypatch):

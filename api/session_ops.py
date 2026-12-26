@@ -1198,7 +1198,7 @@ def _record_cli_truncation_boundary(session, full_messages):
     )
     session.truncation_state_db_row_count = (
         len(origin_rows)
-        if origin_rows
+        if origin_rows is not None
         else _state_db_row_count_for_session(
             session.session_id, profile=getattr(session, "profile", None),
         )
