@@ -17759,6 +17759,11 @@ def _handle_session_get(handler, parsed) -> bool:
         _display_owner_positions = ({} if load_messages and _cancelled_journal_turn_owner(
             getattr(s, "messages", None) or [], include_live_partial=True
         ) else None)
+        _lineage_owner_positions = (
+            _display_owner_positions
+            if _display_owner_positions is not None
+            else ({} if load_messages and not is_messaging_session else None)
+        )
         if is_messaging_session:
             cli_messages = get_cli_session_messages(sid)
         elif load_messages:
@@ -17770,7 +17775,7 @@ def _handle_session_get(handler, parsed) -> bool:
                     s,
                     msg_limit,
                     msg_before=msg_before,
-                    owner_positions=_display_owner_positions,
+                    owner_positions=_lineage_owner_positions,
                 )
             _state_db_reader_kwargs = {"profile": _session_profile}
             if _cancelled_journal_turn_owner(getattr(s, "messages", None) or [], include_live_partial=True):
@@ -17808,7 +17813,7 @@ def _handle_session_get(handler, parsed) -> bool:
                     s,
                     limited_sidecar_messages,
                     msg_before=msg_before,
-                    owner_positions=_display_owner_positions,
+                    owner_positions=_lineage_owner_positions,
                     summary_out=_display_cache_summary,
                 )
             if _display_cache_hit is not None:
@@ -17873,7 +17878,7 @@ def _handle_session_get(handler, parsed) -> bool:
                         state_db_messages,
                         state_db_signature=_display_state_db_signature,
                         msg_before=msg_before,
-                        owner_positions=_display_owner_positions,
+                        owner_positions=_lineage_owner_positions,
                     )
             else:
                 state_db_messages = _suppress_native_image_display_mirrors(
@@ -17916,11 +17921,14 @@ def _handle_session_get(handler, parsed) -> bool:
                     state_db_messages,
                     _all_msgs,
                 )
+                projected_lineage_owners = _display_projected_owner_positions(
+                    sidecar_messages, _all_msgs, lineage_owners,
+                )
                 if _display_owner_positions is not None:
                     _display_owner_positions.clear()
-                    _display_owner_positions.update(_display_projected_owner_positions(
-                        sidecar_messages, _all_msgs, lineage_owners,
-                    ))
+                    _display_owner_positions.update(projected_lineage_owners)
+                else:
+                    _lineage_owner_positions = projected_lineage_owners
         else:
             if is_messaging_session and cli_messages:
                 _all_msgs = _merged_session_messages_for_display(s, cli_messages)
@@ -17951,6 +17959,10 @@ def _handle_session_get(handler, parsed) -> bool:
             _summary_message_count = None
             _summary_last_message_at = None
         _display_tool_calls = getattr(s, "tool_calls", []) if load_messages else []
+        if _display_owner_positions is None and _lineage_owner_positions and any(
+            owner != pos for owner, pos in _lineage_owner_positions.items()
+        ):
+            _display_owner_positions = _lineage_owner_positions
         if _display_owner_positions is not None:
             if msg_limit is None:
                 _display_owner_positions.update(_display_exact_owner_positions(s, _all_msgs))
