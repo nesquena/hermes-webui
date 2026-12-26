@@ -1114,6 +1114,22 @@ def _relay_gateway_run_events(
             data = {**data, "gateway_seq": seq}
         put_gateway_event(event_name, data)
 
+    def feed_reasoning(delta):
+        """Redact one reasoning delta and refresh Stop's held-tail projection.
+
+        #9226 (round-3 review): cancel_stream() snapshots
+        STREAM_REASONING_CANCEL_TAIL under STREAMS_LOCK, so EVERY reasoning
+        feed that can precede a Stop must keep that projection current, or
+        the persisted partial loses the held marker prefix ("Let me thin"
+        after "Let me think"). Only a stream the WebUI registered may write
+        the projection: a direct relay caller with no registered stream must
+        not create a permanent global entry nobody ever clears.
+        """
+        safe = reasoning_redactor.feed(delta)
+        if stream_id in STREAM_REASONING_CANCEL_TAIL:
+            STREAM_REASONING_CANCEL_TAIL[stream_id] = reasoning_redactor.snapshot_tail()
+        return safe
+
     def flush_reasoning_tail():
         """Release the reasoning redactor's held tail as a reasoning frame.
 
@@ -1123,6 +1139,11 @@ def _relay_gateway_run_events(
         marker for ``_redact_text`` to recognise.
         """
         held = reasoning_redactor.flush()
+        if stream_id in STREAM_REASONING_CANCEL_TAIL:
+            # #9226 (round-3 review): releasing the tail ends the held window,
+            # so Stop's projection must not keep advertising text that is no
+            # longer held (the released frame already reached the live mirror).
+            STREAM_REASONING_CANCEL_TAIL[stream_id] = ""
         if held:
             emit("reasoning", {"text": held})
 
@@ -1234,8 +1255,9 @@ def _relay_gateway_run_events(
                     # frame leaves the relay, and hold a split marker prefix.
                     # #9226: NO flush before this feed — consecutive reasoning
                     # frames must keep one tail window so a secret split across
-                    # them stays masked.
-                    safe_reason = reasoning_redactor.feed(
+                    # them stays masked. Round-3 review: feed through the shared
+                    # helper so Stop's held-tail projection stays current.
+                    safe_reason = feed_reasoning(
                         str(event_payload.get("text") or "")
                     )
                     if safe_reason:
@@ -1329,7 +1351,9 @@ def _relay_gateway_run_events(
             # #8901: reasoning is streamed and journaled like token deltas.
             # Mask before it reaches either; a split marker prefix is held
             # and released by the next delta or the boundary flush.
-            safe_reason = reasoning_redactor.feed(reasoning_delta)
+            # #9226 (round-3 review): feed through the shared helper so Stop's
+            # held-tail projection stays current.
+            safe_reason = feed_reasoning(reasoning_delta)
             if safe_reason:
                 emit("reasoning", {"text": safe_reason})
         delta = _gateway_sse_delta(payload)
@@ -3837,7 +3861,12 @@ def _run_gateway_chat_streaming(
                     reasoning_delta = _gateway_sse_reasoning_delta(payload)
                     if reasoning_delta:
                         # #8901: same contract and same single-mirror rule.
-                        _safe_reason = _reasoning_redactor.feed(reasoning_delta)
+                        # #9226 (round-3 review): feed through the shared
+                        # helper so Stop's held-tail projection stays current —
+                        # the direct OpenAI branch previously fed the redactor
+                        # directly, so a real Stop after "Let me think" saved
+                        # "Let me thin".
+                        _safe_reason = feed_reasoning(reasoning_delta)
                         if _safe_reason:
                             put_gateway_event("reasoning", {"text": _safe_reason})
                     delta = _gateway_sse_delta(payload)
@@ -3857,9 +3886,9 @@ def _run_gateway_chat_streaming(
             # #8901: release the reasoning redactor's held tail before the
             # terminal-error snapshot reads STREAM_REASONING_TEXT — the
             # partial turn must not lose a held marker opening letter.
-            _held_reason = _reasoning_redactor.flush()
-            if _held_reason:
-                put_gateway_event("reasoning", {"text": _held_reason})
+            # #9226 (round-3 review): release through the shared helper so
+            # the flush also clears Stop's held-tail projection.
+            release_reasoning_tail()
             error_payload = _settle_gateway_terminal_error(
                 session_id,
                 stream_id,

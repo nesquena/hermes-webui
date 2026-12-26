@@ -19,6 +19,8 @@ worker; only the Gateway transport (connector / RPC) is a test double.
 """
 
 import contextlib
+import copy
+import json
 import threading
 import uuid
 
@@ -222,6 +224,7 @@ class _FakeSession:
         self.llm_title_generated = True
         self.reasoning_effort = None
         self.delegation_reservation = None
+        self.gateway_run = None
 
     def save(self, *args, **kwargs):
         pass
@@ -598,4 +601,356 @@ def test_direct_path_releases_the_reasoning_tail_before_a_real_tool_frame():
     )
     assert "release_reasoning_tail()" in tool_arm, (
         "the real tool arm must release the tail before the tool row"
+    )
+
+
+# ── 4. Round-3 review: direct & Runs reasoning feeds must refresh Stop's ─────
+#    held-tail projection (STREAM_REASONING_CANCEL_TAIL).
+#
+# cancel_stream() snapshots STREAM_REASONING_TEXT + STREAM_REASONING_CANCEL_TAIL
+# under STREAMS_LOCK. Every reasoning feed that can precede a Stop must keep
+# that projection current, or the persisted partial loses the held marker
+# prefix: the direct chat-completions branch and the Runs relay fed
+# reasoning_redactor.feed() directly (no projection refresh), so a real Stop
+# after "Let me think" saved "Let me thin". These tests drive the REAL worker,
+# the REAL Stop (streaming.cancel_stream from the test thread) and the REAL
+# session-save seam; only the Gateway transport (SSE response) is a double.
+
+
+class _PauseSseResponse:
+    """Yield the first frame, then pause until ``resume`` fires.
+
+    The worker consumes frame 1 (feeding the reasoning redactor) and blocks
+    on the next read; ``processed`` then tells the test thread the feed is
+    done, so the REAL cancel_stream() snapshot happens strictly after the
+    reasoning feed and before any flush. After ``resume``, a blank line +
+    [DONE] let the worker's cancel check run deterministically.
+    """
+
+    def __init__(self, lines, processed, resume):
+        self._lines = list(lines)
+        self._processed = processed
+        self._resume = resume
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def __iter__(self):
+        for line in self._lines:
+            yield line
+        if self._processed is not None:
+            # The worker consumed every supplied frame (the last feed is done)
+            # and is now blocked on the next read.
+            self._processed.set()
+        if self._resume is not None:
+            if not self._resume.wait(30):
+                raise AssertionError("resume signal timed out")
+        yield b"\n"
+        yield b"data: [DONE]\n\n"
+
+
+def _sse_lines(frames):
+    return [b"data: " + json.dumps(frame).encode("utf-8") + b"\n\n" for frame in frames]
+
+
+def _assistant_reasoning(messages):
+    return "".join(
+        msg.get("reasoning") or ""
+        for msg in messages
+        if isinstance(msg, dict) and msg.get("role") == "assistant"
+    )
+
+
+@pytest.fixture
+def gateway_stop_worker(monkeypatch, tmp_path):
+    """Real _run_gateway_chat_streaming (direct or Runs branch) + real Stop.
+
+    The worker runs on its own thread; the test thread calls the REAL
+    streaming.cancel_stream() after the first reasoning frame is consumed,
+    then joins the worker. Session.save() writes a real sidecar under
+    ``tmp_path`` and ``saved`` collects fresh Session.load() reads from disk.
+    """
+    import api.models as models
+
+    session_id = "issue9226sw_" + uuid.uuid4().hex[:8]
+    stream_id = "stream-" + uuid.uuid4().hex[:8]
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", session_dir / "_index.json")
+    saved = []
+
+    class ReloadingSession(models.Session):
+        def save(self, *args, **kwargs):
+            super().save(*args, **kwargs)
+            reloaded = models.Session.load(self.session_id)
+            assert reloaded is not None, "Session.save() must write a reloadable sidecar"
+            saved.append(copy.deepcopy(reloaded.messages))
+
+    session = ReloadingSession(
+        session_id=session_id,
+        title="boundary",
+        workspace="/tmp",
+        model="gpt-test",
+        active_stream_id=stream_id,
+        pending_user_message="hello",
+        context_length=0,
+        threshold_tokens=0,
+        last_prompt_tokens=0,
+        llm_title_generated=True,
+    )
+
+    queue = config_mod.create_stream_channel()
+    with config_mod.STREAMS_LOCK:
+        config_mod.STREAMS[stream_id] = queue
+        config_mod.CANCEL_FLAGS[stream_id] = threading.Event()
+        config_mod.STREAM_PARTIAL_TEXT[stream_id] = ""
+        config_mod.STREAM_REASONING_TEXT[stream_id] = ""
+        getattr(config_mod, "STREAM_REASONING_CANCEL_TAIL", {})[stream_id] = ""
+        config_mod.STREAM_LIVE_TOOL_CALLS[stream_id] = []
+
+    monkeypatch.setattr(models, "get_session", lambda sid, **kw: session)
+    monkeypatch.setattr(gateway_chat, "get_session", lambda sid: session)
+    monkeypatch.setattr(streaming, "get_session", lambda sid, **kw: session)
+    monkeypatch.setattr(
+        gateway_chat, "_get_session_agent_lock", lambda sid: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        streaming, "_get_session_agent_lock", lambda sid: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(gateway_sessions, "config_for_session", lambda d: {})
+    monkeypatch.setattr(
+        gateway_chat, "_gateway_endpoint_for_profile", lambda p: ("http://gw.invalid", "")
+    )
+    monkeypatch.setattr(
+        gateway_chat, "_gateway_reasoning_effort_for_request", lambda *a, **k: None
+    )
+    monkeypatch.setattr(gateway_chat, "_gateway_reasoning_body_fields", lambda *a, **k: {})
+    monkeypatch.setattr(gateway_chat, "gateway_approval_unavailable_reason", lambda *a, **k: None)
+    monkeypatch.setattr(gateway_chat, "release_stream_owned_registries", lambda *a, **k: None)
+    monkeypatch.setattr(gateway_chat, "release_gateway_stream_state", lambda *a, **k: None)
+
+    emitted = []
+    original_put = queue.put_nowait
+
+    def _capture(item):
+        try:
+            event_name, data = item[0], item[1]
+        except (TypeError, IndexError):
+            return original_put(item)
+        emitted.append((event_name, dict(data) if isinstance(data, dict) else data))
+        return original_put(item)
+
+    monkeypatch.setattr(queue, "put_nowait", _capture)
+
+    def run(lines, mode):
+        processed = threading.Event()
+        resume = threading.Event()
+        resp = _PauseSseResponse(lines, processed, resume)
+        if mode == "direct":
+            # Legacy /v1/chat/completions lane: `configured` False and Runs
+            # opt-in False route the worker to the direct SSE loop.
+            monkeypatch.setattr(gateway_sessions, "configured", lambda *a, **k: False)
+            monkeypatch.setattr(gateway_chat, "_gateway_use_runs_api_enabled", lambda cfg: False)
+            monkeypatch.setattr(gateway_chat, "gateway_supports_approval", lambda *a, **k: False)
+
+            def fake_urlopen(req, timeout=0):
+                return resp
+
+            monkeypatch.setattr(gateway_chat.urllib.request, "urlopen", fake_urlopen)
+        elif mode == "runs":
+            # Runs lane: `configured` False but the Runs opt-in True routes the
+            # worker through _run_gateway_runs_api_streaming -> the REAL
+            # _relay_gateway_run_events. Only the transport (POST admit and the
+            # events socket) is replaced; the relay, redactors and Stop are real.
+            monkeypatch.setattr(gateway_sessions, "configured", lambda *a, **k: False)
+            monkeypatch.setattr(gateway_chat, "_gateway_use_runs_api_enabled", lambda cfg: True)
+            monkeypatch.setattr(gateway_chat, "gateway_supports_approval", lambda *a, **k: True)
+            monkeypatch.setattr(gateway_chat, "_admit_gateway_run", lambda *a, **k: "run-1")
+            monkeypatch.setattr(gateway_chat, "_open_gateway_run_events", lambda *a, **k: resp)
+        else:
+            raise AssertionError(f"unknown mode {mode!r}")
+
+        thread = threading.Thread(
+            target=gateway_chat._run_gateway_chat_streaming,
+            args=(session_id, "hello", "gpt-test", "/tmp", stream_id),
+            kwargs={"model_provider": None},
+            daemon=True,
+        )
+        thread.start()
+        assert processed.wait(20), (
+            "worker must consume the first reasoning frame within the timeout"
+        )
+        # Real Stop: sets the cancel Event, snapshots the buffers under
+        # STREAMS_LOCK and persists the partial via the session save seam.
+        assert streaming.cancel_stream(stream_id) is True, "real Stop must cancel"
+        resume.set()
+        thread.join(20)
+        assert not thread.is_alive(), "worker must exit after Stop"
+
+    yield session, run, emitted, saved
+
+    with config_mod.STREAMS_LOCK:
+        config_mod.STREAMS.pop(stream_id, None)
+        config_mod.CANCEL_FLAGS.pop(stream_id, None)
+        config_mod.STREAM_PARTIAL_TEXT.pop(stream_id, None)
+        config_mod.STREAM_REASONING_TEXT.pop(stream_id, None)
+        getattr(config_mod, "STREAM_REASONING_CANCEL_TAIL", {}).pop(stream_id, None)
+        config_mod.STREAM_LIVE_TOOL_CALLS.pop(stream_id, None)
+        config_mod.AGENT_INSTANCES.pop(stream_id, None)
+        config_mod.STREAM_LAST_EVENT_ID.pop(stream_id, None)
+
+
+def _saved_snapshots_reasoning(saved):
+    """Reasoning text from the LAST save snapshot (the persisted session)."""
+    assert saved, "the cancel path must persist the session"
+    return _assistant_reasoning(saved[-1])
+
+
+def test_direct_reasoning_content_chunk_real_stop_persists_complete_reasoning(gateway_stop_worker):
+    """Direct chat-completions choices[].delta.reasoning_content + real Stop.
+
+    One chunk carries BOTH reasoning_content='Let me think' and content='hel';
+    the stream is still open when a separate thread calls the real
+    cancel_stream(). The persisted session must carry the whole reasoning, not
+    the held-tail-truncated 'Let me thin'.
+    """
+    _session, run, _emitted, saved = gateway_stop_worker
+    run(
+        _sse_lines(
+            [
+                {
+                    "choices": [
+                        {"delta": {"reasoning_content": REASONING, "content": "hel"}}
+                    ]
+                }
+            ]
+        ),
+        mode="direct",
+    )
+    assert _saved_snapshots_reasoning(saved) == REASONING, (
+        "a real Stop after a direct reasoning_content chunk must persist the "
+        f"COMPLETE reasoning, got {_saved_snapshots_reasoning(saved)!r}"
+    )
+
+
+def test_direct_reasoning_available_real_stop_persists_complete_reasoning(gateway_stop_worker):
+    """Control: the direct lane's reasoning.available producer is complete too.
+
+    The direct branch already routes reasoning.available through
+    feed_reasoning(); with a real Stop the persisted reasoning must be whole.
+    """
+    _session, run, _emitted, saved = gateway_stop_worker
+    run(
+        [
+            b"event: reasoning.available\n",
+            b'data: {"text": "Let me think"}\n\n',
+        ],
+        mode="direct",
+    )
+    assert _saved_snapshots_reasoning(saved) == REASONING, (
+        "a real Stop after direct reasoning.available must persist the "
+        f"COMPLETE reasoning, got {_saved_snapshots_reasoning(saved)!r}"
+    )
+
+
+def test_runs_reasoning_available_real_stop_persists_complete_reasoning(gateway_stop_worker):
+    """Runs relay reasoning.available producer + real Stop.
+
+    The relay translates reasoning.available into a reasoning frame by feeding
+    the shared reasoning redactor; the feed must refresh Stop's held-tail
+    projection or the persisted partial truncates ('Let me thin').
+    """
+    _session, run, _emitted, saved = gateway_stop_worker
+    run(
+        _sse_lines([{"event": "reasoning.available", "text": REASONING}]),
+        mode="runs",
+    )
+    assert _saved_snapshots_reasoning(saved) == REASONING, (
+        "a real Stop after a Runs reasoning.available frame must persist the "
+        f"COMPLETE reasoning, got {_saved_snapshots_reasoning(saved)!r}"
+    )
+
+
+def test_runs_reasoning_delta_real_stop_persists_complete_reasoning(gateway_stop_worker):
+    """Runs relay OpenAI-chunk reasoning producer + real Stop.
+
+    A choices[].delta.reasoning_content chunk inside the Runs events stream
+    feeds the generic reasoning-delta branch; that feed must refresh Stop's
+    held-tail projection or the persisted partial truncates.
+    """
+    _session, run, _emitted, saved = gateway_stop_worker
+    run(
+        _sse_lines(
+            [
+                {
+                    "choices": [
+                        {"delta": {"reasoning_content": REASONING}}
+                    ]
+                }
+            ]
+        ),
+        mode="runs",
+    )
+    assert _saved_snapshots_reasoning(saved) == REASONING, (
+        "a real Stop after a Runs reasoning.delta chunk must persist the "
+        f"COMPLETE reasoning, got {_saved_snapshots_reasoning(saved)!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "frames"),
+    [
+        (
+            "direct",
+            [
+                {"choices": [{"delta": {"reasoning_content": SPLIT_HEAD}}]},
+                {"choices": [{"delta": {"reasoning_content": SPLIT_BODY}}]},
+            ],
+        ),
+        (
+            "runs-available",
+            [
+                {"event": "reasoning.available", "text": SPLIT_HEAD},
+                {"event": "reasoning.available", "text": SPLIT_BODY},
+            ],
+        ),
+        (
+            "runs-delta",
+            [
+                {"choices": [{"delta": {"reasoning_content": SPLIT_HEAD}}]},
+                {"choices": [{"delta": {"reasoning_content": SPLIT_BODY}}]},
+            ],
+        ),
+    ],
+)
+def test_gateway_stop_projection_keeps_split_reasoning_masked(
+    gateway_stop_worker, mode, frames
+):
+    """Every refreshed projection is redacted, and Stop emits no late reasoning."""
+    _session, run, emitted, saved = gateway_stop_worker
+    run(_sse_lines(frames), mode="runs" if mode.startswith("runs") else "direct")
+
+    persisted = _saved_snapshots_reasoning(saved)
+    assert SPLIT_BODY not in persisted, (
+        f"Stop's held-tail projection leaked the key body: {persisted!r}"
+    )
+    assert not (SPLIT_HEAD.split()[-1] in persisted and SPLIT_BODY in persisted), (
+        f"Stop's projection reassembled the split key: {persisted!r}"
+    )
+    live_reasoning = "".join(
+        data.get("text", "")
+        for name, data in emitted
+        if name == "reasoning" and isinstance(data, dict)
+    )
+    assert SPLIT_BODY not in live_reasoning, (
+        f"Stop must not permit a late reasoning frame carrying the body: {live_reasoning!r}"
+    )
+    names = [name for name, _data in emitted]
+    cancel_index = names.index("cancel")
+    assert "reasoning" not in names[cancel_index + 1 :], (
+        f"Stop must keep the guard against late reasoning events: {emitted!r}"
     )

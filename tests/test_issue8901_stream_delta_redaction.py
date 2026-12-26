@@ -1856,7 +1856,10 @@ def test_reconnect_holds_a_split_env_key_name(fallback_only, name, cut):
 # token frames never carry the raw value.
 
 
-def _drive_token_stream(monkeypatch, deltas):
+def _drive_token_stream(
+    monkeypatch, deltas, *, reasoning_events=None, reasoning_deltas=None,
+    stop_after_reasoning=False, return_session=False,
+):
     """Drive *deltas* through the real streaming bridge; return queued events."""
     import api.streaming as streaming
 
@@ -1918,6 +1921,7 @@ def _drive_token_stream(monkeypatch, deltas):
         ):
             self.stream_delta_callback = stream_delta_callback
             self.reasoning_callback = reasoning_callback
+            self.tool_progress_callback = tool_progress_callback
             self.interim_assistant_callback = interim_assistant_callback
             self.context_compressor = None
             self.session_prompt_tokens = 0
@@ -1931,6 +1935,14 @@ def _drive_token_stream(monkeypatch, deltas):
 
         def run_conversation(self, **kwargs):
             assert self.stream_delta_callback is not None
+            for event in reasoning_events or []:
+                assert self.tool_progress_callback is not None
+                self.tool_progress_callback(*event)
+            for piece in reasoning_deltas or []:
+                assert self.reasoning_callback is not None
+                self.reasoning_callback(piece)
+            if stop_after_reasoning:
+                assert streaming.cancel_stream(fake_stream_id) is True
             for piece in deltas:
                 self.stream_delta_callback(piece)
             history = kwargs.get("conversation_history", [])
@@ -1992,7 +2004,10 @@ def _drive_token_stream(monkeypatch, deltas):
             else:
                 sys.modules[k] = prev
 
-    return list(fake_queue.queue)
+    events = list(fake_queue.queue)
+    if return_session:
+        return events, fake_session
+    return events
 
 
 @pytest.mark.parametrize("cut", [1, 2, 3])
@@ -2017,6 +2032,55 @@ def test_streaming_path_holds_a_marker_prefix_across_token_callbacks(
     assert secret[-40:] not in tokens
     assert "key " in tokens, "the prose before the secret must still stream"
     assert " done" in tokens, "the prose after the secret must still stream"
+
+
+def test_streaming_reasoning_available_frames_keep_one_redactor_window(
+    fallback_only, monkeypatch, cleanup_test_sessions
+):
+    """Consecutive reasoning frames must not flush a split marker between feeds."""
+    head = "the key is " + _FAKE_SK[:3]
+    body = _FAKE_SK[3:]
+    events = _drive_token_stream(
+        monkeypatch,
+        ["done"],
+        reasoning_events=[
+            ("reasoning.available", None, head, None),
+            ("reasoning.available", None, body, None),
+        ],
+    )
+
+    reasoning = "".join(
+        payload.get("text") or ""
+        for event, payload in events
+        if event == "reasoning" and isinstance(payload, dict)
+    )
+    assert body[:-1] not in reasoning, (
+        f"a reasoning frame must not release the marker before the next feed: {reasoning!r}"
+    )
+    assert _FAKE_SK not in reasoning
+    assert "the key is " in reasoning, "the prose before the key must still stream"
+
+
+def test_local_agent_real_stop_persists_the_held_reasoning_tail(
+    fallback_only, monkeypatch, cleanup_test_sessions
+):
+    """The local Agent callback feeds the same Stop projection as Gateway workers."""
+    events, session = _drive_token_stream(
+        monkeypatch,
+        [],
+        reasoning_deltas=["Let me think"],
+        stop_after_reasoning=True,
+        return_session=True,
+    )
+    partials = [
+        msg for msg in session.messages
+        if isinstance(msg, dict) and msg.get("role") == "assistant" and msg.get("_partial")
+    ]
+    assert partials, "real Stop must persist a partial assistant message"
+    assert partials[-1].get("reasoning") == "Let me think", (
+        f"local Agent Stop lost the held reasoning tail: {partials[-1]!r}"
+    )
+    assert any(event == "cancel" for event, _payload in events)
 
 
 @pytest.mark.parametrize("cut", [10, 11])

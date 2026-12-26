@@ -77,9 +77,9 @@ def test_reasoning_buffer_flushed_at_every_boundary():
     #   - on_tool (tool boundary)
     #   - after agent.run_conversation() returns (terminal catch-all: a turn can end on
     #     reasoning with no trailing token/tool)
-    assert "def _flush_reasoning_buffer():" in STREAMING, "must have a shared flush helper"
+    assert "def _flush_reasoning_buffer(" in STREAMING, "must have a shared flush helper"
     # helper emits the buffer chunk then clears it (since-last-flush delta semantics)
-    helper = STREAMING[STREAMING.index("def _flush_reasoning_buffer():"):]
+    helper = STREAMING[STREAMING.index("def _flush_reasoning_buffer("):]
     helper = helper[: helper.index("\n\n")]
     assert "put('reasoning', {'text': _reasoning_buffer[0]})" in helper and "_reasoning_buffer[0] = ''" in helper, (
         "the flush helper must emit the buffered chunk then clear it"

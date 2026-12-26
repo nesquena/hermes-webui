@@ -14655,6 +14655,7 @@ def _run_agent_streaming(
                 CANCEL_FLAGS[stream_id] = cancel_event
                 STREAM_PARTIAL_TEXT[stream_id] = ''
                 STREAM_REASONING_TEXT[stream_id] = ''
+                STREAM_REASONING_CANCEL_TAIL[stream_id] = ''
                 STREAM_LIVE_TOOL_CALLS[stream_id] = []
                 register_active_run(
                     stream_id,
@@ -15686,6 +15687,16 @@ def _run_agent_streaming(
             _reasoning_redactor = StreamDeltaRedactor()
             _current_reasoning_idx = 0
             _tool_boundary_advanced = False
+
+            def _feed_reasoning(delta):
+                """Redact reasoning and refresh Stop's non-destructive tail snapshot."""
+                safe = _reasoning_redactor.feed(delta)
+                # cancel_stream() reads this projection under STREAMS_LOCK. Keep
+                # it on the same redacted held tail as the Gateway workers so a
+                # local Agent Stop cannot persist only the released prefix.
+                STREAM_REASONING_CANCEL_TAIL[stream_id] = _reasoning_redactor.snapshot_tail()
+                return safe
+
             # Segment ownership: tool_call_id -> segment streamed before each start
             # of that ID (None = its step streamed no thinking; IDs can repeat
             # across steps); interim -> (compact visible
@@ -15705,7 +15716,7 @@ def _run_agent_streaming(
             _metering_output_deltas = [0]
             _metering_reasoning_deltas = [0]
 
-            def _flush_reasoning_buffer():
+            def _flush_reasoning_buffer(*, release_held=True):
                 # #4729: emit any coalesced-but-not-yet-flushed reasoning text immediately.
                 # The ~10 Hz throttle in on_reasoning leaves a sub-100ms tail in the buffer;
                 # the agent never calls reasoning_callback(None), and reasoning can transition
@@ -15717,8 +15728,12 @@ def _run_agent_streaming(
                 # too. Release it first and mirror it into every buffer the ordinary
                 # deltas fed — a held marker prefix must not lose its head when the
                 # stream closes, and a held ordinary letter must not lose its
-                # character from the persisted reasoning.
-                held = _reasoning_redactor.flush()
+                # character from the persisted reasoning. A reasoning.available
+                # frame continues the same stream, so it may drain the coalesced
+                # safe buffer without releasing this cross-delta window.
+                held = _reasoning_redactor.flush() if release_held else ''
+                if release_held:
+                    STREAM_REASONING_CANCEL_TAIL[stream_id] = ''
                 if held:
                     _reasoning_buffer[0] += held
                     _reasoning_buffer_index.append(held)
@@ -15887,7 +15902,7 @@ def _run_agent_streaming(
                 # ONE text — the same text the interim boundary frame carries,
                 # which is what lets reasoning_echo matching succeed again
                 # instead of searching raw reasoning for a masked paragraph.
-                reasoning_delta = _reasoning_redactor.feed(reasoning_delta)
+                reasoning_delta = _feed_reasoning(reasoning_delta)
                 # Accumulate into the current message's segment (#3587)
                 _reasoning_segments[_current_reasoning_idx] = (
                     _reasoning_segments.get(_current_reasoning_idx, '') + reasoning_delta
@@ -16036,9 +16051,6 @@ def _run_agent_streaming(
                 # #8901: the delta redactor's held tail belongs to the prose that
                 # produced it — release it before this tool frame opens a new group.
                 flush_stream_delta_tail(_delta_redactor, put)
-                # #4729: a tool boundary closes/reorders the live reasoning stream — flush
-                # any buffered reasoning tail first so it isn't stranded behind the tool event.
-                _flush_reasoning_buffer()
                 event_type = None
                 name = None
                 preview = None
@@ -16065,9 +16077,12 @@ def _run_agent_streaming(
                         # #8901: probe the RAW text before redaction (see on_reasoning).
                         if _is_visible_output_echo(reason_delta):
                             return
+                        # Drain only already-safe coalesced text. Flushing the redactor
+                        # here would release a split marker before this continuing frame.
+                        _flush_reasoning_buffer(release_held=False)
                         # #8901: same redaction contract as on_reasoning — this
                         # path streams and persists reasoning too.
-                        reason_delta = _reasoning_redactor.feed(reason_delta)
+                        reason_delta = _feed_reasoning(reason_delta)
                         if not reason_delta:
                             # Everything in this delta is a held marker prefix;
                             # _flush_reasoning_buffer releases it at the next
@@ -16094,6 +16109,11 @@ def _run_agent_streaming(
                         meter().record_reasoning(stream_id, _metering_reasoning_deltas[0])
                         _emit_metering()
                     return
+
+                # A real tool frame closes the reasoning stream. Release its held
+                # tail before the tool row; reasoning.available frames returned above
+                # deliberately keep the same cross-delta redactor window.
+                _flush_reasoning_buffer()
 
                 # (#3587) Advance reasoning index at tool-call boundaries.
                 # on_interim_assistant is suppressed for contentless tool-call
