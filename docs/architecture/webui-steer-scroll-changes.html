@@ -21,6 +21,7 @@
     .subtitle { color: #94a3b8; font-size: 13px; line-height: 1.5; margin: 0; }
     .badge { color: #fb923c; border: 1px solid #7c2d12; background: rgba(120,53,15,.25); border-radius: 999px; padding: 8px 12px; font-size: 10px; white-space: nowrap; }
     .diagram-container { background: rgba(15,23,42,.65); border: 1px solid #1e293b; border-radius: 18px; padding: 12px; overflow-x: auto; }
+    .diagram-container:focus { outline: 2px solid #22d3ee; outline-offset: 4px; }
     svg { width: 100%; min-width: 1500px; display: block; }
     svg text { font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace; }
     .legend { display: flex; flex-wrap: wrap; gap: 18px; margin: 16px 2px 0; color: #94a3b8; font-size: 11px; }
@@ -51,7 +52,7 @@
       <div class="badge">TWO LOGICAL GROUPS</div>
     </header>
 
-    <div class="diagram-container">
+    <div class="diagram-container" tabindex="0" role="region" aria-label="Scrollable diagram; use arrow keys to scroll horizontally">
       <svg viewBox="0 0 1500 900" role="img" aria-labelledby="svgTitle svgDesc">
         <title id="svgTitle">Hermes WebUI steer lifecycle and smooth scroll changes</title>
         <desc id="svgDesc">Left panel shows composer pending steers, API acceptance, agent drain boundaries, SSE delivery, browser-only promotion, server settlement saving durable rows, and completion versus cancellation settlement. Right panel shows rebuild triggers, pin and scroll snapshot capture, bounded rendering, reader intent, and the persistent-velocity scroll chase. Bottom panels show session identity, cleanup, and invariants.</desc>
@@ -243,5 +244,15 @@
     </div>
     <footer class="footer">Focused on the functionality added by PR #9701; the general architecture diagram provides the surrounding system context.</footer>
   </main>
+  <script>
+    document.querySelectorAll('.diagram-container').forEach((container) => {
+      container.addEventListener('keydown', (event) => {
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+        event.preventDefault();
+        const direction = event.key === 'ArrowRight' ? 1 : -1;
+        container.scrollLeft += direction * Math.max(40, container.clientWidth * 0.25);
+      });
+    });
+  </script>
 </body>
 </html>

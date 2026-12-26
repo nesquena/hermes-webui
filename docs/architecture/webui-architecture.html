@@ -21,6 +21,7 @@
     .subtitle { color: #94a3b8; font-size: 13px; line-height: 1.5; margin: 0; }
     .badge { color: #a78bfa; border: 1px solid #4c1d95; background: rgba(76,29,149,.25); border-radius: 999px; padding: 8px 12px; font-size: 10px; white-space: nowrap; }
     .diagram-container { background: rgba(15,23,42,.65); border: 1px solid #1e293b; border-radius: 18px; padding: 12px; overflow-x: auto; }
+    .diagram-container:focus { outline: 2px solid #22d3ee; outline-offset: 4px; }
     svg { width: 100%; min-width: 1500px; display: block; }
     svg text { font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace; }
     .legend { display: flex; flex-wrap: wrap; gap: 18px; margin: 16px 2px 0; color: #94a3b8; font-size: 11px; }
@@ -51,7 +52,7 @@
       <div class="badge">NO BUILD STEP · Vanilla JS + Python</div>
     </header>
 
-    <div class="diagram-container">
+    <div class="diagram-container" tabindex="0" role="region" aria-label="Scrollable diagram; use arrow keys to scroll horizontally">
       <svg viewBox="0 0 1500 900" role="img" aria-labelledby="svgTitle svgDesc">
         <title id="svgTitle">Hermes WebUI architecture</title>
         <desc id="svgDesc">Browser frontend connects to the Python WebUI server, durable JSON sessions, workspace and profile services, and the Hermes agent streaming runtime. SSE events are ephemeral projections of durable session state.</desc>
@@ -207,5 +208,15 @@
     </div>
     <footer class="footer">Hermes WebUI architecture · Browser, server, persistence, streaming, and durable-versus-ephemeral boundary.</footer>
   </main>
+  <script>
+    document.querySelectorAll('.diagram-container').forEach((container) => {
+      container.addEventListener('keydown', (event) => {
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+        event.preventDefault();
+        const direction = event.key === 'ArrowRight' ? 1 : -1;
+        container.scrollLeft += direction * Math.max(40, container.clientWidth * 0.25);
+      });
+    });
+  </script>
 </body>
 </html>
