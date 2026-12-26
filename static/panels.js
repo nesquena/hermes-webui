@@ -13978,6 +13978,17 @@ function _openAuxAdvancedOptions(taskCfg,cfg){
  setTimeout(()=>$('auxAdvancedBaseUrl')?.focus(),0);
 }
 
+// Main model options saves the picker's CURRENT model, so it must also send
+// that selection's provider, not the one loaded with the saved config: an
+// unsaved re-pick would otherwise be written under the previous provider.
+function _mainAdvancedConfigForSelection(){
+ const cfg=_mainAdvancedConfig||{};
+ const sel=$('settingsModel');
+ const state=sel&&typeof _captureModelDropdownSelection==='function'?_captureModelDropdownSelection(sel):null;
+ const provider=String((state&&state.model_provider)||'').trim();
+ return provider?{...cfg,provider}:cfg;
+}
+
 function _bindMainAdvancedOptionsButton(){
  const modelSel=$('settingsModel');
  let btn=$('mainAdvancedBtn');
@@ -14023,7 +14034,7 @@ function _bindMainAdvancedOptionsButton(){
  btn.style.cursor='';
  if(btn._bound) return;
  btn._bound=true;
- btn.addEventListener('click',()=>{if(_mainAdvancedConfig!==null)_openAuxAdvancedOptions('__main__',_mainAdvancedConfig||{});});
+ btn.addEventListener('click',()=>{if(_mainAdvancedConfig!==null)_openAuxAdvancedOptions('__main__',_mainAdvancedConfigForSelection());});
 }
 
 // Build the auxiliary picker provider list from /api/models groups.
