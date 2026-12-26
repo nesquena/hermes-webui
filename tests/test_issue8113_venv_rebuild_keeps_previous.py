@@ -75,6 +75,11 @@ ensure_hindsight_client_docker_dependency() {
   [ "${FAKE_HINDSIGHT_FAIL:-0}" = 1 ] && return 1
   return 0
 }
+ensure_agent_extras_docker_dependencies() {
+  [ "$1" = soft ] || return 99
+  [ "${FAKE_AGENT_EXTRAS_FAIL:-0}" = 1 ] && return 1
+  return 0
+}
 error_exit() { echo "ERROR_EXIT: $*"; exit 1; }
 """
 
