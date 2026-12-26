@@ -15257,6 +15257,7 @@ def _run_agent_streaming(
             agent = None
         return current
 
+    s = None
     # Initialised here (before any code that may raise) so the outer `finally`
     # block can safely check `if _checkpoint_stop is not None` even when an
     # exception fires before the checkpoint thread is created (Issue #765).
@@ -19723,14 +19724,15 @@ def _run_agent_streaming(
         # idempotent with the next-turn drain (no double-fire) and the wakeup
         # turn's own teardown finds nothing claimed (no wakeup loop). The
         # drain spawns its own daemon thread, so teardown never blocks.
+        _drain_session_id = str(getattr(s, "session_id", None) or session_id)
         try:
             from api.background_process import drain_deferred_wakeups_for_session
 
-            drain_deferred_wakeups_for_session(session_id)
+            drain_deferred_wakeups_for_session(_drain_session_id)
         except Exception:
             logger.debug(
                 "turn-teardown deferred-wakeup drain failed for session %s",
-                session_id,
+                _drain_session_id,
                 exc_info=True,
             )
 
