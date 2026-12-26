@@ -99,9 +99,11 @@ class TestSlashCommandHandlers:
         """/steer delegates to _trySteer which calls /api/chat/steer.
         Fallback behavior is covered in test_real_steer.py; this test pins
         delegation and blocks the old cancel-on-failure path."""
-        idx = COMMANDS_JS.find("async function cmdSteer(")
-        assert idx >= 0
-        body = COMMANDS_JS[idx:idx + 800]
+        body = _source_between(
+            COMMANDS_JS,
+            "async function cmdSteer(",
+            "\nfunction _steerFailureMessageKey",
+        )
         # cmdSteer delegates to _trySteer; fallback must not cancel.
         assert "_trySteer" in body, "cmdSteer must call _trySteer to use the real /api/chat/steer endpoint"
         # The shared helper must contain the non-cancelling fallback path.
