@@ -854,7 +854,14 @@ def test_heartbeat_persist_preserves_authoritative_log():
     import json
     import subprocess
 
+    import pytest
+
+    from tests._jsfn import node_config
+
     root = Path(__file__).resolve().parents[1]
+    node, node_available = node_config()
+    if not node_available:
+        pytest.skip("node not available")
     msgs = (root / "static" / "messages.js").read_text(encoding="utf-8")
     start = msgs.index("window._persistHeartbeatLog=async (sid)=>{")
     end = msgs.index("\n    };", start) + len("\n    };")
@@ -883,7 +890,7 @@ let api = async () => ({ processing_log: ['old-1', 'old-2', 'new-1'] });
   console.log(JSON.stringify({ authoritative, fallback }));
 })().catch(e => { console.error(e.stack); process.exit(1); });
 """
-    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+    proc = subprocess.run([node, "-e", script], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout.strip().splitlines()[-1])
     expected = ["old-1", "old-2", "new-1"]
