@@ -2142,7 +2142,7 @@ def test_local_agent_stop_cannot_snapshot_between_feed_and_snapshot_input_update
     entered = threading.Event()
     resume = threading.Event()
     gate = threading.Event()
-    original_snapshot_tail = helpers.StreamDeltaRedactor.snapshot_tail
+    original_snapshot_tail = streaming.StreamDeltaRedactor.snapshot_tail
     paused = {"hit": False}
 
     def paused_snapshot_tail(self):
@@ -2153,8 +2153,11 @@ def test_local_agent_stop_cannot_snapshot_between_feed_and_snapshot_input_update
             assert resume.wait(30), "snapshot_tail pause timed out"
         return value
 
+    # Patch the class bound in api.streaming, not helpers.StreamDeltaRedactor:
+    # another test reloads api.helpers, which replaces the module attribute
+    # while streaming keeps the class object it imported at module load.
     monkeypatch.setattr(
-        helpers.StreamDeltaRedactor, "snapshot_tail", paused_snapshot_tail
+        streaming.StreamDeltaRedactor, "snapshot_tail", paused_snapshot_tail
     )
 
     class FakeSession:

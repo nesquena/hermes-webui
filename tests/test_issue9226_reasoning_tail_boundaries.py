@@ -1028,7 +1028,7 @@ def gateway_stop_snapshot_race(monkeypatch, tmp_path):
         entered = threading.Event()
         resume = threading.Event()
         gate = threading.Event()
-        original_snapshot_tail = StreamDeltaRedactor.snapshot_tail
+        original_snapshot_tail = gateway_chat.StreamDeltaRedactor.snapshot_tail
         paused = {"hit": False}
 
         def paused_snapshot_tail(self):
@@ -1039,7 +1039,12 @@ def gateway_stop_snapshot_race(monkeypatch, tmp_path):
                 assert resume.wait(30), "snapshot_tail pause timed out"
             return value
 
-        monkeypatch.setattr(StreamDeltaRedactor, "snapshot_tail", paused_snapshot_tail)
+        # Patch the class bound in api.gateway_chat, not the module-level
+        # import from helpers: another test reloads api.helpers, which swaps
+        # the module attribute while gateway_chat keeps its imported class.
+        monkeypatch.setattr(
+            gateway_chat.StreamDeltaRedactor, "snapshot_tail", paused_snapshot_tail
+        )
         resp = _GatedSseResponse(lines, gate)
         if mode == "direct":
             monkeypatch.setattr(gateway_sessions, "configured", lambda *a, **k: False)
