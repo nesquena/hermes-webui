@@ -485,13 +485,15 @@ projections are matched by the existing message identity key rather than by the
 maximum stamped id.
 
 A legacy `truncation_state_db_row_count` is translated into a frontier once and
-the translated value is persisted. Chat-start refresh and explicit CLI import
-refresh share the same marked admission path; neither may replace a truncated
-copy with the full origin transcript. Once a frontier exists, identity-less
-origin rows fail closed because a stale count or compressed transcript cannot
-prove they are new. Without any frontier, the explicit legacy count remains the
-compatibility fallback. Every refresh must be idempotent: removed rows never
-reappear, and each newly admitted origin row appears exactly once.
+the translated value is persisted. Chat-start refresh, explicit CLI import
+refresh, and public-share snapshots for an empty or truncated claimed copy share
+the same marked admission path; none may replace or snapshot the full origin
+transcript. Share reads apply the helper on a session copy and do not mutate the
+live sidecar. Once a frontier exists, identity-less origin rows fail closed
+because a stale count or compressed transcript cannot prove they are new.
+Without any frontier, the explicit legacy count remains the compatibility
+fallback. Every refresh must be idempotent: removed rows never reappear, and each
+newly admitted origin row appears exactly once.
 
 ## Core Invariants
 
