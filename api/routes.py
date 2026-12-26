@@ -7617,6 +7617,17 @@ def _share_snapshot_messages_for_session(session, *, cli_meta: dict | None = Non
                 _read_cli_session_messages_with_row_identity(sid, profile=profile),
             )
             return marked if marked is not None else current_messages
+        if (
+            not is_messaging
+            and getattr(session, "truncation_watermark", None) == 0.0
+        ):
+            # An empty sidecar cut-to-empty is authoritative: the 0.0
+            # truncate-to-empty sentinel (#2914) means the user cleared the
+            # session, so the append-only state.db rows behind it must not
+            # republish the cleared history.  Marked CLI copies already took
+            # the admission path above; messaging sessions keep their
+            # display-merge fallback. (#9369 share P2)
+            return current_messages
         cli_messages = get_cli_session_messages(sid, profile=profile)
         if cli_messages:
             if is_messaging:

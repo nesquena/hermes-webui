@@ -498,6 +498,21 @@ Without any frontier, the explicit legacy count remains the compatibility
 fallback. Every refresh must be idempotent: removed rows never reappear, and each
 newly admitted origin row appears exactly once.
 
+**Non-messaging empty sidecars cut to empty never read state.db on share.** A
+WebUI `/clear` or `/api/session/truncate keep=0` truncates the sidecar to `[]`
+and stamps `truncation_watermark == 0.0` (the #2914 truncate-to-empty
+sentinel), but the WebUI session's rows may still exist in the append-only
+`state.db` (Hermes Agent writes that store for every source). Public-share
+snapshots must treat that empty sidecar as authoritative: a non-messaging
+session whose `truncation_watermark` is exactly `0.0` returns the empty
+`current_messages` instead of falling back to `get_cli_session_messages`,
+so a cleared WebUI session never republishes its cleared history. Marked CLI
+copies take the marked admission path before this guard, messaging sessions
+keep their display-merge state.db fallback, and unmarked external CLI
+sidecars (no `0.0` watermark) keep reading the origin transcript. This closes
+the pre-existing WebUI empty-sidecar fallback gap that the marked admission
+path did not cover.
+
 ## Core Invariants
 
 1. **Visible current turns enter model context.** If the user can see a current
