@@ -1215,3 +1215,57 @@ def test_undo_records_cli_frontier_and_refresh_keeps_removed_rows_out(
     assert _contents(refreshed.messages) == ["first", "reply first"]
     assert refreshed.truncation_state_db_row_frontier == 4
     assert refreshed.truncation_state_db_row_count == 4
+
+
+def test_routes_identity_reader_delegates_to_shared_fallback(monkeypatch):
+    """Route refresh must extend the shared reader, not duplicate its fallback."""
+    import api.session_ops as session_ops
+
+    calls = []
+
+    def _shared(sid, *, profile=None, reader=None):
+        calls.append((sid, profile, reader))
+        return []
+
+    monkeypatch.setattr(
+        session_ops,
+        "_read_cli_session_messages_with_row_identity",
+        _shared,
+    )
+    monkeypatch.setattr(routes, "get_cli_session_messages", lambda *_a, **_kw: [])
+
+    assert routes._read_cli_session_messages_with_row_identity("sid", profile="p") == []
+    assert calls == [("sid", "p", routes.get_cli_session_messages)]
+
+
+def test_shared_identity_reader_keeps_fallback_and_error_semantics(monkeypatch):
+    """The shared reader owns TypeError fallback; callers keep error policy."""
+    import api.session_ops as session_ops
+
+    calls = []
+
+    def _legacy_reader(_sid, *, profile=None, include_row_identity=False):
+        calls.append(include_row_identity)
+        if include_row_identity:
+            raise TypeError("unsupported keyword")
+        return [{"role": "user", "content": "plain"}]
+
+    assert session_ops._read_cli_session_messages_with_row_identity(
+        "sid", reader=_legacy_reader,
+    ) == [{"role": "user", "content": "plain"}]
+    assert calls == [True, False]
+
+    def _failing_reader(*_args, **_kwargs):
+        raise RuntimeError("read failed")
+
+    try:
+        session_ops._read_cli_session_messages_with_row_identity(
+            "sid", reader=_failing_reader,
+        )
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("shared reader must propagate non-TypeError failures")
+
+    monkeypatch.setattr(models, "get_cli_session_messages", _failing_reader)
+    assert session_ops._state_db_rows_for_session("sid") is None

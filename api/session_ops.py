@@ -759,21 +759,36 @@ def _truncation_watermark_for(messages):
         return 0.0
 
 
+def _read_cli_session_messages_with_row_identity(sid, *, profile=None, reader=None):
+    """Read an origin transcript with durable row identity when supported.
+
+    This is the single compatibility fallback for both refresh and truncation
+    boundary recording.  ``reader`` lets route-level integrations keep their
+    existing substituted reader while sharing the same keyword fallback.
+    Non-``TypeError`` read failures propagate to the caller.
+    """
+    if reader is None:
+        import api.models as models
+        reader = models.get_cli_session_messages
+    try:
+        return reader(
+            sid,
+            profile=profile,
+            include_row_identity=True,
+        )
+    except TypeError:
+        return reader(sid, profile=profile)
+
+
 def _state_db_rows_for_session(sid, *, profile=None):
     """Return the origin transcript with durable row identity when available.
 
-    Older integrations may not accept ``include_row_identity``; they retain
-    the historical plain-read fallback.  ``None`` means the origin could not
-    be read at all, while an empty list is a proven empty transcript.
+    ``None`` means the origin could not be read at all, while an empty list is
+    a proven empty transcript.  The shared reader owns the keyword fallback;
+    this wrapper only supplies the count helper's historical error semantics.
     """
     try:
-        import api.models as models
-        try:
-            return models.get_cli_session_messages(
-                sid, profile=profile, include_row_identity=True,
-            )
-        except TypeError:
-            return models.get_cli_session_messages(sid, profile=profile)
+        return _read_cli_session_messages_with_row_identity(sid, profile=profile)
     except Exception:
         return None
 

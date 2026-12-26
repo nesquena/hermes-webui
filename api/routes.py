@@ -7365,23 +7365,10 @@ def _refresh_marked_cli_origin_rows(session, origin_messages):
 
 
 def _read_cli_session_messages_with_row_identity(sid, *, profile=None):
-    """Read the origin transcript WITH its durable state.db row ids.
+    """Use the shared identity-reader fallback with this module's reader."""
+    from api.session_ops import _read_cli_session_messages_with_row_identity as _read
 
-    #9369: the refresh decides what is new by row identity, so it needs the
-    row ids on the origin rows.  A reader that does not know the
-    ``include_row_identity`` keyword — an integration that substitutes its own
-    origin reader — is still supported: the refresh falls back to the plain
-    read and then has no row identity to work with, which is handled
-    downstream rather than crashing the chat-start path.
-    """
-    try:
-        return get_cli_session_messages(
-            sid,
-            profile=profile,
-            include_row_identity=True,
-        )
-    except TypeError:
-        return get_cli_session_messages(sid, profile=profile)
+    return _read(sid, profile=profile, reader=get_cli_session_messages)
 
 
 def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False, for_chat: bool = False):
