@@ -2904,6 +2904,11 @@ async function _trySteer(msg, explicitSteer){
       if(inflight.delivered)_steerRetireOwnedDraft(ownerSid,inflight.owned);
     }
   }
+  // A definitive rejection must not leave the optimistic row pending. Keep
+  // uncertain entries and already-reconciled leftovers available for settlement.
+  if(!uncertain&&!inflight.delivered&&typeof _removeSteerIndicator==='function'){
+    _removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid);
+  }
   const clearedDeadRun=deadRunFallback&&_steerClearCurrentOwnerDeadRun(ownerSid,ownerStreamId);
   if(!deadRunFallback||applyCurrentFailure)showToast(t(_steerFailureMessageKey(fallbackCode)), 3500);
   if(_steerOwnerIsCurrent(ownerSid)&&(!deadRunFallback||clearedDeadRun)) _showSteerRecovery(originalMsg, explicitSteer, fallbackCode);

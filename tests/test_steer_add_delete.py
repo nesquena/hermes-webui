@@ -712,6 +712,8 @@ _TRYSTER_FUNCS = [
     "_steerOwnerIsCurrent",
     "_steerSetComposerStatusForOwner",
     "_steerRestoreText",
+    "_steerFallbackIsDeadRun",
+    "_steerFailureMessageKey",
     "_steerIndicatorText",
     "_steerDraftRevision",
     "_steerUncertainDrop",
@@ -833,6 +835,22 @@ def test_trySteer_acceptance_shows_steer_no_processing_badge():
     )
     assert not any(c["cls"].startswith("steer-status-badge") for c in r["areaChildren"]), (
         "no processing badge renders on a merely-accepted steer"
+    )
+
+
+def test_trySteer_rejection_removes_optimistic_pending_entry():
+    """A rejected delivery must not leave the optimistic steer pending forever."""
+    ops = """
+    _showSteerIndicator('hint');
+    api = async () => ({accepted:false, fallback:'no_cached_agent'});
+    globalThis._showSteerRecovery = function() {};
+    const delivered = await _trySteer('hint', false);
+    _result = { delivered, pendingCount: window._steerPending.length };
+    """
+    m = _run_node(_trysteer_harness(ops))
+    assert m["result"]["delivered"] is False, "the harness must reach the rejected branch"
+    assert m["result"]["pendingCount"] == 0, (
+        "a non-uncertain rejection must remove the optimistic pending row"
     )
 
 
