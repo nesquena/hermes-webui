@@ -4,10 +4,14 @@ import json
 import subprocess
 from pathlib import Path
 
-from tests._jsfn import function_body
+import pytest
+
+from tests._jsfn import function_body, node_config
 
 ROOT = Path(__file__).resolve().parent.parent
 UI_JS = (ROOT / "static" / "ui.js").read_text(encoding="utf-8")
+NODE, _node_available = node_config()
+_node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
 
 
 def _run_sync_scenarios():
@@ -166,11 +170,12 @@ const rebuild = {
 };
 console.log(JSON.stringify({ reuse, rebuild }));
 """
-    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+    proc = subprocess.run([NODE, "-e", script], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
+@_node_tests
 def test_unchanged_tool_group_summary_is_reused_in_place():
     result = _run_sync_scenarios()
     reuse = result["reuse"]
@@ -182,6 +187,7 @@ def test_unchanged_tool_group_summary_is_reused_in_place():
     assert reuse["appendCalls"] == 0, reuse
 
 
+@_node_tests
 def test_changed_tool_group_is_rebuilt_with_current_summary():
     result = _run_sync_scenarios()
     rebuild = result["rebuild"]
