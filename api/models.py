@@ -223,6 +223,12 @@ _LEGACY_SIDECAR_FACTS_LOCK = threading.Lock()
 _LEGACY_SIDECAR_FACTS: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()
 _LEGACY_SIDECAR_FACTS_MAX = 2000
 
+# Older sidecars can store steer_ids after messages. Cache only that small
+# field by stat signature so metadata polls do not rescan the transcript.
+_LEGACY_STEER_IDS_LOCK = threading.Lock()
+_LEGACY_STEER_IDS_CACHE: "collections.OrderedDict[tuple, list]" = collections.OrderedDict()
+_LEGACY_STEER_IDS_CACHE_MAX = 2000
+
 # ---------------------------------------------------------------------------
 # Stale temp-file cleanup
 # ---------------------------------------------------------------------------
@@ -1483,21 +1489,6 @@ def _read_metadata_json_prefix(path, max_prefix_bytes=_METADATA_PREFIX_MAX_BYTES
     return f'{prefix}\n}}'
 
 
-def _sidecar_contains_key(path: Path, key: str) -> bool:
-    """Check for a JSON key without parsing the large transcript body."""
-    needle = f'"{key}"'.encode('utf-8')
-    overlap = b''
-    with path.open('rb') as handle:
-        while True:
-            chunk = handle.read(64 * 1024)
-            if not chunk:
-                return False
-            data = overlap + chunk
-            if needle in data:
-                return True
-            overlap = data[-(len(needle) - 1):]
-
-
 def _load_session_from_path(path: Path) -> "Session | None":
     """Load a session from an explicit JSON path without consulting SESSION_DIR."""
     try:
@@ -2751,6 +2742,7 @@ class Session:
         p = SESSION_DIR / f'{sid}.json'
         if not p.exists():
             return None
+        pre_read_sig = _sidecar_stat_signature(p)
         try:
             prefix = _read_metadata_json_prefix(p)
             if not prefix:
@@ -2759,11 +2751,12 @@ class Session:
             needed = {'session_id', 'title', 'created_at', 'updated_at'}
             if not needed.issubset(parsed.keys()):
                 return cls.load(sid)
-            # Older sidecars wrote steer_ids after messages, outside the
-            # metadata prefix. Full-load those legacy layouts so the counter
-            # and settlement merge retain the saved IDs.
-            if 'steer_ids' not in parsed and _sidecar_contains_key(p, 'steer_ids'):
+            patched = _patch_legacy_session(
+                parsed, p, expected_sig=pre_read_sig
+            )
+            if patched is None:
                 return cls.load(sid)
+            parsed = patched
             # #8852: mark a stub whose body names another session, as
             # Session.load does, so writers that bypass save() refuse it too.
             _names_other_session = parsed.get('session_id') != sid
@@ -6877,6 +6870,38 @@ def set_session_reasoning_effort(session_id_or_session, value, *, profile=_KEEP_
             target.reasoning_effort = normalized
             target._reasoning_effort_saved = normalized
         return previous
+
+
+def _patch_legacy_session(data, path, *, expected_sig):
+    """Normalize legacy steer metadata at the session-load boundary."""
+    if not isinstance(data, dict) or 'steer_ids' in data:
+        return data
+
+    sig = _sidecar_stat_signature(path)
+    if sig is not None and sig == expected_sig:
+        with _LEGACY_STEER_IDS_LOCK:
+            hit = _LEGACY_STEER_IDS_CACHE.get(sig)
+            if hit is not None:
+                _LEGACY_STEER_IDS_CACHE.move_to_end(sig)
+                patched = dict(data)
+                patched['steer_ids'] = copy.deepcopy(hit)
+                return patched
+
+    # A legacy prefix can omit steer_ids because they were written after
+    # messages. Read the raw object once and cache only this small field.
+    raw = json.loads(path.read_text(encoding='utf-8'))
+    if _sidecar_stat_signature(path) != expected_sig:
+        return None
+    steer_ids = raw.get('steer_ids') or []
+    if sig is not None and sig == expected_sig:
+        with _LEGACY_STEER_IDS_LOCK:
+            _LEGACY_STEER_IDS_CACHE[sig] = copy.deepcopy(steer_ids)
+            _LEGACY_STEER_IDS_CACHE.move_to_end(sig)
+            while len(_LEGACY_STEER_IDS_CACHE) > _LEGACY_STEER_IDS_CACHE_MAX:
+                _LEGACY_STEER_IDS_CACHE.popitem(last=False)
+    patched = dict(data)
+    patched['steer_ids'] = steer_ids
+    return patched
 
 
 def _legacy_sidecar_facts_get(sid):

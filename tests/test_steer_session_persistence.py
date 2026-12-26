@@ -1,4 +1,8 @@
 """Regression tests for steer acceptance records across session reloads."""
+import json
+from pathlib import Path
+
+import pytest
 
 from api.models import Session
 
@@ -64,3 +68,58 @@ def test_metadata_only_reload_reads_legacy_steer_ids_after_messages(tmp_path, mo
     loaded = Session.load_metadata_only("sess-1")
     assert loaded is not None
     assert loaded.steer_ids == records
+
+
+@pytest.mark.parametrize("records", [None, [{"steer_id": "7", "text": "continue"}]])
+def test_metadata_only_legacy_steer_layout_reads_transcript_once(tmp_path, monkeypatch, records):
+    import api.models as models
+
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+    models.SESSIONS.clear()
+    sid = "legacy-poll"
+    path = session_dir / f"{sid}.json"
+    payload = {
+        "session_id": sid,
+        "title": "Legacy poll",
+        "workspace": str(tmp_path),
+        "created_at": 1,
+        "updated_at": 1,
+        "message_count": 1,
+        "visible_message_count": 1,
+        "anchor_scene_index": {},
+        "messages": [{"role": "user", "content": "transcript body"}],
+        "tool_calls": [],
+    }
+    if records is not None:
+        payload["steer_ids"] = records
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    opened = []
+    original_open = Path.open
+
+    def counting_open(self, *args, **kwargs):
+        if self == path:
+            opened.append(self)
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counting_open)
+    first = Session.load_metadata_only(sid)
+    second = Session.load_metadata_only(sid)
+    expected = records or []
+    assert first is not None and second is not None
+    assert first.steer_ids == expected
+    assert second.steer_ids == expected
+    assert first.messages == []
+    assert second.messages == []
+    assert len(opened) == 1, opened
+
+    # A sidecar edit must invalidate the cached legacy IDs.
+    payload["steer_ids"] = [{"steer_id": "8", "text": "updated"}]
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    opened.clear()
+    third = Session.load_metadata_only(sid)
+    assert third.steer_ids == payload["steer_ids"]
+    assert third.messages == []
+    assert len(opened) == 1, opened

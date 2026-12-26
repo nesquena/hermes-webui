@@ -13852,8 +13852,11 @@ def _message_summary(messages) -> dict:
     return {"message_count": len(messages), "last_message_at": last_message_at}
 
 
-def _metadata_only_message_summary(sid: str, profile: str | None = None) -> dict:
+def _metadata_only_message_summary(sid: str, profile: str | None = None, sidecar_session=None) -> dict:
     """Return the cheap message summary used by metadata-only session loads.
+
+    ``sidecar_session`` lets callers reuse the session they already loaded
+    instead of reading the sidecar again.
 
     Threads ``profile=`` through to ``get_state_db_session_summary`` so
     background-thread reads land on the correct profile's state.db (per the
@@ -13866,7 +13869,8 @@ def _metadata_only_message_summary(sid: str, profile: str | None = None) -> dict
     sidecar count, keep the sidecar metadata so polling does not loop forever on
     a false "newer transcript" signal.
     """
-    sidecar_session = Session.load_metadata_only(sid)
+    if sidecar_session is None:
+        sidecar_session = Session.load_metadata_only(sid)
     sidecar_count = 0
     sidecar_last_message_at = 0.0
     if sidecar_session:
@@ -17907,7 +17911,11 @@ def _handle_session_get(handler, parsed) -> bool:
             # state.db rows do not make sidebar polling think the
             # transcript is always newer. Helper threads profile= to
             # honor #2827's TLS-vs-thread fix.
-            metadata_summary = _metadata_only_message_summary(sid, profile=_session_profile)
+            metadata_summary = _metadata_only_message_summary(
+                sid,
+                profile=_session_profile,
+                sidecar_session=s if not load_messages else None,
+            )
         _t2 = _time.monotonic()
         if _diag: _diag.stage("t2_after_state_db_load")
         effective_model = (

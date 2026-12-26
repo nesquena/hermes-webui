@@ -2265,6 +2265,37 @@ def test_metadata_fast_path_uses_state_db_summary_for_external_growth(monkeypatc
     assert session["last_message_at"] == 1003.0
 
 
+def test_metadata_fast_path_reuses_loaded_sidecar_for_summary(monkeypatch, tmp_path):
+    """The messages=0 summary must reuse the session already loaded by the route."""
+    import api.routes as routes
+
+    sid = "webui_reconcile_metadata_summary_reuse"
+    _install_test_session(
+        monkeypatch,
+        tmp_path,
+        sid,
+        [
+            {"role": "user", "content": "old user", "timestamp": 1000.0},
+            {"role": "assistant", "content": "old assistant", "timestamp": 1001.0},
+        ],
+    )
+    original_load = routes.Session.load_metadata_only
+    calls = []
+
+    def counting_load(cls, session_id, *args, **kwargs):
+        calls.append(session_id)
+        return original_load(session_id, *args, **kwargs)
+
+    monkeypatch.setattr(
+        routes.Session, "load_metadata_only", classmethod(counting_load)
+    )
+    handler = _GetHandler(f"/api/session?session_id={sid}&messages=0&resolve_model=0")
+    routes.handle_get(handler, urlparse(handler.path))
+
+    assert handler.status == 200
+    assert calls == [sid], calls
+
+
 def test_state_db_reconciliation_preserves_tool_metadata(monkeypatch, tmp_path):
     import api.routes as routes
 
