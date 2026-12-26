@@ -6580,6 +6580,20 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _urlopen_no_redirect(req, timeout):
+    """Open a model-discovery probe without following redirects.
+
+    Probes stay on the URL the user configured: a 3xx surfaces as
+    ``HTTPError`` and the probe fails like any other unreachable endpoint, so
+    ``base_url`` should name the final URL. Everything else, proxies and TLS
+    included, is plain ``urllib.request.urlopen``.
+    """
+    # urllib gives up on a request that has already been redirected
+    # max_redirections times, so a full history refuses the first redirect.
+    req.redirect_dict = dict.fromkeys(range(urllib.request.HTTPRedirectHandler.max_redirections))
+    return urllib.request.urlopen(req, timeout=timeout)  # nosec B310
+
+
 def _get_lmstudio_reasoning_probe_api_key() -> str | None:
     """Resolve the LM Studio key for reasoning probes with WebUI precedence."""
     config_data = cfg
@@ -11069,7 +11083,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
             # Keep synchronous/full-cap continuation semantics. A bounded
             # attempt gets the remaining caller window, not just its fair slice.
             if _models_rebuild_deadline is None or _models_rebuild_abandoned.is_set():
-                with urllib.request.urlopen(req, timeout=timeout) as response:  # nosec B310
+                with _urlopen_no_redirect(req, timeout=timeout) as response:
                     return json.loads(response.read().decode("utf-8"))
             remaining = max(timeout, _models_rebuild_deadline - time.monotonic() - 0.05)
             request_timeout = min(CUSTOM_MODELS_ENDPOINT_TIMEOUT_SECONDS, remaining)
@@ -11077,7 +11091,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
 
             def read():
                 try:
-                    with urllib.request.urlopen(req, timeout=request_timeout) as response:  # nosec B310
+                    with _urlopen_no_redirect(req, timeout=request_timeout) as response:
                         outcome["data"] = json.loads(response.read().decode("utf-8"))
                 except Exception as exc:
                     outcome["error"] = exc
