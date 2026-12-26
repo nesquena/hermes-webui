@@ -653,6 +653,39 @@ def _index_entry_exists(session_id: str, in_memory_ids=None) -> bool:
     return p.exists()
 
 
+_SESSION_INDEX_FORMAT_VERSION = "2"
+
+
+def _session_index_format_marker_path(session_index_file: Path | None = None) -> Path:
+    target = session_index_file or SESSION_INDEX_FILE
+    return target.with_name(f"{target.stem}.format")
+
+
+def _session_index_format_is_current(session_index_file: Path | None = None) -> bool:
+    marker = _session_index_format_marker_path(session_index_file)
+    try:
+        return marker.read_text(encoding='utf-8').strip() == _SESSION_INDEX_FORMAT_VERSION
+    except OSError:
+        return False
+
+
+def _write_session_index_format_marker(session_index_file: Path | None = None) -> None:
+    marker = _session_index_format_marker_path(session_index_file)
+    tmp = marker.with_suffix(f'.tmp.{os.getpid()}.{threading.current_thread().ident}')
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(_SESSION_INDEX_FORMAT_VERSION)
+            f.flush()
+            os.fsync(f.fileno())
+        _safe_replace(tmp, marker)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        logger.debug("Failed to write session index format marker", exc_info=True)
+
+
 def _write_session_index(updates=None, *, session_dir: Path | None = None, session_index_file: Path | None = None):
     """Update the session index file.
 
@@ -715,6 +748,7 @@ def _write_session_index(updates=None, *, session_dir: Path | None = None, sessi
                     f.flush()
                     os.fsync(f.fileno())
                 _safe_replace(_tmp, session_index_file)
+                _write_session_index_format_marker(session_index_file)
             except Exception:
                 # Best-effort cleanup of stale tmp on failure
                 try:
@@ -2729,6 +2763,7 @@ class Session:
             needed = {'session_id', 'title', 'created_at', 'updated_at'}
             if not needed.issubset(parsed.keys()):
                 return cls.load(sid)
+            _metadata_profile_present = 'profile' in parsed
             # #8852: mark a stub whose body names another session, as
             # Session.load does, so writers that bypass save() refuse it too.
             _names_other_session = parsed.get('session_id') != sid
@@ -2777,6 +2812,7 @@ class Session:
                     session = cls(**parsed)
                     session._metadata_message_count = _parse_nonnegative_int(_facts.get('message_count'))
                     session._loaded_metadata_only = True
+                    session._metadata_profile_present = _metadata_profile_present
                     if _names_other_session:
                         session._sidecar_names_other_session = sid
                     return session
@@ -2808,6 +2844,7 @@ class Session:
             # session must reload it with metadata_only=False first.
             # See #1558 — v0.50.279 _clear_stale_stream_state() data-loss bug.
             session._loaded_metadata_only = True
+            session._metadata_profile_present = _metadata_profile_present
             if _names_other_session:
                 session._sidecar_names_other_session = sid
             return session
@@ -8519,6 +8556,16 @@ def _refresh_index_rows_from_sidecar_metadata(
         if not sidecar:
             out.append(session)
             continue
+        # #9012: when a metadata-only prefix omitted 'profile' (e.g. an outside
+        # writer placed it after 'messages'), load the full sidecar read-only so
+        # refresh never overwrites a real owner with None or rewrites another
+        # profile's file via Session.load()'s repair save (#9007).
+        if getattr(sidecar, '_loaded_metadata_only', False) and not getattr(
+            sidecar, '_metadata_profile_present', True
+        ):
+            full_sidecar = _load_session_for_listing(sid)
+            if full_sidecar is not None:
+                sidecar = full_sidecar
         compact = sidecar.compact(include_runtime=True)
         refreshed = dict(session)
         # #7882 re-gate finding 2: the checkpoint fact must come from the
@@ -8534,7 +8581,7 @@ def _refresh_index_rows_from_sidecar_metadata(
         for key in (
             'message_count', 'updated_at', 'last_message_at', 'title', 'workspace',
             'model', 'model_provider', 'created_at', 'pinned', 'archived', 'project_id',
-            'profile', 'pre_compression_snapshot', 'parent_session_id', 'source_tag',
+            'pre_compression_snapshot', 'parent_session_id', 'source_tag',
             'raw_source', 'session_source', 'source_label', 'active_stream_id',
             'has_pending_user_message', 'pending_user_message',
             'visible_message_count',
@@ -8542,6 +8589,9 @@ def _refresh_index_rows_from_sidecar_metadata(
             value = compact.get(key)
             if value is not None:
                 refreshed[key] = value
+        # #9012: None is a real owner value (the root profile's legacy owner),
+        # so the current sidecar's profile always replaces the index row's.
+        refreshed['profile'] = compact.get('profile')
         # #7882 re-gate (round-5): the pending turn's provenance is ONE unit and
         # the CURRENT sidecar owns it. ``compact()`` deliberately omits the
         # default ``webui``/``fork`` source and emits ``pending_started_at``
@@ -9950,6 +10000,19 @@ def all_sessions(
         try:
             _diag_stage(diag, "all_sessions.read_index")
             index = json.loads(SESSION_INDEX_FILE.read_bytes())
+            if (
+                not _session_index_format_is_current()
+                and any(
+                    isinstance(row, dict) and 'profile' in row and row['profile'] is None
+                    for row in index
+                )
+            ):
+                # #9012: rebuild once when upgrading past an index written without
+                # the current format marker so complete rows holding ``profile: null``
+                # pick up the sidecar's real owner.
+                _diag_stage(diag, "all_sessions.rebuild_outdated_index")
+                _write_session_index(updates=None)
+                index = json.loads(SESSION_INDEX_FILE.read_bytes())
             _diag_stage(diag, "all_sessions.prune_index")
             with LOCK:
                 in_memory_ids = set(SESSIONS.keys())
