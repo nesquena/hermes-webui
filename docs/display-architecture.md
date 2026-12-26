@@ -30,8 +30,9 @@ The steer lifecycle and scroll system below are the most complex parts; the dura
 
 ## Visual diagrams
 
-- [General WebUI architecture](architecture/webui-architecture.html)
-- [Steer lifecycle + smooth scroll changes](architecture/webui-steer-scroll-changes.html)
+![General WebUI architecture](architecture/webui-architecture.svg)
+
+![Steer lifecycle + smooth scroll changes](architecture/webui-steer-scroll-changes.svg)
 
 ## Layers
 

@@ -1,0 +1,148 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="900" viewBox="0 0 1500 900" role="img" aria-labelledby="svgTitle svgDesc">
+  <style>text { font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace; }</style>
+        <title id="svgTitle">Hermes WebUI architecture</title>
+        <desc id="svgDesc">Browser frontend connects to the Python WebUI server, durable JSON sessions, workspace and profile services, and the Hermes agent streaming runtime. SSE events are ephemeral projections of durable session state.</desc>
+        <defs>
+          <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+            <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.6"/>
+          </pattern>
+          <marker id="arrowCyan" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" fill="#22d3ee"/>
+          </marker>
+          <marker id="arrowEmerald" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" fill="#34d399"/>
+          </marker>
+          <marker id="arrowOrange" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" fill="#fb923c"/>
+          </marker>
+          <marker id="arrowViolet" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" fill="#a78bfa"/>
+          </marker>
+        </defs>
+
+        <rect width="1500" height="900" fill="#020617"/>
+        <rect width="1500" height="900" fill="url(#grid)"/>
+        <rect x="18" y="18" width="1464" height="864" rx="18" fill="none" stroke="#1e293b"/>
+
+        <!-- Boundaries -->
+        <rect x="40" y="70" width="360" height="610" rx="14" fill="rgba(8,51,68,.18)" stroke="#22d3ee" stroke-width="1.2" stroke-dasharray="7,5"/>
+        <text x="58" y="96" fill="#22d3ee" font-size="12" font-weight="700" letter-spacing="1">BROWSER / FRONTEND</text>
+
+        <rect x="450" y="70" width="500" height="610" rx="14" fill="rgba(6,78,59,.14)" stroke="#34d399" stroke-width="1.2" stroke-dasharray="7,5"/>
+        <text x="468" y="96" fill="#34d399" font-size="12" font-weight="700" letter-spacing="1">WEBUI SERVER</text>
+
+        <rect x="1010" y="70" width="450" height="610" rx="14" fill="rgba(76,29,149,.14)" stroke="#a78bfa" stroke-width="1.2" stroke-dasharray="7,5"/>
+        <text x="1028" y="96" fill="#a78bfa" font-size="12" font-weight="700" letter-spacing="1">HERMES AGENT RUNTIME</text>
+
+        <!-- Connections are drawn before component boxes so boxes mask arrow ends. -->
+        <line x1="370" y1="225" x2="478" y2="225" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrowCyan)"/>
+        <text x="424" y="202" fill="#cbd5e1" font-size="10" text-anchor="middle">POST</text>
+        <text x="424" y="216" fill="#cbd5e1" font-size="10" text-anchor="middle">/api/chat/start</text>
+
+        <line x1="700" y1="280" x2="700" y2="328" stroke="#34d399" stroke-width="2" marker-end="url(#arrowEmerald)"/>
+
+        <line x1="920" y1="225" x2="1038" y2="225" stroke="#34d399" stroke-width="2" marker-end="url(#arrowEmerald)"/>
+        <text x="979" y="202" fill="#cbd5e1" font-size="10" text-anchor="middle">stream_id</text>
+        <text x="979" y="216" fill="#cbd5e1" font-size="10" text-anchor="middle">run</text>
+
+        <path d="M 1235 570 L 1235 610 L 922 610" fill="none" stroke="#fb923c" stroke-width="2" marker-end="url(#arrowOrange)"/>
+        <text x="1080" y="594" fill="#fb923c" font-size="11" text-anchor="middle">SSE events</text>
+
+        <path d="M 478 610 L 370 610 L 370 580" fill="none" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrowCyan)"/>
+        <text x="425" y="594" fill="#22d3ee" font-size="11" text-anchor="middle">EventSource</text>
+
+        <path d="M 585 330 L 585 310 L 1235 310 L 1235 340" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="5,5" marker-end="url(#arrowViolet)"/>
+        <text x="910" y="296" fill="#a78bfa" font-size="11" text-anchor="middle">save / restore</text>
+
+        <!-- Browser components -->
+        <rect x="70" y="150" width="300" height="150" rx="8" fill="#0f172a"/>
+        <rect x="70" y="150" width="300" height="150" rx="8" fill="rgba(8,51,68,.55)" stroke="#22d3ee" stroke-width="1.5"/>
+        <text x="220" y="180" fill="#f8fafc" font-size="15" font-weight="700" text-anchor="middle">Browser UI</text>
+        <text x="220" y="204" fill="#94a3b8" font-size="12" text-anchor="middle">static/index.html</text>
+        <text x="220" y="224" fill="#94a3b8" font-size="12" text-anchor="middle">vanilla JS · deferred scripts</text>
+        <text x="220" y="250" fill="#22d3ee" font-size="11" text-anchor="middle">sessions · chat · workspace panels</text>
+        <text x="220" y="274" fill="#64748b" font-size="11" text-anchor="middle">no framework or bundler</text>
+
+        <rect x="70" y="350" width="300" height="230" rx="8" fill="#0f172a"/>
+        <rect x="70" y="350" width="300" height="230" rx="8" fill="rgba(8,51,68,.55)" stroke="#22d3ee" stroke-width="1.5"/>
+        <text x="220" y="380" fill="#f8fafc" font-size="15" font-weight="700" text-anchor="middle">Frontend state + rendering</text>
+        <text x="220" y="405" fill="#94a3b8" font-size="12" text-anchor="middle">sessions.js · messages.js</text>
+        <text x="220" y="425" fill="#94a3b8" font-size="12" text-anchor="middle">ui.js · commands.js</text>
+        <text x="220" y="455" fill="#a78bfa" font-size="12" text-anchor="middle">S.messages · live DOM</text>
+        <text x="220" y="480" fill="#a78bfa" font-size="12" text-anchor="middle">window._steerPending</text>
+        <text x="220" y="510" fill="#64748b" font-size="11" text-anchor="middle">bounded transcript window</text>
+        <text x="220" y="532" fill="#64748b" font-size="11" text-anchor="middle">velocity-based scroll chase</text>
+        <text x="220" y="558" fill="#22d3ee" font-size="11" text-anchor="middle">ephemeral projection layer</text>
+
+        <!-- Server components -->
+        <rect x="480" y="150" width="440" height="130" rx="8" fill="#0f172a"/>
+        <rect x="480" y="150" width="440" height="130" rx="8" fill="rgba(6,78,59,.55)" stroke="#34d399" stroke-width="1.5"/>
+        <text x="700" y="180" fill="#f8fafc" font-size="15" font-weight="700" text-anchor="middle">HTTP + routing</text>
+        <text x="700" y="204" fill="#94a3b8" font-size="12" text-anchor="middle">server.py · ThreadingHTTPServer</text>
+        <text x="700" y="224" fill="#94a3b8" font-size="12" text-anchor="middle">api/routes.py · flat dispatcher</text>
+        <text x="700" y="250" fill="#34d399" font-size="11" text-anchor="middle">auth · profiles · workspace/model context</text>
+
+        <rect x="480" y="330" width="210" height="180" rx="8" fill="#0f172a"/>
+        <rect x="480" y="330" width="210" height="180" rx="8" fill="rgba(76,29,149,.55)" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="585" y="360" fill="#f8fafc" font-size="14" font-weight="700" text-anchor="middle">Durable sessions</text>
+        <text x="585" y="384" fill="#94a3b8" font-size="11" text-anchor="middle">api/models.py</text>
+        <text x="585" y="408" fill="#94a3b8" font-size="11" text-anchor="middle">JSON files</text>
+        <text x="585" y="432" fill="#94a3b8" font-size="11" text-anchor="middle">~/.hermes/webui/</text>
+        <text x="585" y="452" fill="#94a3b8" font-size="11" text-anchor="middle">sessions/</text>
+        <text x="585" y="482" fill="#a78bfa" font-size="11" text-anchor="middle">session.messages</text>
+        <text x="585" y="500" fill="#64748b" font-size="10" text-anchor="middle">state.db bridge</text>
+
+        <rect x="720" y="330" width="200" height="180" rx="8" fill="#0f172a"/>
+        <rect x="720" y="330" width="200" height="180" rx="8" fill="rgba(6,78,59,.55)" stroke="#34d399" stroke-width="1.5"/>
+        <text x="820" y="360" fill="#f8fafc" font-size="14" font-weight="700" text-anchor="middle">Workspace + profiles</text>
+        <text x="820" y="384" fill="#94a3b8" font-size="11" text-anchor="middle">api/workspace.py</text>
+        <text x="820" y="408" fill="#94a3b8" font-size="11" text-anchor="middle">files · terminals · git</text>
+        <text x="820" y="432" fill="#94a3b8" font-size="11" text-anchor="middle">providers · models</text>
+        <text x="820" y="470" fill="#34d399" font-size="11" text-anchor="middle">profile-scoped</text>
+        <text x="820" y="492" fill="#64748b" font-size="10" text-anchor="middle">auth + CSRF</text>
+
+        <rect x="480" y="550" width="440" height="110" rx="8" fill="#0f172a"/>
+        <rect x="480" y="550" width="440" height="110" rx="8" fill="rgba(251,146,60,.35)" stroke="#fb923c" stroke-width="1.5"/>
+        <text x="700" y="580" fill="#f8fafc" font-size="15" font-weight="700" text-anchor="middle">SSE transport + replay</text>
+        <text x="700" y="604" fill="#94a3b8" font-size="12" text-anchor="middle">/api/chat/stream · run journal</text>
+        <text x="700" y="626" fill="#94a3b8" font-size="12" text-anchor="middle">session streams · keepalive · resume cursor</text>
+        <text x="700" y="648" fill="#fb923c" font-size="11" text-anchor="middle">transport is not durable storage</text>
+
+        <!-- Runtime components -->
+        <rect x="1040" y="150" width="390" height="190" rx="8" fill="#0f172a"/>
+        <rect x="1040" y="150" width="390" height="190" rx="8" fill="rgba(76,29,149,.55)" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="1235" y="180" fill="#f8fafc" font-size="15" font-weight="700" text-anchor="middle">Streaming worker</text>
+        <text x="1235" y="204" fill="#94a3b8" font-size="12" text-anchor="middle">api/streaming.py</text>
+        <text x="1235" y="224" fill="#94a3b8" font-size="12" text-anchor="middle">background thread · stream_id</text>
+        <text x="1235" y="254" fill="#a78bfa" font-size="12" text-anchor="middle">agent.run_conversation(...)</text>
+        <text x="1235" y="278" fill="#64748b" font-size="11" text-anchor="middle">local agent or gateway adapter</text>
+        <text x="1235" y="310" fill="#a78bfa" font-size="11" text-anchor="middle">callbacks → per-stream queues</text>
+
+        <rect x="1040" y="390" width="390" height="180" rx="8" fill="#0f172a"/>
+        <rect x="1040" y="390" width="390" height="180" rx="8" fill="rgba(76,29,149,.55)" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="1235" y="420" fill="#f8fafc" font-size="15" font-weight="700" text-anchor="middle">Agent callbacks</text>
+        <text x="1235" y="444" fill="#94a3b8" font-size="12" text-anchor="middle">tokens · reasoning · tools</text>
+        <text x="1235" y="464" fill="#94a3b8" font-size="12" text-anchor="middle">steers · approvals · clarifications</text>
+        <text x="1235" y="498" fill="#a78bfa" font-size="12" text-anchor="middle">steer_delivered / leftovers</text>
+        <text x="1235" y="522" fill="#64748b" font-size="11" text-anchor="middle">done · cancel · error settlement</text>
+        <text x="1235" y="548" fill="#64748b" font-size="11" text-anchor="middle">durable session finalization</text>
+
+        <!-- Durable versus ephemeral strip -->
+        <rect x="40" y="730" width="700" height="110" rx="10" fill="#0f172a"/>
+        <rect x="40" y="730" width="700" height="110" rx="10" fill="rgba(76,29,149,.45)" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="60" y="758" fill="#a78bfa" font-size="12" font-weight="700" letter-spacing="1">DURABLE TRUTH</text>
+        <text x="60" y="784" fill="#f8fafc" font-size="12">server session.messages + metadata + steer history</text>
+        <text x="60" y="808" fill="#94a3b8" font-size="12">JSON persistence · atomic saves · bounded loads</text>
+        <text x="60" y="828" fill="#64748b" font-size="11">canonical state used to settle and restore the UI</text>
+
+        <rect x="780" y="730" width="680" height="110" rx="10" fill="#0f172a"/>
+        <rect x="780" y="730" width="680" height="110" rx="10" fill="rgba(8,51,68,.45)" stroke="#22d3ee" stroke-width="1.5"/>
+        <text x="800" y="758" fill="#22d3ee" font-size="12" font-weight="700" letter-spacing="1">EPHEMERAL PROJECTIONS</text>
+        <text x="800" y="784" fill="#f8fafc" font-size="12">SSE events · live DOM · pending steers · scroll state</text>
+        <text x="800" y="808" fill="#94a3b8" font-size="12">reconciled into the durable session at settlement</text>
+        <text x="800" y="828" fill="#64748b" font-size="11">a frontend row is not durable merely because it is visible</text>
+
+        <text x="40" y="872" fill="#64748b" font-size="11">Source of truth: api/models.py + api/streaming.py + static/messages.js + static/ui.js</text>
+        <text x="1460" y="872" fill="#64748b" font-size="11" text-anchor="end">Hermes WebUI · one-page architecture</text>
+      </svg>
