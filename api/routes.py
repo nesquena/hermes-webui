@@ -22356,42 +22356,47 @@ def handle_post(handler, parsed) -> bool:
                 s = None
             if s is None:
                 return bad(handler, "Session not found", 404)
-            # Remove every matching steer row from the transcript.
-            # Greptile P2 (#28): pass the ORIGINAL content to _norm_steer
-            # (which extracts text parts) — str() on a text-part list
-            # compares against its Python repr and never matches, so the
-            # delete reports success while removing nothing.
-            # Id-first: remove the row stamped with this steer_id, if any.
-            # Text fallback: remove only the MOST RECENT matching steer row.
+            # Select the row to remove. An explicit steer_id is authoritative:
+            # text fallback may select only an unsaved row without an ID, never
+            # an older completed row carrying a different ID.
+            ds = list(getattr(s, "deleted_steers", None) or [])
+            _dual_key = f"{body['session_id']}:{steer_id}" if steer_id else None
+            # A repeated request is idempotent; do not select the next older
+            # duplicate after the first request already recorded the deletion.
+            already_deleted = bool(
+                (_dual_key and _dual_key in ds)
+                or (normalized and normalized in ds)
+            )
             _last_match_idx = None
-            if steer_id:
-                for _i, _m in enumerate(s.messages or []):
-                    if isinstance(_m, dict) and _m.get('steer_id') == steer_id:
-                        _last_match_idx = _i
-            if _last_match_idx is None and normalized:
-                for _i, _m in enumerate(s.messages or []):
-                    if (
-                        isinstance(_m, dict)
-                        and _m.get("role") == "user"
-                        and (
-                            _m.get("display_kind") == "steer"
-                            or "[OUT-OF-BAND USER MESSAGE" in str(_m.get("content") or "")
-                        )
-                        and _norm_steer(_m.get("content")) == normalized
-                    ):
-                        _last_match_idx = _i
+            if not already_deleted:
+                if steer_id:
+                    for _i, _m in enumerate(s.messages or []):
+                        if isinstance(_m, dict) and _m.get('steer_id') == steer_id:
+                            _last_match_idx = _i
+                if _last_match_idx is None and normalized:
+                    for _i, _m in enumerate(s.messages or []):
+                        if (
+                            isinstance(_m, dict)
+                            and _m.get("role") == "user"
+                            and (
+                                _m.get("display_kind") == "steer"
+                                or "[OUT-OF-BAND USER MESSAGE" in str(_m.get("content") or "")
+                            )
+                            and _norm_steer(_m.get("content")) == normalized
+                            and (not steer_id or not _m.get("steer_id"))
+                        ):
+                            _last_match_idx = _i
             before = len(s.messages or [])
             if _last_match_idx is not None:
                 s.messages = [
                     m for _i, m in enumerate(s.messages or [])
                     if _i != _last_match_idx
                 ]
-            removed = before - len(s.messages)
+            removed = before - len(s.messages or [])
             # Record the deletion so the merge skips it on the next settle —
             # by the dual primary key session_id:steer_id when known,
             # by normalized text otherwise.
-            ds = list(getattr(s, "deleted_steers", None) or [])
-            _key = (f"{body['session_id']}:{steer_id}") if steer_id else normalized
+            _key = _dual_key or normalized
             if _key and _key not in ds:
                 ds.append(_key)
             s.deleted_steers = ds
