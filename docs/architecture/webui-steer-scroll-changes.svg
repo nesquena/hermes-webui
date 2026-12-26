@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="900" viewBox="0 0 1500 900" role="img" aria-labelledby="svgTitle svgDesc">
-  <style>text { font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace; }</style>
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 1500 900" role="img" aria-labelledby="svgTitle svgDesc">
+  <style>svg { width: 100vw; height: auto; min-width: 1500px; display: block; } text { font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace; }</style>
         <title id="svgTitle">Hermes WebUI steer lifecycle and smooth scroll changes</title>
         <desc id="svgDesc">Left panel shows composer pending steers, API acceptance, agent drain boundaries, SSE delivery, browser-only promotion, server settlement saving durable rows, and completion versus cancellation settlement. Right panel shows rebuild triggers, pin and scroll snapshot capture, bounded rendering, reader intent, and the persistent-velocity scroll chase. Bottom panels show session identity, cleanup, and invariants.</desc>
         <defs>

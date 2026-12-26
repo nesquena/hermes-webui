@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="900" viewBox="0 0 1500 900" role="img" aria-labelledby="svgTitle svgDesc">
-  <style>text { font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace; }</style>
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 1500 900" role="img" aria-labelledby="svgTitle svgDesc">
+  <style>svg { width: 100vw; height: auto; min-width: 1500px; display: block; } text { font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace; }</style>
         <title id="svgTitle">Hermes WebUI architecture</title>
         <desc id="svgDesc">Browser frontend connects to the Python WebUI server, durable JSON sessions, workspace and profile services, and the Hermes agent streaming runtime. SSE events are ephemeral projections of durable session state.</desc>
         <defs>
