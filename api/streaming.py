@@ -14872,19 +14872,28 @@ def _install_webui_steer_hooks(agent, put, session_id):
                 except Exception:
                     pass
             if _steer_text:
+                _parts = []
                 try:
                     from agent.interrupt_control import last_drained_steer_parts
-                    for _part_text, _voice in last_drained_steer_parts(agent, _steer_text):
-                        _t = str(_part_text or '').strip()
-                        if _t and not (isinstance(_emitted, set) and _t in _emitted):
-                            # Queue the drained parts; promote exactly ONE
-                            # per drain boundary (Joe, 2026-12-22: steers
-                            # sent at intervals must each get their own
-                            # turn — prompt output between steers, not
-                            # all merged into one prompt).
-                            _queue.append(_t)
+                    _parts = [
+                        str(_part_text or '').strip()
+                        for _part_text, _voice in last_drained_steer_parts(agent, _steer_text)
+                        if str(_part_text or '').strip()
+                    ]
                 except Exception:
-                    logger.debug('[webui] steer_delivered emit failed for session %s', session_id, exc_info=True)
+                    logger.debug('[webui] steer part split failed for session %s', session_id, exc_info=True)
+                if not _parts:
+                    # Stand-ins and older agents may not expose interrupt_control.
+                    # Never drop drained text: emit the joined text as one part.
+                    _parts = [str(_steer_text).strip()]
+                for _t in _parts:
+                    if _t and not (isinstance(_emitted, set) and _t in _emitted):
+                        # Queue the drained parts; promote exactly ONE
+                        # per drain boundary (Joe, 2026-12-22: steers
+                        # sent at intervals must each get their own
+                        # turn — prompt output between steers, not
+                        # all merged into one prompt).
+                        _queue.append(_t)
             if _queue and callable(_emit):
                 try:
                     _t = _queue.pop(0)

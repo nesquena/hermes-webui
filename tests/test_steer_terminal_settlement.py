@@ -81,12 +81,22 @@ def test_cancel_guard_allows_pending_steer_leftover():
     )
 
 
-def test_completion_drains_all_pending_steers_into_stream(worker_scene):
+def test_completion_drains_all_pending_steers_into_stream(worker_scene, monkeypatch):
     """Joe's general rule: on completion, pending steers drain into the
     stream (steer-labeled prompt boxes) — never left in the pending box.
     Two pending steers must both emit steer_delivered at settle, with
-    no pending_steer_leftover events.
-    """
+    no pending_steer_leftover events. Force the splitter unavailable so
+    stand-ins without agent.interrupt_control still deliver the text."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def missing_interrupt_control(name, *args, **kwargs):
+        if name == "agent.interrupt_control":
+            raise ImportError("simulated missing agent.interrupt_control")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", missing_interrupt_control)
     scene = worker_scene
 
     def running():
