@@ -1,10 +1,13 @@
-"""#9756: the STT capability probe must detect OpenAI audio with Agent >= 1.0.4.
+"""#9756: the STT capability probe must match Agent >= v1.0.4 OpenAI policy.
 
 Hermes Agent < v1.0.4 exposed ``_has_openai_audio_backend() -> bool`` on
-``tools.transcription_tools``. Agent v1.0.4+ replaced it with
-``_openai_audio_unavailable_reason() -> Optional[str]`` (returning ``None``
-when usable credentials are present, or an explanation string otherwise),
-and the implementation may reside in ``speech.transcription.transcriber``.
+``tools.transcription_tools`` and allowed cloud API keys during auto-detect.
+Agent v1.0.4+ replaced it with ``_openai_audio_unavailable_reason() -> Optional[str]``
+(returning ``None`` when OpenAI audio credentials are usable, else a reason string),
+``_nous_stt_ready() -> bool`` (passive managed-Nous check), and
+``_explicit_stt_selection(stt_config) -> Optional[str]`` — and changed auto-detect
+so an unset ``stt.provider`` only uses managed Nous STT or a free local backend
+(never auto-selecting paid cloud API keys).
 """
 
 import io
@@ -20,36 +23,36 @@ def _stt_module(
     config=None,
     enabled=True,
     has_openai_sdk=True,
+    has_faster_whisper=False,
+    has_local_command=False,
     has_backend=None,
     unavailable_reason=None,
+    nous_stt_ready=None,
+    explicit_selection=None,
+    env_values=None,
 ):
-    mod = types.ModuleType("tools.transcription_tools")
     cfg = {"provider": "openai"} if config is None else config
+    env_map = env_values or {}
+    mod = types.ModuleType("tools.transcription_tools")
     mod.__dict__.update(
         {
             "_load_stt_config": lambda: cfg,
             "is_stt_enabled": lambda c=None: enabled,
-            "_HAS_FASTER_WHISPER": False,
+            "_HAS_FASTER_WHISPER": has_faster_whisper,
             "_HAS_OPENAI": has_openai_sdk,
             "_HAS_MISTRAL": False,
-            "_has_local_command": lambda: False,
-            "get_env_value": lambda name: "",
+            "_has_local_command": lambda: has_local_command,
+            "get_env_value": lambda name: env_map.get(name, ""),
         }
     )
     if has_backend is not None:
         mod.__dict__["_has_openai_audio_backend"] = has_backend
     if unavailable_reason is not None:
         mod.__dict__["_openai_audio_unavailable_reason"] = unavailable_reason
-    return mod
-
-
-def _transcriber_module(monkeypatch, *, unavailable_reason=None, has_backend=None):
-    mod = types.ModuleType("speech.transcription.transcriber")
-    if unavailable_reason is not None:
-        mod.__dict__["_openai_audio_unavailable_reason"] = unavailable_reason
-    if has_backend is not None:
-        mod.__dict__["_has_openai_audio_backend"] = has_backend
-    monkeypatch.setitem(sys.modules, "speech.transcription.transcriber", mod)
+    if nous_stt_ready is not None:
+        mod.__dict__["_nous_stt_ready"] = nous_stt_ready
+    if explicit_selection is not None:
+        mod.__dict__["_explicit_stt_selection"] = explicit_selection
     return mod
 
 
@@ -73,73 +76,172 @@ class _FakeHandler:
         return json.loads(self.wfile.getvalue().decode("utf-8"))
 
 
-def test_agent_v104_unavailable_reason_none_reports_openai_available(monkeypatch):
-    monkeypatch.setitem(sys.modules, "speech.transcription.transcriber", None)
-    stt = _stt_module(unavailable_reason=lambda: None)
-    assert _stt_provider_capability_from_module(stt) == (True, "openai")
+# --- Regression tests: PASS on frozen master, FAIL on pre-fix PR #9757, PASS after fix ---
 
 
-def test_agent_v104_autodetect_selects_openai_when_reason_is_none(monkeypatch):
-    monkeypatch.setitem(sys.modules, "speech.transcription.transcriber", None)
+def test_agent_v104_autodetect_does_not_select_openai_from_unavailable_reason_alone():
+    """Unset stt.provider must never auto-select OpenAI via _openai_audio_unavailable_reason.
+
+    Agent >= v1.0.4's _get_provider({}) only auto-selects managed Nous STT
+    (_nous_stt_ready()) or a free local backend. Calling _openai_audio_unavailable_reason()
+    during auto-detect violates that policy and reports OpenAI as available when the
+    Agent itself resolves 'none'.
+    """
+    called = []
+
+    def reason():
+        called.append(True)
+        return None
+
+    stt = _stt_module(
+        config={},
+        unavailable_reason=reason,
+        nous_stt_ready=lambda: False,
+    )
+    assert _stt_provider_capability_from_module(stt) == (False, "none")
+    assert called == []
+
+
+def test_agent_v104_autodetect_without_nous_helper_stays_unavailable():
+    """Even if _nous_stt_ready is absent on a v1.0.4+ stub, unset provider stays unavailable."""
     stt = _stt_module(config={}, unavailable_reason=lambda: None)
+    assert _stt_provider_capability_from_module(stt) == (False, "none")
+
+
+def test_agent_v104_autodetect_does_not_select_other_cloud_keys_when_unset():
+    """Auto-detect on Agent >= v1.0.4 must not bill GROQ_API_KEY when stt.provider is unset."""
+    stt = _stt_module(
+        config={},
+        unavailable_reason=lambda: "not configured",
+        nous_stt_ready=lambda: False,
+        env_values={"GROQ_API_KEY": "gsk_test_key"},
+    )
+    assert _stt_provider_capability_from_module(stt) == (False, "none")
+
+
+# --- Intended-repair tests: FAIL on frozen master, PASS after fix ---
+
+
+def test_agent_v104_explicit_openai_unavailable_reason_none_reports_available():
+    stt = _stt_module(
+        config={"provider": "openai"},
+        unavailable_reason=lambda: None,
+        nous_stt_ready=lambda: False,
+    )
     assert _stt_provider_capability_from_module(stt) == (True, "openai")
 
 
-def test_agent_v104_unavailable_reason_string_reports_unavailable(monkeypatch):
-    monkeypatch.setitem(sys.modules, "speech.transcription.transcriber", None)
-    stt = _stt_module(unavailable_reason=lambda: "No OpenAI API key configured")
+def test_agent_v104_explicit_nous_normalizes_to_openai():
+    stt = _stt_module(
+        config={"provider": "nous"},
+        unavailable_reason=lambda: None,
+        explicit_selection=lambda cfg: "openai" if str(cfg.get("provider", "")).lower() == "nous" else cfg.get("provider"),
+    )
+    assert _stt_provider_capability_from_module(stt) == (True, "openai")
+
+    stt_unavail = _stt_module(
+        config={"provider": "nous"},
+        unavailable_reason=lambda: "Nous Tool Gateway unavailable",
+    )
+    assert _stt_provider_capability_from_module(stt_unavail) == (False, "openai")
+
+
+def test_agent_v104_autodetect_selects_openai_only_when_nous_stt_ready():
+    stt_ready = _stt_module(
+        config={},
+        unavailable_reason=lambda: "should not be consulted during auto-detect",
+        nous_stt_ready=lambda: True,
+    )
+    assert _stt_provider_capability_from_module(stt_ready) == (True, "openai")
+
+    # Default-seeded {"provider": "local"} where _explicit_stt_selection returns None
+    # follows the same managed-Nous-then-local auto-detect policy as Agent _get_provider().
+    stt_default_local = _stt_module(
+        config={"provider": "local"},
+        unavailable_reason=lambda: "should not be consulted",
+        nous_stt_ready=lambda: True,
+        explicit_selection=lambda cfg: None,
+    )
+    assert _stt_provider_capability_from_module(stt_default_local) == (True, "openai")
+
+
+def test_agent_v104_autodetect_falls_back_to_local_when_nous_not_ready():
+    stt_local = _stt_module(
+        config={},
+        has_faster_whisper=True,
+        unavailable_reason=lambda: None,
+        nous_stt_ready=lambda: False,
+    )
+    assert _stt_provider_capability_from_module(stt_local) == (True, "local")
+
+
+def test_agent_v104_explicit_openai_unavailable_reason_string_reports_unavailable():
+    stt = _stt_module(
+        config={"provider": "openai"},
+        unavailable_reason=lambda: "No OpenAI API key configured",
+    )
     assert _stt_provider_capability_from_module(stt) == (False, "openai")
 
-    stt_auto = _stt_module(config={}, unavailable_reason=lambda: "No OpenAI API key configured")
-    assert _stt_provider_capability_from_module(stt_auto) == (False, "none")
 
-
-def test_agent_v104_unavailable_reason_exception_reports_unavailable(monkeypatch):
-    monkeypatch.setitem(sys.modules, "speech.transcription.transcriber", None)
-
+def test_agent_v104_unavailable_reason_exception_reports_unavailable():
     def boom():
         raise RuntimeError("credential store unavailable")
 
-    stt = _stt_module(unavailable_reason=boom)
+    stt = _stt_module(config={"provider": "openai"}, unavailable_reason=boom)
     assert _stt_provider_capability_from_module(stt) == (False, "openai")
 
 
-def test_agent_v104_requires_openai_sdk_and_enabled_flag(monkeypatch):
-    monkeypatch.setitem(sys.modules, "speech.transcription.transcriber", None)
-    stt_no_sdk = _stt_module(has_openai_sdk=False, unavailable_reason=lambda: None)
+def test_agent_v104_requires_openai_sdk_and_enabled_flag():
+    stt_no_sdk = _stt_module(
+        config={"provider": "openai"},
+        has_openai_sdk=False,
+        unavailable_reason=lambda: None,
+    )
     assert _stt_provider_capability_from_module(stt_no_sdk) == (False, "openai")
 
-    stt_disabled = _stt_module(enabled=False, unavailable_reason=lambda: None)
+    stt_no_sdk_nous = _stt_module(
+        config={},
+        has_openai_sdk=False,
+        nous_stt_ready=lambda: True,
+    )
+    assert _stt_provider_capability_from_module(stt_no_sdk_nous) == (False, "none")
+
+    stt_disabled = _stt_module(
+        config={"provider": "openai"},
+        enabled=False,
+        unavailable_reason=lambda: None,
+    )
     assert _stt_provider_capability_from_module(stt_disabled) == (False, "none")
 
 
-def test_split_speech_transcriber_layout_fallback(monkeypatch):
-    _transcriber_module(monkeypatch, unavailable_reason=lambda: None)
-    stt = _stt_module()
-    assert _stt_provider_capability_from_module(stt) == (True, "openai")
-
-    _transcriber_module(monkeypatch, unavailable_reason=lambda: "missing credentials")
-    assert _stt_provider_capability_from_module(stt) == (False, "openai")
-
-
-def test_legacy_has_openai_audio_backend_still_decides(monkeypatch):
-    _transcriber_module(monkeypatch, unavailable_reason=lambda: None)
-    stt_false = _stt_module(has_backend=lambda: False)
+def test_legacy_has_openai_audio_backend_preserves_explicit_and_autodetect():
+    """Pre-v1.0.4 Agents with _has_openai_audio_backend keep existing behavior."""
+    stt_false = _stt_module(config={"provider": "openai"}, has_backend=lambda: False)
     assert _stt_provider_capability_from_module(stt_false) == (False, "openai")
 
-    stt_true = _stt_module(has_backend=lambda: True)
+    stt_true = _stt_module(config={"provider": "openai"}, has_backend=lambda: True)
     assert _stt_provider_capability_from_module(stt_true) == (True, "openai")
 
+    stt_legacy_auto = _stt_module(config={}, has_backend=lambda: True)
+    assert _stt_provider_capability_from_module(stt_legacy_auto) == (True, "openai")
 
-def test_missing_both_helpers_in_all_layouts_reports_unavailable(monkeypatch):
-    monkeypatch.setitem(sys.modules, "speech.transcription.transcriber", None)
-    stt = _stt_module()
+
+def test_missing_both_helpers_does_not_leak_installed_transcriber(monkeypatch):
+    """A stub lacking both OpenAI helpers must stay unavailable even if speech.transcription.transcriber is loaded."""
+    fake_installed = types.ModuleType("speech.transcription.transcriber")
+    fake_installed.__dict__["_openai_audio_unavailable_reason"] = lambda: None
+    monkeypatch.setitem(sys.modules, "speech.transcription.transcriber", fake_installed)
+
+    stt = _stt_module(config={"provider": "openai"})
     assert _stt_provider_capability_from_module(stt) == (False, "openai")
 
 
 def test_handle_transcribe_capability_endpoint_with_agent_v104(monkeypatch):
-    monkeypatch.setitem(sys.modules, "speech.transcription.transcriber", None)
-    fake_mod = _stt_module(unavailable_reason=lambda: None)
+    fake_mod = _stt_module(
+        config={"provider": "openai"},
+        unavailable_reason=lambda: None,
+        nous_stt_ready=lambda: False,
+    )
     tools_pkg = sys.modules.get("tools")
     if tools_pkg is None:
         tools_pkg = types.ModuleType("tools")
