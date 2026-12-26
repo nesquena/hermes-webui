@@ -905,6 +905,71 @@ def test_production_catalog_preserves_vendor_qualified_fallback(
 
 @pytest.mark.skipif(NODE is None, reason="node not on PATH")
 @pytest.mark.parametrize("live", [False, True], ids=["static", "live"])
+@pytest.mark.parametrize("primary_provider", ["relay", "custom:relay"])
+@pytest.mark.parametrize("fallback_providers,expected", [
+    ([], {"fixture-primary": "Primary"}),
+    ([("relay", "fixture-primary")], {"fixture-primary": "Primary"}),
+    ([("custom:relay", "fixture-primary")], {"fixture-primary": "Primary"}),
+    (
+        [("relay", "fixture-primary"), ("relay", "fixture-other")],
+        {"fixture-primary": "Primary", "fixture-other": "Fallback 2"},
+    ),
+    (
+        [("custom:relay", "fixture-primary"), ("custom:relay", "fixture-other")],
+        {"fixture-primary": "Primary", "fixture-other": "Fallback 2"},
+    ),
+], ids=["no-fallback", "legacy", "canonical", "legacy-then-other", "canonical-then-other"])
+def test_production_catalog_keeps_primary_role_over_duplicate_fallback(
+    monkeypatch, tmp_path, live, primary_provider, fallback_providers, expected,
+):
+    # The 18 November gate: resolving a legacy fallback name to custom:relay
+    # makes its badge keys collide with the primary's, and the later entry won.
+    import api.providers
+
+    monkeypatch.setattr(api.providers, "_provider_has_key", lambda *_args, **_kwargs: False)
+    primary = {"provider": primary_provider, "default": "fixture-primary"}
+    custom = {**RELAY, "models": ["fixture-primary", "fixture-other"]}
+    fallback = [{"provider": p, "model": m} for p, m in fallback_providers]
+    if live:
+        result = _live_models(
+            monkeypatch, tmp_path, custom_providers=[custom],
+            fallback_providers=fallback,
+            served={"relay.example": custom["models"]}, model=primary,
+        )
+    else:
+        monkeypatch.setattr(config, "cfg", {
+            "model": primary, "custom_providers": [custom],
+            "fallback_providers": fallback, "providers": {},
+        })
+        monkeypatch.setattr(config, "_get_auth_store_path", lambda: tmp_path / "auth.json")
+        result = config._static_models_catalog_without_live_probes()
+    badges = result["configured_model_badges"]
+    labels = {
+        row.removeprefix("@custom:relay:"): badges[row]["label"]
+        for row in _option_ids(_group(result, "custom:relay"))
+        if row in badges
+    }
+    assert labels == expected
+    assert {b["provider"] for b in badges.values()} == {"custom:relay"}
+    picker = _render_picker(tmp_path, result["groups"], badges)
+    choices = [row.removeprefix("@custom:relay:") for row, _clicks in _relay_choices(picker)]
+    assert sorted(choices) == sorted(expected), picker
+
+
+def test_duplicate_model_on_another_provider_keeps_its_own_fallback_badge():
+    # Primary precedence is scoped to one provider route: the same model id on
+    # a different provider is still that provider's fallback.
+    badges: dict = {}
+    primary = {"role": "primary", "label": "Primary", "provider": "custom:relay"}
+    other = {"role": "fallback", "label": "Fallback 1", "provider": "custom:magpie"}
+    config._publish_configured_badge(badges, "@custom:relay:m", primary)
+    config._publish_configured_badge(badges, "@custom:magpie:m", other)
+    config._publish_configured_badge(badges, "@custom:relay:m", {**other, "provider": "custom:relay"})
+    assert badges == {"@custom:relay:m": primary, "@custom:magpie:m": other}
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.parametrize("live", [False, True], ids=["static", "live"])
 @pytest.mark.parametrize("active", [False, True], ids=["inactive-provider", "active-provider"])
 @pytest.mark.parametrize("provider", ["relay", "custom:relay"])
 @pytest.mark.parametrize("target", ["anthropic/claude-sonnet-4", "claude-sonnet-4"], ids=["reverse", "exact"])

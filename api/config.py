@@ -8516,6 +8516,29 @@ def _configured_badge_provider_match(
     return None
 
 
+def _publish_configured_badge(
+    badges: dict[str, dict[str, str]],
+    key: str,
+    payload: dict[str, str],
+) -> None:
+    """Set the badge for *key* unless that provider's Primary already owns it.
+
+    Entries are published primary first. A fallback that resolves onto the
+    primary's own provider/model route (``relay`` and ``custom:relay`` name the
+    same group) is redundant, so it must not relabel the primary's row. A key
+    held by another provider's primary is not the same route and is unaffected.
+    """
+    current = badges.get(key)
+    if (
+        payload["role"] != "primary"
+        and current is not None
+        and current["role"] == "primary"
+        and current["provider"] == payload["provider"]
+    ):
+        return
+    badges[key] = payload
+
+
 def _configured_model_badges_from_static_catalog(
     groups: list[dict],
     *,
@@ -8630,9 +8653,9 @@ def _configured_model_badges_from_static_catalog(
             candidate_provider = option_provider_lookup.get(candidate)
             if candidate_provider and candidate_provider != provider:
                 continue
-            badges[candidate] = badge_payload
+            _publish_configured_badge(badges, candidate, badge_payload)
         if match_id:
-            badges[match_id] = badge_payload
+            _publish_configured_badge(badges, match_id, badge_payload)
 
     return badges
 
@@ -11207,9 +11230,9 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                     candidate_provider = option_provider_lookup.get(candidate)
                     if candidate_provider and candidate_provider != provider:
                         continue
-                    badges[candidate] = badge_payload
+                    _publish_configured_badge(badges, candidate, badge_payload)
                 if match_id:
-                    badges[match_id] = badge_payload
+                    _publish_configured_badge(badges, match_id, badge_payload)
             return badges
 
         # 1. Read config.yaml model section

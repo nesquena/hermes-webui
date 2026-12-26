@@ -69,6 +69,7 @@ def _build_badges(active_provider, default_model, groups, fallback_providers=Non
         "_configured_badge_option_ids": config._configured_badge_option_ids,
         "_configured_badge_provider_options": config._configured_badge_provider_options,
         "_configured_badge_provider_match": config._configured_badge_provider_match,
+        "_publish_configured_badge": config._publish_configured_badge,
     }
     # The live source uses a different `_norm_model_id` than the test's
     # inline; either is fine because the badge key is the **raw** candidate,

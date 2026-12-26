@@ -51,5 +51,6 @@ The configured-badge lookup and the Configured section key share one identity: w
 The configured-row dedup (`_isEquivalentConfiguredModelEntry`) keeps its own, narrower rules, so the lookup can show a configured badge on a row that the dedup does not treat as the configured ID (for example a typed `openrouter/<vendor>/<model>`). The native configured ID is then synthesized as well, and the Configured section collapses the two:
 
 - One configured entry is one Configured row. Rows showing the same entry (the badge's own provider, role and label) share a slot, so a providerless badge is one row too.
+- A fallback entry that resolves to the primary's own provider and model, under either the legacy or the `custom:` provider name, keeps the Primary role instead of relabelling that row as a fallback.
 - A row that sends the configured ID itself wins the slot over one that sends `provider/<model>` (a row is sent as its value less only `@provider:`). Otherwise plain IDs win over provider-qualified ones, then the shorter spelling.
 - A hidden overflow row leaves the "Show all" count only when a Configured row sends the same ID, so a `provider/<model>` twin stays reachable.

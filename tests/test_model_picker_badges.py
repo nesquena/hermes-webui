@@ -80,6 +80,7 @@ def test_duplicate_slash_id_primary_badge_sticks_to_matching_provider_only():
         "_configured_badge_option_ids": config._configured_badge_option_ids,
         "_configured_badge_provider_options": config._configured_badge_provider_options,
         "_configured_badge_provider_match": config._configured_badge_provider_match,
+        "_publish_configured_badge": config._publish_configured_badge,
     }
     exec(
         "def _norm_model_id(model_id):\n"
