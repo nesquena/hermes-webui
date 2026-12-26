@@ -510,6 +510,31 @@ def test_leftover_restore_respects_tombstone():
     )
 
 
+def test_drain_respects_deleted_steer_tombstone():
+    msgs = (REPO / "static" / "messages.js").read_text(encoding="utf-8")
+    start = msgs.index("source.addEventListener('steer_delivered'")
+    end = msgs.index("source.addEventListener('compressing'", start)
+    drain = msgs[start:end]
+    assert "_steerIsDeleted(sid,txt)" in drain, "drain must honor deletion before appending"
+    assert drain.index("_steerIsDeleted(sid,txt)") < drain.index("S.messages.push"), (
+        "the deletion guard must run before the direct stream-row append"
+    )
+
+    production = function_body(CMDS_JS, "_steerIsDeleted")
+    script = r"""
+const _steerDeletedTombstones = new Map([['sess-1|steer 1', 1]]);
+function _stripSteerOobWrapper(text) { return String(text || ''); }
+""" + production + r"""
+console.log(JSON.stringify({
+  deleted: _steerIsDeleted('sess-1', 'Steer 1'),
+  otherSession: _steerIsDeleted('sess-2', 'Steer 1')
+}));
+"""
+    m = _run_node(script)
+    assert m["deleted"] is True, m
+    assert m["otherSession"] is False, m
+
+
 def test_heartbeat_timer_stopped_on_all_exits():
     """The 1s Processing Prompt tick must end on every exit — cancel,
     stream_end, and dispose (non-reconnect), not just done/error."""

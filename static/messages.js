@@ -8138,6 +8138,7 @@ function _snapToTailIfPinned(snapshot){
         const sid=d.session_id||activeSid;
         const txt=String(d.text||'').trim();
         if(!txt||sid!==activeSid) return;
+        if(typeof _steerIsDeleted==='function'&&_steerIsDeleted(sid,txt)) return;
         const _phase=d.phase||'drain';
         if(_phase==='acceptance'){
           // Joe's steer choreography (2026-12-21): a steer sits in the composer's

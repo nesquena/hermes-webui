@@ -1988,6 +1988,11 @@ function _setupSteerResponseWatch(){
   });
   mo.observe(document.body,{childList:true,subtree:true});
 }
+function _steerIsDeleted(sessionId,text){
+  const cleaned=_stripSteerOobWrapper(text);
+  const key=String(cleaned||'').trim().toLowerCase().replace(/\s+/g,' ').slice(0,500);
+  return _steerDeletedTombstones.has((sessionId||'')+'|'+key);
+}
 function _showSteerIndicator(text,opts){
   const cleaned=_stripSteerOobWrapper(text);
   const key=String(cleaned||'').trim().toLowerCase();
