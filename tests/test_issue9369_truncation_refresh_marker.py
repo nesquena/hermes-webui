@@ -1100,3 +1100,26 @@ def test_second_cut_after_refresh_with_webui_tail_advances_frontier(
 
     result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
     assert _contents(result.messages) == ["first", "reply first"], _contents(result.messages)
+
+
+def test_public_share_snapshot_respects_truncation_frontier(tmp_path, monkeypatch):
+    """A cleared claimed copy must not snapshot removed origin rows."""
+    sid = "claimed-share-truncated-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    origin_rows = [
+        _state_db_row(1, "user", "removed first", 1.0),
+        _state_db_row(2, "assistant", "removed reply", 2.0),
+        _state_db_row(3, "user", "new", 3.0),
+        _state_db_row(4, "assistant", "new reply", 4.0),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+    session.messages = []
+    session.truncation_state_db_row_frontier = 2
+    session.truncation_state_db_row_count = 2
+
+    snapshot = routes._share_snapshot_messages_for_session(session)
+
+    assert _contents(snapshot) == ["new", "new reply"]
+    assert session.messages == []
+    assert session.truncation_state_db_row_frontier == 2
+    assert session.truncation_state_db_row_count == 2
