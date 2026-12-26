@@ -312,6 +312,12 @@ def _run_commands_js(script_body: str) -> dict:
             throw new Error('unexpected api path: ' + path);
           }}
         }};
+        // commands.js exports steer state onto `window` at top level (the browser
+        // always has one; a bare vm realm does not). Give the sandbox a window so
+        // the whole file evaluates like it does in the page. The steer delete-filter
+        // IIFE also touches document when renderMessages isn't on window yet.
+        ctx.window=ctx;
+        if(!ctx.document) ctx.document={{ addEventListener(){{}}, getElementById(){{ return null; }}, hidden: false }};
         vm.createContext(ctx);
         vm.runInContext({json.dumps(COMMANDS_JS)}, ctx);
         (async () => {{
@@ -506,6 +512,12 @@ def test_skill_autocomplete_waits_for_bundle_metadata_before_showing_colliding_k
             throw new Error('unexpected api path: ' + path);
           }}
         }};
+        // commands.js exports steer state onto `window` at top level (the browser
+        // always has one; a bare vm realm does not). Give the sandbox a window so
+        // the whole file evaluates like it does in the page. The steer delete-filter
+        // IIFE also touches document when renderMessages isn't on window yet.
+        ctx.window=ctx;
+        if(!ctx.document) ctx.document={{ addEventListener(){{}}, getElementById(){{ return null; }}, hidden: false }};
         vm.createContext(ctx);
         vm.runInContext({json.dumps(COMMANDS_JS)}, ctx);
         (async () => {{
@@ -569,6 +581,12 @@ def test_bundle_collisions_stay_hidden_until_agent_metadata_is_ready():
             throw new Error('unexpected api path: ' + path);
           }}
         }};
+        // commands.js exports steer state onto `window` at top level (the browser
+        // always has one; a bare vm realm does not). Give the sandbox a window so
+        // the whole file evaluates like it does in the page. The steer delete-filter
+        // IIFE also touches document when renderMessages isn't on window yet.
+        ctx.window=ctx;
+        if(!ctx.document) ctx.document={{ addEventListener(){{}}, getElementById(){{ return null; }}, hidden: false }};
         vm.createContext(ctx);
         vm.runInContext({json.dumps(COMMANDS_JS)}, ctx);
         (async () => {{
@@ -941,6 +959,12 @@ def _run_production_autocomplete_js(commands_payload: list[dict], script_body: s
             throw new Error('unexpected api path: ' + path);
           }}
         }};
+        // commands.js exports steer state onto `window` at top level (the browser
+        // always has one; a bare vm realm does not). Give the sandbox a window so
+        // the whole file evaluates like it does in the page. The steer delete-filter
+        // IIFE also touches document when renderMessages isn't on window yet.
+        ctx.window=ctx;
+        if(!ctx.document) ctx.document={{ addEventListener(){{}}, getElementById(){{ return null; }}, hidden: false }};
         vm.createContext(ctx);
         vm.runInContext({json.dumps(COMMANDS_JS)}, ctx);
         (async () => {{
@@ -1063,6 +1087,12 @@ def _run_busy_intercept_js(script_body: str) -> dict:
           _trySteer: async () => {{ calls.push('steer'); }},
           queueSessionMessage: () => {{ calls.push('queue'); }}
         }};
+        // commands.js exports steer state onto `window` at top level (the browser
+        // always has one; a bare vm realm does not). Give the sandbox a window so
+        // the whole file evaluates like it does in the page. The steer delete-filter
+        // IIFE also touches document when renderMessages isn't on window yet.
+        ctx.window=ctx;
+        if(!ctx.document) ctx.document={{ addEventListener(){{}}, getElementById(){{ return null; }}, hidden: false }};
         vm.createContext(ctx);
         vm.runInContext({json.dumps(COMMANDS_JS)}, ctx);
         vm.runInContext(`async function busyIntercept(text, literalSlash){{
@@ -1381,6 +1411,12 @@ def _run_exec_transport_js(script_body: str) -> dict:
             throw new Error('unexpected api path: ' + path);
           }}
         }};
+        // commands.js exports steer state onto `window` at top level (the browser
+        // always has one; a bare vm realm does not). Give the sandbox a window so
+        // the whole file evaluates like it does in the page. The steer delete-filter
+        // IIFE also touches document when renderMessages isn't on window yet.
+        ctx.window=ctx;
+        if(!ctx.document) ctx.document={{ addEventListener(){{}}, getElementById(){{ return null; }}, hidden: false }};
         vm.createContext(ctx);
         vm.runInContext({json.dumps(COMMANDS_JS)}, ctx);
         (async () => {{

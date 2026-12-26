@@ -63,7 +63,7 @@ const calls = [];
 let phase = 'before';
 const plain = value => JSON.parse(JSON.stringify(value, (k, v) => v === undefined ? null : v));
 const rec = (name, ...args) => calls.push({phase, name, args: plain(args)});
-const input = {value: SC.text};
+const input = {value: SC.text, style: {}};
 const A_SESSION = {session_id:'A', workspace:'/a', profile:'pa', model:'model-a', model_provider:'prov-a',
                    title:'Chat A'};
 if('ownerTitle' in SC){
@@ -183,6 +183,13 @@ function _clearComposerDraft(sid, text){ rec('_clearComposerDraft', sid, text); 
 function setComposerStatus(text){ rec('setComposerStatus', text); }
 function clearLiveToolCards(){ rec('clearLiveToolCards'); }
 function renderMessages(){ rec('renderMessages'); }
+// Instant-feedback helpers (a0540ea1b/be8e3223c): send() calls these unguarded
+// inside the pre-start optimistic block. The browser always has them; the realm
+// must too, or the block's try/catch swallows the ReferenceError and skips every
+// prestart step (renderMessages, startApprovalPolling, upsert initial, ...).
+function _appendProvisionalUserRow(msg){ rec('_appendProvisionalUserRow', msg && msg.content); }
+function _stripProvisionalUserRows(){ rec('_stripProvisionalUserRows'); }
+function _yieldToPaint(){ rec('_yieldToPaint'); return Promise.resolve(); }
 function setBusy(value){ rec('setBusy', value); S.busy = value; }
 function ensureLiveWorklogShell(){ rec('ensureLiveWorklogShell'); }
 function appendThinking(){ rec('appendThinking'); }

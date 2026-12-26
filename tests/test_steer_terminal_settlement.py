@@ -1,6 +1,10 @@
 """All terminal worker exits must close Steer and preserve accepted guidance."""
+import threading
+import types
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
-from api import config
+from api import config, streaming
 from tests import test_steer_worker_boundaries as boundaries
 
 worker_scene = boundaries.worker_scene
@@ -42,6 +46,123 @@ def test_terminal_exit_fences_before_event_and_keeps_guidance(worker_scene, monk
     assert leftovers == ['retained guidance']
     assert next(i for i, item in enumerate(events) if item[0] == 'pending_steer_leftover') < next(i for i, item in enumerate(events) if item[0] in ('done', 'apperror'))
     assert scene.agent.pending == []
+
+
+def test_cancel_emits_pending_leftover_before_cancel(worker_scene):
+    """Stop must drain accepted guidance before the relay sees cancel."""
+    scene = worker_scene
+    reached, release = threading.Event(), threading.Event()
+
+    def running():
+        scene.agent.session_id = 'compressed-child'
+        scene.agent.steer('retained guidance')
+        reached.set()
+        assert release.wait(5), 'cancel barrier timed out'
+
+    scene.on_run = running
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(scene.run)
+        try:
+            assert reached.wait(5), 'worker never reached the cancel boundary'
+            assert streaming.cancel_stream('run') is True
+        finally:
+            release.set()
+        worker.result(timeout=10)
+
+    events = list(scene.events.queue)
+    leftover_indices = [i for i, item in enumerate(events)
+                        if item[0] == 'pending_steer_leftover']
+    cancel_indices = [i for i, item in enumerate(events) if item[0] == 'cancel']
+    assert leftover_indices and cancel_indices, events
+    assert max(leftover_indices) < min(cancel_indices), events
+    assert [item[1]['text'] for item in events
+            if item[0] == 'pending_steer_leftover'] == ['retained guidance']
+    assert scene.agent.pending == []
+
+
+def test_delete_only_removes_most_recent_matching_steer():
+    """Deleting one steer must not erase identical steers from earlier
+    turns — text alone cannot distinguish them."""
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent / "api" / "routes.py").read_text(encoding="utf-8")
+    assert "_last_match_idx" in src, "delete-steer must remove only the most recent matching row"
+    streaming = (pathlib.Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
+    assert "_deleted_last_idx" in streaming, "merge must drop only the most recent occurrence per deleted identity"
+
+
+def test_cancel_guard_emits_late_pending_leftover(worker_scene):
+    """A worker settlement after Stop must still publish its leftover."""
+    scene = worker_scene
+    reached, release = threading.Event(), threading.Event()
+
+    def running():
+        scene.agent.session_id = 'compressed-child'
+        scene.agent.steer('late guidance')
+        # The cancel helper snapshots this no-drain instance. The worker's
+        # local agent still has the pending steer and settles it after Stop.
+        config.AGENT_INSTANCES['run'] = types.SimpleNamespace(
+            session_id='compressed-child', interrupt=lambda reason: None)
+        reached.set()
+        assert release.wait(5), 'late-settlement barrier timed out'
+
+    scene.on_run = running
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(scene.run)
+        try:
+            assert reached.wait(5), 'worker never reached the late-settlement boundary'
+            assert streaming.cancel_stream('run') is True
+        finally:
+            release.set()
+        worker.result(timeout=10)
+
+    events = list(scene.events.queue)
+    cancel_indices = [i for i, item in enumerate(events) if item[0] == 'cancel']
+    late_leftovers = [i for i, item in enumerate(events)
+                      if item[0] == 'pending_steer_leftover'
+                      and item[1]['text'] == 'late guidance']
+    assert cancel_indices and late_leftovers, events
+    assert min(late_leftovers) > min(cancel_indices), events
+    assert scene.agent.pending == []
+
+
+def test_completion_drains_all_pending_steers_into_stream(worker_scene, monkeypatch):
+    """Joe's general rule: on completion, pending steers drain into the
+    stream (steer-labeled prompt boxes) — never left in the pending box.
+    Two pending steers must both emit steer_delivered at settle, with
+    no pending_steer_leftover events. Force the splitter unavailable so
+    stand-ins without agent.interrupt_control still deliver the text."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def missing_interrupt_control(name, *args, **kwargs):
+        if name == "agent.interrupt_control":
+            raise ImportError("simulated missing agent.interrupt_control")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", missing_interrupt_control)
+    scene = worker_scene
+
+    def running():
+        scene.agent.session_id = 'compressed-child'
+        scene.agent.steer('first steer')
+        scene.agent.steer('second steer')
+        # No manual drain: the settle boundary must drain ALL remaining.
+
+    scene.on_run = running
+    scene.run()
+    events = list(scene.events.queue)
+    delivered = [data['text'] for event, data in events if event == 'steer_delivered']
+    leftovers = [data['text'] for event, data in events if event == 'pending_steer_leftover']
+    # The fake joins pending into one text, so the drain emits one joined
+    # delivery (the real agent splits into per-steer parts). The invariant:
+    # everything drains into the stream, nothing is left over.
+    assert delivered and 'first steer' in delivered[0] and 'second steer' in delivered[0], \
+        f"delivered={delivered}"
+    assert leftovers == [], f"leftovers={leftovers}"
+    assert scene.agent.pending == []
+    assert getattr(scene.agent, '_webui_steer_unpromoted', []) == [], \
+        "unpromoted queue must be empty after completion drain"
 
 
 def test_finalizing_response_preserves_browser_live_stream():

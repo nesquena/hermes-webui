@@ -209,7 +209,12 @@ recordWrites=false;
 _recordNonMessageScrollIntent({{target:el,deltaY:{target_delta}}});
 el.scrollTop={final_top};
 recordWrites=true;
-callbacks.shift()();
+// The queued live-render restore is a NESTED rAF: the outer callback only
+// schedules the inner one, and the inner one is where _abandonMessageScrollSnapshot
+// reconciles ownership and re-pins a reader who reached the true bottom. Drain the
+// whole queue so the production callback chain actually completes, as it does in
+// the browser.
+while(callbacks.length) callbacks.shift()();
 console.log(JSON.stringify({{rendered,guardQueued,initialWrites,writes, finalScrollTop:el.scrollTop,
   messageUserUnpinned:_messageUserUnpinned, scrollPinned:_scrollPinned,
   generation:_messageScrollInputGeneration}}));

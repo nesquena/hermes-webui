@@ -1784,6 +1784,16 @@ async function cmdSteer(args){
     return;
   }
   if(!S.session){showToast(t('no_active_session'));return;}
+  // Greptile P2 (#29): create the pending attempt entry BEFORE delivery
+  // so /steer shows a pending row (deduped in _showSteerIndicator, so
+  // the success path's call does not double it). _markSteerDelivered
+  // only updates an existing entry — without this, slash steers never
+  // appear pending.
+  // Greptile P1: file-only steers must store the attachment label, not
+  // an empty string — a blank entry can't match the drain event's
+  // attachment note, so it stays blank and deletion skips the server.
+  const _filesSnap=(typeof S!=='undefined'&&Array.isArray(S.pendingFiles))?S.pendingFiles.slice():[];
+  if(typeof _showSteerIndicator==='function') _showSteerIndicator(_steerIndicatorText(msg,_filesSnap));
   await _trySteer(msg, /*explicitSteer=*/true);
 }
 
@@ -1794,24 +1804,512 @@ function _steerFailureMessageKey(fallback) {
     ? key : 'steer_fail_unknown';
 }
 
-function _showSteerIndicator(text){
-  const inner=document.getElementById('msgInner');
-  if(!inner) return;
-  // Remove any existing steer indicator
-  const old=inner.querySelector('.steer-indicator');
-  if(old) old.remove();
-  const el=document.createElement('div');
-  el.className='steer-indicator';
-  const badge=document.createElement('span');
-  badge.className='steer-badge';
-  badge.textContent='Steer';
-  const body=document.createElement('span');
-  body.className='steer-body';
-  body.textContent=text.length>120?text.slice(0,117)+'…':text;
-  el.appendChild(badge);
-  el.appendChild(body);
-  inner.appendChild(el);
-  if(typeof scrollToBottom==='function') scrollToBottom();
+// Strip the [OUT-OF-BAND USER MESSAGE ...] [/OUT-OF-BAND USER MESSAGE] control
+// frame so the steer row shows the user-authored instruction, not the wrapper.
+function _stripSteerOobWrapper(text){
+  const s=String(text||'');
+  const openTag='[OUT-OF-BAND USER MESSAGE';
+  const closeTag='[/OUT-OF-BAND USER MESSAGE]';
+  const open=s.indexOf(openTag);
+  const close=s.lastIndexOf(closeTag);
+  if(open>=0&&close>open){
+    const bracketEnd=s.indexOf(']',open);
+    if(bracketEnd>=0&&bracketEnd<close){
+      const inner=s.slice(bracketEnd+1,close).replace(/^\s*\n/,'').replace(/\s*\n$/,'').trim();
+      if(inner)return inner;
+    }
+  }
+  return s.trim();
+}
+// Tombstones for user-deleted steers (normalized text -> delete time). A late
+// _trySteer acceptance must not resurrect a steer the user just deleted — that is
+// the "steer won't delete" re-add race when its POST is still in flight.
+const _steerDeletedTombstones=new Map();
+const _STEER_TOMBSTONE_TTL_MS=30000;
+// The database (session.deleted_steers) is the single source of truth for
+// deletions: it syncs across machines and survives reloads. The in-memory Map
+// only covers the in-flight race (a late acceptance must not resurrect a steer
+// the user just deleted) and instant filtering before the next session load.
+// Seed the tombstone set from the database record (session.deleted_steers).
+// Called whenever a session is loaded or switched to, so deletes persist across
+// machines and survive reloads. The database is the source of truth.
+function _seedSteerTombstonesFromSession(){
+  try{
+    const sess=(typeof S!=='undefined'&&S&&S.session)?S.session:null;
+    if(!sess) return;
+    const sid=sess.session_id||'';
+    const ds=sess.deleted_steers;
+    if(Array.isArray(ds)){
+      // P1 fix (#5): scope the tombstone key by session. A delete in chat A must
+      // not hide a steer with the same text in chat B.
+      for(const k of ds){ const tk=sid+'|'+k; if(k&&!_steerDeletedTombstones.has(tk)) _steerDeletedTombstones.set(tk,Date.now()); }
+    }
+    // Seed the per-session steer_id counter from the acceptance records so
+    // a new steer never reuses an id whose deletion is still recorded —
+    // the counter must not restart at 1 on every page load.
+    if(typeof window!=='undefined' && Array.isArray(sess.steer_ids)){
+      let _max=0;
+      for(const r of sess.steer_ids){ const n=parseInt(String(r&&r.steer_id||'0'),10); if(Number.isFinite(n)&&n>_max) _max=n; }
+      if(_max>0){
+        window._steerSeqBySid=window._steerSeqBySid||{};
+        window._steerSeqBySid[sid]=Math.max(window._steerSeqBySid[sid]||0,_max);
+      }
+    }
+  }catch(_e){}
+}
+window._seedSteerTombstonesFromSession=_seedSteerTombstonesFromSession;
+function _steerPendingList(){
+  if(!Array.isArray(window._steerPending)) window._steerPending=[];
+  // A drain flag is useful only while its matching pending entry exists.
+  // Pruning here covers deletion, reload, and other-tab sends in one place.
+  if(window._steerDrainPromoted){
+    const keys=new Set(window._steerPending.filter(s=>s&&!s.permanent).map(s=>(s.sessionId||'')+'|'+String(s.text||'').trim().toLowerCase()));
+    for(const key of [...window._steerDrainPromoted]){
+      if(!keys.has(key)) window._steerDrainPromoted.delete(key);
+    }
+  }
+  return window._steerPending;
+}
+function _steerSegCount(){
+  const lt=document.getElementById('liveAssistantTurn');
+  const blocks=lt?lt.querySelector('.assistant-turn-blocks'):null;
+  return blocks?blocks.querySelectorAll(':scope > .assistant-segment').length:0;
+}
+// P1 fix (#4980771701): Store the owning session and stream with each steer entry.
+// This prevents steers from chat A appearing in chat B's composer after switching.
+function _currentSessionId(){ return (typeof S!=='undefined'&&S&&S.session)?S.session.session_id:null; }
+function _currentStreamId(){ return (typeof S!=='undefined'&&S&&S.activeStreamId)?S.activeStreamId:null; }
+// Pending steer area: one row per steer (each typed separately gets its own icon),
+// single-line truncated with an ellipsis. Persists until the AI responds to it.
+function _renderPendingSteerArea(){
+  const curSession=_currentSessionId();
+  // Filter: only render steers owned by the current session.
+  const pending=_steerPendingList().filter(s=>{
+    if(s.permanent) return false;
+    // If the steer has no owner (legacy entries), render it (backward compat).
+    if(!s.sessionId) return true;
+    // Render only if it matches the current session.
+    if(s.sessionId!==curSession) return false;
+    // Stream ownership no longer hides a steer. A Stop (or any stream churn)
+    // changes S.activeStreamId, and a steer owned by the now-dead stream used to
+    // be filtered out of the composer — losing it. The session check above is the
+    // real cross-chat guard; an undelivered steer must persist until it is handled
+    // (promoted to a stream row) or the user deletes it.
+    return true;
+  });
+  // Relocated steer status badge (Joe): "Steer processing" while the AI is working
+  // the steers, "Steer delivered" once they are handled — moved down from the
+  // top-right toast onto the pending-steer area.
+  // A 'processing' badge is only meaningful while steers are actually pending. If
+  // the last steer was deleted it is stale — clear it so it doesn't linger over an
+  // empty composer (Joe, 2026-12-21). 'delivered' is left alone: it is the
+  // transient post-promotion badge, cleared by its own 2500ms timer.
+  // Joe's steer bug #1 (2026-12-21): the processing badge means "the agent is
+  // actively committing/working the steers right now", NOT "steers exist". A steer
+  // parked in the composer while the agent is busy with the original prompt shows
+  // plain with delete enabled. The badge appears, and delete locks, the moment the
+  // agent starts responding to the steers (their rows are landing in the stream =
+  // being committed); it clears once they are promoted into permanent stream rows.
+  // The badge must only stay on while a steer is being promoted into the
+  // stream (Joe, 2026-12-22) — a persisted-row match alone is not
+  // "being acted on" (the backend persists steers immediately, so that
+  // test would keep the badge on for every pending steer). Only a
+  // drain-promoted steer still pending counts.
+  const _actedOn=(s)=>{ try{
+    const _k=(s.sessionId||'')+'|'+String(s.text||'').trim().toLowerCase();
+    return !!(window._steerDrainPromoted && window._steerDrainPromoted.has(_k));
+  }catch(_e){ return false; } };
+  const _beingActedOn=pending.some(_actedOn);
+  if(_beingActedOn){
+    // Greptile P2: a new "processing" status must cancel the old
+    // promotion clear timer — otherwise it fires mid-status and hides
+    // a steer still pending.
+    if(window._steerBadgeClearTimer){ clearTimeout(window._steerBadgeClearTimer); window._steerBadgeClearTimer=null; }
+    window._steerBadgeState='processing';
+  }
+  else if(window._steerBadgeState==='processing'){ window._steerBadgeState=null; }
+  if(!pending.length && window._steerBadgeState==='processing'){ window._steerBadgeState=null; }
+  const badgeState=window._steerBadgeState||null;
+  let area=document.getElementById('steerPendingArea');
+  if(!pending.length&&!badgeState){ if(area) area.remove(); return; }
+  // Pending steers live in the COMPOSER (bottom prompt box), not the scrolling
+  // transcript — they read as a pending prompt attached to the input. They only
+  // move into the stream (permanent box) once the AI responds to them.
+  const box=document.getElementById('composerBox'); if(!box) return;
+  if(!area){ area=document.createElement('div'); area.id='steerPendingArea'; area.className='steer-pending-area'; box.insertBefore(area, box.firstChild); }
+  area.innerHTML='';
+  if(badgeState){
+    const badge=document.createElement('div');
+    badge.className='steer-status-badge steer-status-'+badgeState;
+    badge.textContent=badgeState==='processing'?'Steer processing':'Steer delivered';
+    area.appendChild(badge);
+  }
+  pending.forEach(s=>{
+    const row=document.createElement('div'); row.className='steer-pending-row'; row.dataset.steerId=s.id;
+    const icon=document.createElement('span'); icon.className='steer-badge'; icon.textContent='Steer';
+    const body=document.createElement('span'); body.className='steer-body'; body.textContent=s.text;
+    const del=document.createElement('button');
+    del.type='button'; del.className='steer-delete-btn';
+    del.textContent='\u00d7';
+    if(badgeState==='processing'){
+      // Joe's steer bug #1: once the agent is processing a steer it is too late to
+      // delete it, so the delete control is locked while the processing badge is up.
+      del.disabled=true;
+      del.title='Being processed — cannot delete';
+      del.setAttribute('aria-label','Being processed, cannot delete');
+      del.className='steer-delete-btn steer-delete-locked';
+    }else{
+      del.title='Remove this steer'; del.setAttribute('aria-label','Remove this steer');
+      del.addEventListener('click',()=>{ _removePendingSteerById(s.id, s.sessionId); });
+    }
+    row.appendChild(del); row.appendChild(icon); row.appendChild(body); area.appendChild(row);
+  });
+}
+
+// Watch for new assistant response segments appearing in the live turn. When the
+// AI starts producing a segment after a steer was delivered, that steer is being
+// responded to — promote it (individually) from the pending area to its permanent
+// box. renderMessages isn't called when streaming segments appear, so observe the
+// DOM directly. Guarded on .assistant-segment additions so steer-box re-renders
+// don't retrigger it in a loop.
+function _setupSteerResponseWatch(){
+  if(typeof window==='undefined'||window._steerWatchSetup) return;
+  window._steerWatchSetup=true;
+  const mo=new MutationObserver(muts=>{
+    if(!(window._steerPending||[]).length) return;
+    let segAdded=false;
+    for(const m of muts){
+      for(const n of m.addedNodes){
+        if(n.nodeType===1&&(n.classList.contains('assistant-segment')||n.querySelector('.assistant-segment'))){segAdded=true;break;}
+      }
+      if(segAdded) break;
+    }
+    if(segAdded&&typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
+  });
+  mo.observe(document.body,{childList:true,subtree:true});
+}
+function _steerIsDeleted(sessionId,text){
+  const cleaned=_stripSteerOobWrapper(text);
+  const key=String(cleaned||'').trim().toLowerCase().replace(/\s+/g,' ').slice(0,500);
+  return _steerDeletedTombstones.has((sessionId||'')+'|'+key);
+}
+function _showSteerIndicator(text,opts){
+  const cleaned=_stripSteerOobWrapper(text);
+  const key=String(cleaned||'').trim().toLowerCase();
+  // P1 fix (#5): scope the tombstone key by session so a delete in one chat does
+  // not suppress re-send of the same text in another chat.
+  const sid=(opts&&opts.sessionId)||((typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||'');
+  const tombKey=sid+'|'+key;
+  // Deterministic delete. An acceptance must never resurrect a deleted steer;
+  // a fresh send of the same text clears the tombstone so re-send still works.
+  if(opts&&opts.fromAcceptance){
+    if(_steerDeletedTombstones.has(tombKey)) return;
+  }else{
+    _steerDeletedTombstones.delete(tombKey);
+  }
+  // Dedupe: if a steer with the same text is already pending in THIS
+  // session, don't push again. Composite key: sessionId + text — a
+  // same-text steer in another session is a different steer.
+  const existing=_steerPendingList().find(s=>!s.permanent&&s.sessionId===sid&&String(s.text||'').trim().toLowerCase()===key);
+  if(existing) return;
+  // P1 fix (#4980771701): Store the owning session and stream with each entry.
+  // Dual primary key sessionId:steerId — steerId is a simple per-session
+  // integer starting at 1, so no global uniqueness is needed.
+  let _steerSeq=Date.now();
+  if(typeof window!=='undefined'){
+    window._steerSeqBySid=window._steerSeqBySid||{};
+    _steerSeq=(window._steerSeqBySid[sid]||0)+1;
+    window._steerSeqBySid[sid]=_steerSeq;
+  }
+  const entry={
+    id:String(_steerSeq),
+    text:cleaned,
+    segsAtDelivery:_steerSegCount(),
+    permanent:false,
+    sessionId:(opts&&opts.sessionId)||_currentSessionId(),
+    streamId:(opts&&opts.streamId)||_currentStreamId(),
+  };
+  _steerPendingList().push(entry);
+  if(typeof _setupSteerResponseWatch==='function') _setupSteerResponseWatch();
+  _renderPendingSteerArea();
+}
+// Deterministic acceptance: mark the pending steer delivered WITHOUT re-adding it.
+// The steer was added optimistically on send; acceptance only records delivery.
+// If the user deleted it while the POST was in flight, there is nothing to mark
+// and nothing is re-added — it stays gone. This is what makes delete deterministic.
+function _markSteerDelivered(text, sessionId){
+  const cleaned=_stripSteerOobWrapper(text);
+  const key=String(cleaned||'').trim().toLowerCase();
+  // Composite key: sessionId + text — IDs restart per session, so a
+  // text-only lookup could mark another session's steer.
+  const entry=_steerPendingList().find(s=>!s.permanent&&(!sessionId||s.sessionId===sessionId)&&String(s.text||'').trim().toLowerCase()===key);
+  if(entry){entry.delivered=true;}
+}
+// Pull a delivered steer's row out of the rendered stream (S.messages) so deleting
+// it removes it from the transcript too, not just the composer. Steer rows are
+// persisted as role=user with display_kind='steer' (or the OOB marker intact).
+function _removeSteerFromStreamMessages(key){
+  if(typeof S==='undefined'||!Array.isArray(S.messages)) return;
+  const rawText=(m)=>Array.isArray(m.content)?m.content.map(p=>typeof p==='string'?p:(p&&p.text)||'').join(''):String(m.content||'');
+  const normText=(m)=>_stripSteerOobWrapper(String(rawText(m)).replace(/^\[Workspace::v1:[^\]]*\]\s*/,'')).trim().toLowerCase();
+  const before=S.messages.length;
+  S.messages=S.messages.filter(m=>{
+    if(!m||m.role!=='user') return true;
+    const isSteer=m.display_kind==='steer'||rawText(m).includes('[OUT-OF-BAND USER MESSAGE');
+    if(!isSteer) return true;
+    return normText(m)!==key;
+  });
+  if(S.messages.length!==before&&typeof renderMessages==='function'){ try{ renderMessages(); }catch(_e){} }
+}
+// Deterministic delete filter: drop any steer row the user deleted, so a steer
+// deleted mid-turn never reappears when the done event or a session reload
+// repopulates S.messages from the backend. Keyed by normalized steer text.
+window._applySteerDeleteFilter=function(){
+  if(typeof S==='undefined'||!Array.isArray(S.messages)) return false;
+  if(!_steerDeletedTombstones||!_steerDeletedTombstones.size) return false;
+  // P1 fix (#5): only this session's tombstones apply to the current transcript.
+  const curSid=(S.session&&S.session.session_id)||'';
+  const rawText=(m)=>Array.isArray(m.content)?m.content.map(p=>typeof p==='string'?p:(p&&p.text)||'').join(''):String(m.content||'');
+  const normText=(m)=>_stripSteerOobWrapper(String(rawText(m)).replace(/^\[Workspace::v1:[^\]]*\]\s*/,'')).trim().toLowerCase();
+  const before=S.messages.length;
+  S.messages=S.messages.filter(m=>{
+    if(!m||m.role!=='user') return true;
+    const isSteer=m.display_kind==='steer'||rawText(m).includes('[OUT-OF-BAND USER MESSAGE');
+    if(!isSteer) return true;
+    // Dual primary key first: sid|sid:steer_id — a bare id must never
+    // match across sessions. Text fallback for legacy rows.
+    if(m.steer_id && _steerDeletedTombstones.has(curSid+'|'+curSid+':'+m.steer_id)) return false;
+    return !_steerDeletedTombstones.has(curSid+'|'+normText(m));
+  });
+  return S.messages.length!==before;
+};
+// Catch-all: filter deleted steers out of S.messages before EVERY render, so a
+// steer deleted mid-turn stays gone no matter which path repopulated the
+// transcript (done event, loadSession, SSE catch-up). Filters in place; a no-op
+// when nothing has been deleted.
+(function _wrapRenderMessagesSteerDeleteFilter(){
+  if(typeof window==='undefined') return;
+  const _hook=function(){
+    const _base=window.renderMessages;
+    if(typeof _base!=='function'||_base._steerDeleteFiltered) return;
+    window.renderMessages=function(...args){
+      if(window._applySteerDeleteFilter) window._applySteerDeleteFilter();
+      return _base.apply(this,args);
+    };
+    window.renderMessages._steerDeleteFiltered=true;
+  };
+  _hook();
+  if(typeof window.renderMessages!=='function'){
+    document.addEventListener('DOMContentLoaded',_hook,{once:true});
+  }
+})();
+// P1 fix (#4982749957, #4982753159): Remove the optimistic steer entry when
+// _trySteer fails. Without this, a rejected steer stays marked as pending
+// even though the instruction was not delivered.
+function _removeSteerIndicator(text, sid){
+  const cleaned=_stripSteerOobWrapper(text);
+  const key=String(cleaned||'').trim().toLowerCase();
+  const list=_steerPendingList();
+  // Greptile P2: scope to the owning session — a file-only label
+  // ('Attached files: notes.txt') is identical across chats, so a
+  // failure in chat B must not remove chat A's pending steer.
+  const _curSid=sid||((typeof S!=='undefined'&&S.session)?S.session.session_id:null);
+  const idx=list.findIndex(s=>!s.permanent&&String(s.text||'').trim().toLowerCase()===key
+    &&(!_curSid||!s.sessionId||s.sessionId===_curSid));
+  if(idx>=0){
+    list.splice(idx,1);
+    _renderPendingSteerArea();
+  }
+}
+// Delete button on a pending steer row: remove it from the single pending list
+// by its stable id, then re-render. The deletion is persisted in the database
+// (session sidecar) via /api/session/delete-steer so it syncs across machines
+// and the settlement merge does not re-append the steer. The in-memory tombstone
+// is an instant local hide; the database record is the source of truth.
+function _removePendingSteerById(id, sessionId){
+  const list=_steerPendingList();
+  // Composite key: sessionId + steerId — IDs restart per session, so
+  // id alone could select another session's steer.
+  const idx=list.findIndex(s=>s.id===id&&(!sessionId||s.sessionId===sessionId));
+  if(idx>=0){
+    const s=list[idx];
+    list.splice(idx,1);
+    const key=String(s.text||'').trim().toLowerCase().replace(/\s+/g,' ').slice(0,500);
+    // P1 fix (#5): scope the tombstone by the steer's owning session.
+    const sid=s.sessionId||((typeof S!=='undefined'&&S.session)?S.session.session_id:null);
+    const tombKey=(sid||'')+'|'+key;
+    if(key){
+      _steerDeletedTombstones.set(tombKey,Date.now());
+      _removeSteerFromStreamMessages(key);
+      // Persist the deletion in the database. Fire-and-forget: the local hide
+      // is immediate; the server record ensures the merge won't re-append it
+      // and that the delete survives a reload on any machine.
+      // P1 fix (#9): use the global api() helper, which resolves the path against
+      // document.baseURI, so the POST reaches the handler under a subpath mount
+      // (the raw root-absolute fetch('/api/...') missed it there).
+      if(sid&&typeof api==='function'){
+        api('/api/session/delete-steer',{
+          method:'POST',
+          retries:0,
+          body:JSON.stringify({session_id:sid,text:s.text,steer_id:s.id})
+        }).then(data=>{
+          if(data&&Array.isArray(data.deleted_steers)){
+            // Merge the server's deleted_steers into the local tombstone set so
+            // the filter stays in sync even if the server added other entries.
+            data.deleted_steers.forEach(k=>{
+              const tk=(sid||'')+'|'+k;
+              if(k&&!_steerDeletedTombstones.has(tk)) _steerDeletedTombstones.set(tk,Date.now());
+            });
+            // Re-apply the filter in case the server removed rows the local
+            // window still shows (e.g. duplicates the merge hadn't collapsed yet).
+            if(window._applySteerDeleteFilter) window._applySteerDeleteFilter();
+          }
+        }).catch(()=>{});
+      }
+    }
+    _renderPendingSteerArea();
+    // Greptile P2: deleting the last pending steer must recompute the
+    // badge — a stale "Steer processing" over an empty list is wrong.
+    // _renderPendingSteerArea already recomputes badgeState from the
+    // remaining entries; cancel any pending clear timer so an old
+    // promotion timer cannot hide a newer status either.
+    if(window._steerBadgeClearTimer){ clearTimeout(window._steerBadgeClearTimer); window._steerBadgeClearTimer=null; }
+    // Greptile P2: 'delivered' must clear too — a delete while it shows
+    // otherwise leaves it visible indefinitely over an empty composer.
+    if((window._steerBadgeState==='processing'||window._steerBadgeState==='delivered') && !_steerPendingList().some(s=>!s.permanent)){
+      window._steerBadgeState=null; _renderPendingSteerArea();
+    }
+    // The x button was just removed from the DOM, so focus is lost and the
+    // composer's :focus-within outline disappears. Refocus the input to keep it.
+    const inp=document.getElementById('msg'); if(inp) inp.focus();
+  }
+}
+// A steer is "rendered" once it exists as a user row in the live message list.
+// The backend persists every steer (role=user, display_kind=steer), but the
+// frontend only renders a truncated window of the session (last ~48 of N), so a
+// steer delivered earlier can be persisted yet absent from S.messages. Matching
+// on the stripped text head lets us confirm the steer actually reached the view.
+function _steerIsRendered(s){
+  if(typeof S==='undefined'||!Array.isArray(S.messages)) return false;
+  const target=String(s.text||'').trim();
+  if(!target) return false;
+  const head=target.slice(0,60);
+  return S.messages.some(m=>{
+    if(m.role!=='user') return false;
+    // P1 fix (#4982258329): Read text parts as well as string content.
+    // Persisted Steers can contain a list of text parts, so String(m.content)
+    // becomes "[object Object]". Extract text from parts before matching.
+    let c='';
+    if(Array.isArray(m.content)){
+      // Content is a list of text parts — extract and join
+      c=m.content.map(p=>typeof p==='string'?p:(p&&p.text)||'').join('').trim();
+    }else{
+      c=String(m.content||'').trim();
+    }
+    if(!c) return false;
+    return c.includes(head)||head.includes(c.slice(0,60));
+  });
+}
+// Drain promotion is DOM-only (the inline box lands in the live turn and
+// persists at settle) — S.messages may not carry the row yet, so a
+// drain-flagged steer whose inline box is in the DOM IS in the stream
+// and must leave the pending box even when _steerIsRendered() is false.
+function _steerInlineBoxPresent(s){
+  try{
+    const lt=document.getElementById('liveAssistantTurn');
+    const blocks=lt?lt.querySelector('.assistant-turn-blocks'):null;
+    if(!blocks) return false;
+    const key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'+String(s.text||'').slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
+    return !!key && !!blocks.querySelector('[data-steer-inline="'+key+'"]');
+  }catch(_e){ return false; }
+}
+// Runs on every renderMessages rebuild. A steer leaves the pending composer area
+// only once it is confirmed present in the rendered message list. Promoting a
+// steer that hasn't reached S.messages (e.g. it falls outside the truncated render
+// window) yanks it out of the composer with no stream row to land in, so it just
+// vanishes. Keeping it in the prompt box until it is rendered guarantees a steer
+// either stays in the prompt box or appears in the stream permanently — it never
+// disappears.
+//
+// Steers are delivered to guide the CURRENT in-flight turn, so promotion must NOT
+// wait for the turn to go idle. Gating on !S.busy (added in c7304b997) left every
+// steer sent mid-reply stuck in the composer for the whole turn — defeating the
+// entire point of a steer. _steerIsRendered() is the real safety guard: it only
+// promotes once the steer's row is actually in S.messages, so a steer can never be
+// yanked out of the composer without a stream row to land in.
+function _reappendSteerIndicator(){
+  const pending=_steerPendingList();
+  const curSession=_currentSessionId();
+  const segs=_steerSegCount();
+  let promoted=false;
+  // Greptile P2: track work-start separately from promotion — set
+  // 'processing' BEFORE marking entries permanent, so the pending
+  // render sees the processing state and the delete lock; promotion
+  // then flips it to 'delivered'.
+  if(pending.some(s=>!s.permanent&&(!s.sessionId||s.sessionId===curSession)&&window._steerDrainPromoted&&window._steerDrainPromoted.has((s.sessionId||'')+'|'+String(s.text||'').trim().toLowerCase()))){
+    window._steerBadgeState='processing';
+    if(window._steerBadgeClearTimer){ clearTimeout(window._steerBadgeClearTimer); window._steerBadgeClearTimer=null; }
+    // Render the processing state (with the delete lock) BEFORE
+    // marking entries permanent — otherwise the badge skips straight
+    // to 'delivered' and the lock never appears on this path.
+    if(typeof _renderPendingSteerArea==='function') _renderPendingSteerArea();
+  }
+  pending.forEach(s=>{
+    if(s.sessionId&&s.sessionId!==curSession) return;
+    // Joe (2026-12-22): pending removal must wait for DRAIN promotion, not
+    // just a persisted-row match. The backend persists steers immediately,
+    // so _steerIsRendered() matches while the steer is still pending — its
+    // stream row is hidden by the isPending guard until the drain promotes
+    // it, so promoting on match alone yanks it out of the pending box with
+    // nothing visible (s2/s3 vanished). Only a steer the drain handler
+    // flagged (window._steerDrainPromoted) may leave the pending box.
+    const _k=(s.sessionId||'')+'|'+String(s.text||'').trim().toLowerCase();
+    if(!s.permanent && window._steerDrainPromoted && window._steerDrainPromoted.has(_k) && (_steerIsRendered(s)||_steerInlineBoxPresent(s))){ s.permanent=true; s.permSegs=segs; promoted=true; window._steerDrainPromoted.delete(_k); }
+  });
+  // Drop promoted entries from the pending list — permanent entries pile
+  // up across turns/sessions otherwise, and _setupSteerResponseWatch
+  // would keep firing _reappendSteerIndicator on every segment.
+  if(promoted){
+    window._steerPending=pending.filter(s=>!s.permanent);
+    if(typeof _renderPendingSteerArea==='function') _renderPendingSteerArea();
+  }
+  if(promoted){
+    // The relocated badge replaces "Steer processing" with "Steer delivered" once
+    // the steer is promoted into the stream. Transient (like the old toast): clear
+    // it after a short beat so it doesn't linger over the composer.
+    window._steerBadgeState='delivered';
+    if(window._steerBadgeClearTimer) clearTimeout(window._steerBadgeClearTimer);
+    window._steerBadgeClearTimer=setTimeout(()=>{
+      // Only clear if the badge is STILL 'delivered'. A steer accepted during
+      // the 2500ms beat has set 'processing'; nulling unconditionally would
+      // wipe the badge of the steer actively being worked on (race).
+      if(window._steerBadgeState==='delivered') window._steerBadgeState=null;
+      if(typeof _renderPendingSteerArea==='function') _renderPendingSteerArea();
+    },2500);
+  }
+  _renderPendingSteerArea();
+  // Mid-stream (busy/active stream): do NOT rebuild the transcript. The
+  // drain handler already inserted the inline box (DOM-only) — that IS the
+  // visible promotion. A renderMessages wipe destroys the live turn and the
+  // browser clamps scrollTop to top (teardown-to-top), then the re-pin
+  // glides back down — the bounce Joe reported (jumps back to the previous
+  // prompt, then scrolls down again). The pending-area render above is
+  // targeted (composer only) and suffices. Only rebuild when settled.
+  const _streaming=(typeof S!=='undefined'&&S&&(S.busy||S.activeStreamId));
+  if(promoted && !window._steerPromoRerenderPending && !_streaming){
+    window._steerPromoRerenderPending=true;
+    requestAnimationFrame(()=>{
+      window._steerPromoRerenderPending=false;
+      // preserveScroll: the promo rebuild lands mid-stream. Without it the
+      // snapshot is only captured when the reader happens to be pinned or
+      // manually unpinned, so the rebuild snaps to the bottom and the reader
+      // sees a brief up/down vibration as the transcript re-grows (Joe, 2026-12-21).
+      if(typeof renderMessages==='function'){ try{ renderMessages({preserveScroll:true}); }catch(_e){} }
+      // Re-append buffered "Processing Steer N" lines after the rebuild wiped
+      // the live turn (they belong after the final form, not in assistantText).
+      requestAnimationFrame(()=>{ if(typeof window.__reappendProcessingSteerLines==='function') window.__reappendProcessingSteerLines(); if(typeof window._renderProcessingLog==='function') window._renderProcessingLog(); });
+    });
+  }
 }
 
 function _showSteerRecovery(msg, explicitSteer, fallback) {
@@ -1850,7 +2348,18 @@ function _showSteerRecovery(msg, explicitSteer, fallback) {
   dismissBtn.addEventListener('click', () => el.remove());
   el.appendChild(dismissBtn);
   inner.appendChild(el);
-  if (typeof scrollToBottom === 'function') scrollToBottom();
+  // Glide to reveal the recovery bar instead of an instant snap (same as the
+  // steer indicator): it lands at the bottom of the transcript, off-screen when
+  // pinned mid-stream.
+  const el2=document.getElementById('messages');
+  // Only re-pin if the reader is still pinned — a manual scroll up sets
+  // _messageUserUnpinned; the recovery bar must not yank them back.
+  if(el2&&typeof _smoothFollowBottom==='function'&&typeof _scrollPinned!=='undefined'&&_scrollPinned&&!(typeof _messageUserUnpinned!=='undefined'&&_messageUserUnpinned)){
+    _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
+    _smoothFollowBottom(el2);
+  } else if(typeof scrollToBottom==='function'&&typeof _scrollPinned!=='undefined'&&_scrollPinned&&!(typeof _messageUserUnpinned!=='undefined'&&_messageUserUnpinned)){
+    scrollToBottom();
+  }
 }
 
 /**
@@ -2178,6 +2687,14 @@ async function _trySteer(msg, explicitSteer){
     ? _chatPayloadModelState()
     : {model:(typeof S!=='undefined'&&S.session&&S.session.model)||'',model_provider:(typeof S!=='undefined'&&S.session&&S.session.model_provider)||''};
   if(!ownerSid){showToast(t('no_active_session'));return false;}
+  // P1 fix (#2): claim this request's staged files NOW, before the slow upload,
+  // so a second send during the upload cannot reuse them. The first request keeps
+  // them out of S.pendingFiles until it accepts; they are restored on failure below.
+  if(_steerOwnerIsCurrent(ownerSid)&&typeof S!=='undefined'&&Array.isArray(S.pendingFiles)&&pendingFilesSnapshot.length){
+    const _claimed=new Set(pendingFilesSnapshot);
+    const _remaining=S.pendingFiles.filter(f=>!_claimed.has(f));
+    if(_remaining.length!==S.pendingFiles.length){S.pendingFiles=_remaining;if(typeof renderTray==='function')renderTray();}
+  }
   let steerText=originalMsg;
   try{
     steerText=await _steerTextWithPendingFiles(originalMsg,ownerSid,pendingFilesSnapshot);
@@ -2188,7 +2705,17 @@ async function _trySteer(msg, explicitSteer){
         inp.value=_steerRestoreText(originalMsg,explicitSteer);
         if(typeof autoResize==='function')autoResize();
       }
+      // P1 fix (#2): restore the claimed files — the upload failed, nothing was
+      // delivered, so the user can retry with them still attached.
+      if(typeof S!=='undefined'&&Array.isArray(S.pendingFiles)&&pendingFilesSnapshot.length){
+        const _have=new Set(S.pendingFiles);
+        const _back=pendingFilesSnapshot.filter(f=>!_have.has(f));
+        if(_back.length){S.pendingFiles=[..._back,...S.pendingFiles];}
+      }
       if(typeof renderTray==='function')renderTray();
+      // P1 fix (#4982749957, #4982753159): Remove the optimistic steer entry
+      // when upload fails. Without this, a rejected steer stays marked as pending.
+      if(typeof _removeSteerIndicator==='function') _removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid);
     }else{
       await _steerPersistDraftForOwner(ownerSid,originalMsg,explicitSteer,pendingFilesSnapshot);
     }
@@ -2203,7 +2730,17 @@ async function _trySteer(msg, explicitSteer){
         inp.value=_steerRestoreText(originalMsg,explicitSteer);
         if(typeof autoResize==='function')autoResize();
       }
+      // P1 fix (#2): restore the claimed files — no steer text was produced, so
+      // nothing was delivered; the user can retry with them still attached.
+      if(typeof S!=='undefined'&&Array.isArray(S.pendingFiles)&&pendingFilesSnapshot.length){
+        const _have=new Set(S.pendingFiles);
+        const _back=pendingFilesSnapshot.filter(f=>!_have.has(f));
+        if(_back.length){S.pendingFiles=[..._back,...S.pendingFiles];}
+      }
       if(typeof renderTray==='function')renderTray();
+      // P1 fix (#4982749957, #4982753159): Remove the optimistic steer entry
+      // when steer text is empty.
+      if(typeof _removeSteerIndicator==='function') _removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid);
     }else{
       await _steerPersistDraftForOwner(ownerSid,originalMsg,explicitSteer,pendingFilesSnapshot);
     }
@@ -2215,10 +2752,11 @@ async function _trySteer(msg, explicitSteer){
   _steerUncertainBySid.get(ownerSid).add(inflight);
   try{
     // Steering is not idempotent: never resend it automatically.
+    const _steerEntry=(typeof _steerPendingList==='function')?_steerPendingList().find(s=>!s.permanent&&s.sessionId===ownerSid&&String(s.text||'').trim().toLowerCase()===steerText.trim().toLowerCase()):null;
     result=await api('/api/chat/steer',{
       method:'POST',
       retries:0,
-      body:JSON.stringify({session_id:ownerSid,text:steerText}),
+      body:JSON.stringify({session_id:ownerSid,text:steerText,steer_id:_steerEntry?_steerEntry.id:null}),
     });
   }catch(e){
     // Keep the active stream running and restore the draft. With no HTTP reply
@@ -2256,6 +2794,17 @@ async function _trySteer(msg, explicitSteer){
       _steerAcceptedBySid.set(ownerSid,acc);
     }
     if(ownerSid&&typeof _clearComposerDraft==='function') _clearComposerDraft(ownerSid,_steerRestoreText(originalMsg,explicitSteer),pendingFilesSnapshot);
+    // Joe's steer bug #1: acceptance cleared the SAVED draft but left the
+    // steer text in the live composer input, so the pending box and the
+    // prompt window showed the same steer at once. Clear the live input
+    // too when this session is still being looked at.
+    if(_steerOwnerIsCurrent(ownerSid)){
+      const inp=$('msg');
+      if(inp && String(inp.value||'').trim()===String(originalMsg||'').trim()){
+        inp.value='';
+        if(typeof autoResize==='function')autoResize();
+      }
+    }
     // Show a transient steer indicator in the chat (NOT in S.messages — it must
     // survive the done event's S.messages=d.session.messages replacement).
     // The indicator self-removes when the turn completes (done/cancel/error
@@ -2269,9 +2818,17 @@ async function _trySteer(msg, explicitSteer){
         const _remaining=S.pendingFiles.filter(f=>!_delivered.has(f));
         if(_remaining.length!==S.pendingFiles.length){S.pendingFiles=_remaining;if(typeof renderTray==='function')renderTray();}
       }
-      _showSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot));
+      // Deterministic: acceptance only marks the already-pending steer delivered;
+      // it never re-adds, so a steer deleted while the POST was in flight stays gone.
+      _markSteerDelivered(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid);
     }
-    showToast(t('cmd_steer_delivered'),2500);
+    // Joe's steer bug #1: acceptance does NOT light the processing badge. The steer
+    // is now visible sitting in the pending box, so a badge on it is redundant. The
+    // badge only appears when the agent starts actively committing it — derived in
+    // _renderPendingSteerArea from _steerIsRendered (the steer's row landing in the
+    // stream). So just re-render the pending area here; no badge state is set.
+    // typeof-guarded: the node test harnesses eval _trySteer without a window global.
+    if(typeof _renderPendingSteerArea==='function') _renderPendingSteerArea();
     return true;
   }
   if(result&&result.fallback==='gateway_steer_queued'&&typeof queueSessionMessage==='function'){
@@ -2283,8 +2840,25 @@ async function _trySteer(msg, explicitSteer){
       model_provider:ownerModelState.model_provider,
       profile:ownerProfile,
     });
+    // Greptile P1: the instruction moved to the next-message queue —
+    // remove the pending entry so it doesn't appear in both places.
+    // (Deleting it here does NOT cancel the queued message; use the
+    // local-only removal, not the tombstone/server delete path.)
+    // Scope to ownerSid — after a chat switch the cleanup must still
+    // remove the ORIGINAL chat's indicator, not the chat now on screen.
+    if(typeof _removeSteerIndicator==='function') _removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid);
     if(typeof updateQueueBadge==='function')updateQueueBadge(ownerSid);
     if(ownerSid&&typeof _clearComposerDraft==='function') _clearComposerDraft(ownerSid,_steerRestoreText(originalMsg,explicitSteer),pendingFilesSnapshot);
+    // Joe's steer bug #1 (queued path): clear the live composer input too,
+    // not just the saved draft, so the queued steer isn't shown in both
+    // places at once.
+    if(_steerOwnerIsCurrent(ownerSid)){
+      const inp=$('msg');
+      if(inp && String(inp.value||'').trim()===String(originalMsg||'').trim()){
+        inp.value='';
+        if(typeof autoResize==='function')autoResize();
+      }
+    }
     if(_steerOwnerIsCurrent(ownerSid)&&typeof S!=='undefined'&&Array.isArray(S.pendingFiles)&&S.pendingFiles.length&&pendingFilesSnapshot.length){
       const _queued=new Set(pendingFilesSnapshot);
       const _remaining=S.pendingFiles.filter(f=>!_queued.has(f));
@@ -2310,6 +2884,13 @@ async function _trySteer(msg, explicitSteer){
       if(typeof _noteComposerDraftPayload==='function')_noteComposerDraftPayload(ownerSid,restoreText,pendingFilesSnapshot);
       if(typeof autoResize==='function')autoResize();
     }
+    // P1 fix (#2): the files were claimed at submit; on failure restore them so
+    // the user can Queue or Interrupt with them still attached.
+    if(typeof S!=='undefined'&&Array.isArray(S.pendingFiles)&&pendingFilesSnapshot.length){
+      const _have=new Set(S.pendingFiles);
+      const _back=pendingFilesSnapshot.filter(f=>!_have.has(f));
+      if(_back.length){S.pendingFiles=[..._back,...S.pendingFiles];}
+    }
     if(typeof renderTray==='function')renderTray();
   }else if(restored){
     await _steerPersistDraftForOwner(ownerSid,originalMsg,explicitSteer,pendingFilesSnapshot);
@@ -2322,6 +2903,11 @@ async function _trySteer(msg, explicitSteer){
     if((inflight.delivered||inflight.ended)&&_steerUncertainDrop(ownerSid,inflight)){
       if(inflight.delivered)_steerRetireOwnedDraft(ownerSid,inflight.owned);
     }
+  }
+  // A definitive rejection must not leave the optimistic row pending. Keep
+  // uncertain entries and already-reconciled leftovers available for settlement.
+  if(!uncertain&&!inflight.delivered&&typeof _removeSteerIndicator==='function'){
+    _removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid);
   }
   const clearedDeadRun=deadRunFallback&&_steerClearCurrentOwnerDeadRun(ownerSid,ownerStreamId);
   if(!deadRunFallback||applyCurrentFailure)showToast(t(_steerFailureMessageKey(fallbackCode)), 3500);

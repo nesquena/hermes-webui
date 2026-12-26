@@ -12514,6 +12514,77 @@ def _tool_result_matches_call_ids(message, call_ids) -> bool:
     return bool(tid) and str(tid) in call_ids
 
 
+def _row_is_steer(message) -> bool:
+    """True when a transcript row is a user steer.
+
+    Mirrors the display predicate in ``_unwrap_steer_row_oob_marker``: a typed
+    ``display_kind == 'steer'`` user row, or an untyped/empty user row whose
+    single text part still carries the ``[OUT-OF-BAND USER MESSAGE`` marker
+    (gateway-persisted steers can arrive before normalization). Keeping the two
+    in lockstep means the display window can't silently drop a steer the model
+    will later see as one.
+    """
+    if not isinstance(message, dict):
+        return False
+    if message.get("role") != "user":
+        return False
+    dk = message.get("display_kind")
+    if dk == "steer":
+        return True
+    if dk not in (None, ""):
+        return False
+    content = message.get("content")
+    text = content if isinstance(content, str) else (
+        content[0].get("text", "") if isinstance(content, list) and len(content) == 1
+        and isinstance(content[0], dict) and content[0].get("type") == "text" else ""
+    )
+    return isinstance(text, str) and "[OUT-OF-BAND USER MESSAGE" in text
+
+
+def _window_start_including_recent_steer(source, start_idx):
+    """Lower a bounded display window's start so stranded steers survive.
+
+    ``source`` is the anchored slice the window was built from — the whole
+    list at the stream tail, or ``messages[:msg_before]`` once the reader has
+    paged backwards — so this backward walk inherits that anchor and behaves
+    the same whether the reader sits at the end or has scrolled into history.
+    It never reaches past ``source`` into rows the reader did not ask for.
+
+    A steer Joe fires while the assistant is mid-turn is persisted *before*
+    the next real user prompt, so any turn-boundary test would classify every
+    one of them as "an earlier turn" and never widen for them — which is
+    exactly how they got stranded outside the window. Instead we walk backward
+    from the window start over a bounded reach and drop the start to the
+    oldest steer found there, so a whole cluster of stranded steers is pulled
+    in at once. The reach is capped so the walk never re-pulls the whole
+    transcript: start at the end, work backwards only as far as needed to
+    catch the recent steers.
+    """
+    if start_idx <= 0:
+        return start_idx
+    # Bounded backward reach: never re-pull more than this many rows past the
+    # window start, so a long history is still paginated normally.
+    _STEER_WALK_BACK_CAP = 200
+    floor_idx = max(0, start_idx - _STEER_WALK_BACK_CAP)
+    oldest_steer_idx = None
+    for idx in range(start_idx - 1, floor_idx - 1, -1):
+        if _row_is_steer(source[idx]):
+            oldest_steer_idx = idx
+    if oldest_steer_idx is None:
+        return start_idx
+    return oldest_steer_idx
+
+
+# Server-side ceiling on the ?msg_limit= tail-window size. A client could
+# otherwise request msg_limit=1000000 and force the server to assemble and
+# serialize an unbounded message payload (the frontend's own pagination grows
+# by ~30 at a time, with one outline-jump path asking for 9999). The ceiling is
+# generous — far above any legitimate visible-row window — so real pagination is
+# unaffected; it only caps the pathological/oversized request. When the request
+# exceeds the ceiling the response is silently clamped and _messages_truncated
+# is set (the existing truncation signal already covers "more rows exist").
+_MAX_MSG_LIMIT = 500
+
 def _message_window_for_display(messages, msg_limit=None, msg_before=None, expand_renderable=False) -> tuple[list, int]:
     """Return a paginated message window plus its offset in ``messages``.
 
@@ -12537,7 +12608,9 @@ def _message_window_for_display(messages, msg_limit=None, msg_before=None, expan
         return [], 0
     if not msg_limit:
         return source, 0
-    limit = max(1, int(msg_limit))
+    # Clamp the visible-row budget to the shared _MAX_MSG_LIMIT ceiling
+    # (same mechanism as _parse_msg_limit — no duplicated literal).
+    limit = max(1, min(int(msg_limit), _MAX_MSG_LIMIT))
     end_idx = len(source)
     last_renderable_idx = None
     for idx in range(end_idx - 1, -1, -1):
@@ -12573,20 +12646,16 @@ def _message_window_for_display(messages, msg_limit=None, msg_before=None, expan
         if renderable_count >= limit:
             start_idx = idx
             break
+    # Keep the newest steer inside the window: the backward walk is anchored
+    # to ``source`` (the reader's cursor via msg_before, or the tail when no
+    # cursor is given), so it works while the reader scrolls backwards too.
+    start_idx = _window_start_including_recent_steer(source, start_idx)
     window = source[start_idx:end_idx]
     return window, start_idx
 
 
 _LIMITED_TOOL_CONTENT_MAX_CHARS = 4096
-# Server-side ceiling on the ?msg_limit= tail-window size. A client could
-# otherwise request msg_limit=1000000 and force the server to assemble and
-# serialize an unbounded message payload (the frontend's own pagination grows
-# by ~30 at a time, with one outline-jump path asking for 9999). The ceiling is
-# generous — far above any legitimate visible-row window — so real pagination is
-# unaffected; it only caps the pathological/oversized request. When the request
-# exceeds the ceiling the response is silently clamped and _messages_truncated
-# is set (the existing truncation signal already covers "more rows exist").
-_MAX_MSG_LIMIT = 500
+
 
 
 def _parse_msg_limit(raw):
@@ -13783,8 +13852,11 @@ def _message_summary(messages) -> dict:
     return {"message_count": len(messages), "last_message_at": last_message_at}
 
 
-def _metadata_only_message_summary(sid: str, profile: str | None = None) -> dict:
+def _metadata_only_message_summary(sid: str, profile: str | None = None, sidecar_session=None) -> dict:
     """Return the cheap message summary used by metadata-only session loads.
+
+    ``sidecar_session`` lets callers reuse the session they already loaded
+    instead of reading the sidecar again.
 
     Threads ``profile=`` through to ``get_state_db_session_summary`` so
     background-thread reads land on the correct profile's state.db (per the
@@ -13797,13 +13869,21 @@ def _metadata_only_message_summary(sid: str, profile: str | None = None) -> dict
     sidecar count, keep the sidecar metadata so polling does not loop forever on
     a false "newer transcript" signal.
     """
-    sidecar_session = Session.load_metadata_only(sid)
+    if sidecar_session is None:
+        sidecar_session = Session.load_metadata_only(sid)
     sidecar_count = 0
     sidecar_last_message_at = 0.0
     if sidecar_session:
-        sidecar_count = _numeric_count(getattr(sidecar_session, "_metadata_message_count", None))
-        if sidecar_count <= 0:
-            sidecar_count = _numeric_count(sidecar_session.compact().get("message_count"))
+        sidecar_messages = getattr(sidecar_session, "messages", None)
+        if getattr(sidecar_session, "_loaded_metadata_only", False) or sidecar_messages is None:
+            sidecar_count = _numeric_count(getattr(sidecar_session, "_metadata_message_count", None))
+            if sidecar_count <= 0:
+                compact = getattr(sidecar_session, "compact", None)
+                sidecar_count = _numeric_count(compact().get("message_count")) if callable(compact) else 0
+        else:
+            sidecar_count = len(sidecar_messages or [])
+            if getattr(sidecar_session, "pending_user_message", None):
+                sidecar_count = max(sidecar_count, 1)
         try:
             sidecar_last_message_at = float(getattr(sidecar_session, "updated_at", 0) or 0)
         except (TypeError, ValueError):
@@ -17838,7 +17918,11 @@ def _handle_session_get(handler, parsed) -> bool:
             # state.db rows do not make sidebar polling think the
             # transcript is always newer. Helper threads profile= to
             # honor #2827's TLS-vs-thread fix.
-            metadata_summary = _metadata_only_message_summary(sid, profile=_session_profile)
+            metadata_summary = _metadata_only_message_summary(
+                sid,
+                profile=_session_profile,
+                sidecar_session=s if not load_messages else None,
+            )
         _t2 = _time.monotonic()
         if _diag: _diag.stage("t2_after_state_db_load")
         effective_model = (
@@ -22233,6 +22317,147 @@ def handle_post(handler, parsed) -> bool:
                 "session": public_session_projection(
                     s.compact() | {"messages": s.messages}
                 ),
+            },
+        )
+
+    if parsed.path == "/api/session/delete-steer":
+        # Remove a delivered steer from the transcript (the database) and record
+        # its identity so the settlement merge does not re-append it. Replaces the
+        # frontend-only localStorage tombstone: the deletion is persisted in the
+        # session sidecar and syncs across every machine that loads this session.
+        # Body: {session_id, text}
+        try:
+            require(body, "session_id")
+            require(body, "text")
+        except ValueError as e:
+            return bad(handler, str(e))
+        if _session_is_subagent_view_only(body["session_id"]):
+            return bad(handler, "Subagent sessions are view-only", 400)
+        try:
+            s = get_session(body["session_id"])
+        except KeyError:
+            return bad(handler, "Session not found", 404)
+        raw = str(body.get("text") or "")
+        steer_id = str(body.get("steer_id") or "").strip() or None
+        # Normalize the same way the frontend does: strip the OOB marker and the
+        # workspace prefix, collapse whitespace, lowercase. This is the identity
+        # key stored in session.deleted_steers and matched by the merge.
+        from api.streaming import _steer_deleted_identity
+        # Single source of truth: the same normalization the settlement merge uses
+        # to drop deleted steers (api/streaming.py _steer_deleted_identity).
+        _norm_steer = _steer_deleted_identity
+        normalized = _norm_steer(raw)
+        if not normalized and not steer_id:
+            return bad(handler, "Empty steer text", 400)
+        with _get_session_agent_lock(body["session_id"]):
+            try:
+                s = _resolve_session_under_lock(body["session_id"], s)
+            except KeyError:
+                s = None
+            if s is None:
+                return bad(handler, "Session not found", 404)
+            # Select the row to remove. An explicit steer_id is authoritative:
+            # text fallback may select only an unsaved row without an ID, never
+            # an older completed row carrying a different ID.
+            ds = list(getattr(s, "deleted_steers", None) or [])
+            _dual_key = f"{body['session_id']}:{steer_id}" if steer_id else None
+            # A repeated request is idempotent; do not select the next older
+            # duplicate after the first request already recorded the deletion.
+            already_deleted = bool(
+                (_dual_key and _dual_key in ds)
+                or (normalized and normalized in ds)
+            )
+            _last_match_idx = None
+            if not already_deleted:
+                if steer_id:
+                    for _i, _m in enumerate(s.messages or []):
+                        if isinstance(_m, dict) and _m.get('steer_id') == steer_id:
+                            _last_match_idx = _i
+                if _last_match_idx is None and normalized:
+                    for _i, _m in enumerate(s.messages or []):
+                        if (
+                            isinstance(_m, dict)
+                            and _m.get("role") == "user"
+                            and (
+                                _m.get("display_kind") == "steer"
+                                or "[OUT-OF-BAND USER MESSAGE" in str(_m.get("content") or "")
+                            )
+                            and _norm_steer(_m.get("content")) == normalized
+                            and (not steer_id or not _m.get("steer_id"))
+                        ):
+                            _last_match_idx = _i
+            before = len(s.messages or [])
+            if _last_match_idx is not None:
+                s.messages = [
+                    m for _i, m in enumerate(s.messages or [])
+                    if _i != _last_match_idx
+                ]
+            removed = before - len(s.messages or [])
+            # Record the deletion so the merge skips it on the next settle —
+            # by the dual primary key session_id:steer_id when known,
+            # by normalized text otherwise.
+            _key = _dual_key or normalized
+            if _key and _key not in ds:
+                ds.append(_key)
+            s.deleted_steers = ds
+            s.save()
+            _publish_saved_session(body["session_id"], s)
+            logger.info(
+                "delete-steer %s: removed %d row(s), identity=%r, deleted_steers=%d",
+                body["session_id"], removed, normalized[:60], len(ds),
+            )
+        return j(
+            handler,
+            {
+                "ok": True,
+                "removed": removed,
+                "deleted_steers": list(getattr(s, "deleted_steers", None) or []),
+                "session": public_session_projection(
+                    s.compact() | {"messages": s.messages}
+                ),
+            },
+        )
+
+    if parsed.path == "/api/session/heartbeat":
+        # Persist the turn's processing heartbeat log (Prompt/Steer processing
+        # lines) as durable session state — NOT a message, so the model
+        # never sees it. The UI posts the accumulated lines at settle
+        # (done/cancel) so heartbeat output survives the live-turn wipe.
+        # Body: {session_id, lines: [...]}
+        try:
+            require(body, "session_id")
+        except ValueError as e:
+            return bad(handler, str(e))
+        if _session_is_subagent_view_only(body["session_id"]):
+            return bad(handler, "Subagent sessions are view-only", 400)
+        try:
+            s = get_session(body["session_id"])
+        except KeyError:
+            return bad(handler, "Session not found", 404)
+        lines = [str(x).strip() for x in (body.get("lines") or []) if str(x).strip()]
+        if not lines:
+            return bad(handler, "Empty heartbeat lines", 400)
+        with _get_session_agent_lock(body["session_id"]):
+            try:
+                s = _resolve_session_under_lock(body["session_id"], s)
+            except KeyError:
+                s = None
+            if s is None:
+                return bad(handler, "Session not found", 404)
+            log = list(getattr(s, "processing_log", None) or [])
+            log.extend(lines[-200:])
+            # Retention cap: keep only the most recent 200 lines — the log
+            # is a settle-time heartbeat record, not an archive. Without
+            # this, every settle grows the log by up to 200 lines forever
+            # and Session.to_dict() ships the whole history on every load.
+            s.processing_log = log[-200:]
+            s.save()
+            _publish_saved_session(body["session_id"], s)
+        return j(
+            handler,
+            {
+                "ok": True,
+                "processing_log": list(getattr(s, "processing_log", None) or []),
             },
         )
 

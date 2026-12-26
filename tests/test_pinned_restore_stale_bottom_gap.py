@@ -22,9 +22,12 @@ Sep 6 2026 (CDP probe: paired `_restorePinnedMessageScrollSnapshot` +
 `_setMessageScrollToBottom` writes on every ~300ms scene rebuild, with the
 restore landing up to ~40px above the final tail).
 
-Fix contract: a pinned reader's restore target is the post-rebuild tail
-(`maxTop`) — clamped so a stale `bottom` can never push the target negative —
-which makes the restore idempotent with the follow writer instead of racing it.
+Fix contract: a pinned reader's restore target is the post-rebuild tail —
+`effMaxTop`, the monotonic tail floor `max(live tail, snapshot tail, remembered
+floor)` — so a stale `bottom` can never push the target short or negative, and a
+collapsed post-rebuild scrollHeight read can never teleport the reader to the
+top. This makes the restore idempotent with the follow writer instead of racing
+it.
 The tail-relative contract is preserved: never an absolute `snapshot.top`
 restore, never above the old tail for an unpinned reader (unpinned snapshots
 are still refused here).
@@ -35,33 +38,17 @@ restore sites (`_restorePinnedMessageScrollSnapshot`,
 """
 import json
 import pathlib
-import shutil
 import subprocess
 
 import pytest
 
+from tests._jsfn import function_body as _extract_fn, node_config
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
 
-NODE_BIN = shutil.which("node") or str(pathlib.Path.home() / ".local/bin/node")
-_node_available = pathlib.Path(NODE_BIN).exists()
+NODE_BIN, _node_available = node_config()
 _node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
-
-
-def _extract_fn(src: str, name: str) -> str:
-    marker = f"function {name}"
-    start = src.find(marker)
-    assert start >= 0, f"{name} not found"
-    brace = src.find("{", start)
-    depth = 0
-    for i in range(brace, len(src)):
-        if src[i] == "{":
-            depth += 1
-        elif src[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return src[start: i + 1]
-    raise AssertionError(f"{name} body did not close")
 
 
 _PINNED_RESTORE_HARNESS = """
@@ -117,17 +104,55 @@ def _run_pinned_restore(snapshot_bottom, snapshot_scroll_height, live_scroll_hei
     return json.loads(result.stdout.strip())
 
 
-# ── Executed behavioral tests ────────────────────────────────────────────────
+def _run_pinned_restore_streaming(snapshot_bottom, snapshot_scroll_height, live_scroll_height,
+                                 client_height=1040, snapshot_top=0, initial_top=9000):
+    """Streaming-active variant: chase/streaming on, so the GREW branch
+    must preserve prevTop and let the chase glide (no snap to effMaxTop)."""
+    harness = _PINNED_RESTORE_HARNESS.format(
+        fn_source=_extract_fn(UI_JS, "_restorePinnedMessageScrollSnapshot"),
+        snapshot_bottom=snapshot_bottom,
+        snapshot_scroll_height=snapshot_scroll_height,
+        live_scroll_height=live_scroll_height,
+        client_height=client_height,
+        snapshot_top=snapshot_top,
+        initial_top=initial_top,
+    )
+    harness = harness.replace(
+        "const performance = { now(){ return 1234; } };",
+        "const S = { busy: true, activeStreamId: 'turn-1' };\n"
+        "let _smoothFollowRAF = 1;\n"
+        "const performance = { now(){ return 1234; } };",
+    )
+    result = subprocess.run([NODE_BIN, "-e", harness], capture_output=True, text=True, timeout=30)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr)
+    return json.loads(result.stdout.strip())
+
+
+@_node_tests
+def test_grew_branch_preserves_prevtop_for_chase_glide():
+    """Mid-stream GREW (content grew, reader not clamped, preBottom=80
+    within the 120px window): the restore must preserve prevTop
+    (snapshot.top) and let the chase glide — snapping to effMaxTop
+    covers the 60-110px gap in one write, defeating the smooth glide."""
+    # Flush reader: prevTop = snapMaxTop(9410) - preBottom(80) = 9330.
+    # effMaxTop = max(live 10560-1040=9520, snap 10450-1040=9410) = 9520.
+    # Growth (9520-9410=110px) is within the 200px expansion guard → GREW.
+    m = _run_pinned_restore_streaming(snapshot_bottom=80, snapshot_scroll_height=10450,
+                                      live_scroll_height=10560, client_height=1040,
+                                      snapshot_top=9330, initial_top=9330)
+    assert m["writes"] == [9330], f"GREW must preserve prevTop 9330, got {m['writes']}"
+    assert m["restored"] is True
 
 @_node_tests
 def test_pinned_restore_targets_post_rebuild_tail_not_stale_gap():
-    """Content grew during rebuild (10450->10290+1040=11330 maxTop... concretely:
-    snapshot.bottom=40 captured pre-rebuild; post-rebuild tail moved 40px lower.
-    Restore must land AT the new tail (bottomDistance 0), not 40px short."""
+    """snapshot.bottom=40 captured pre-rebuild is stale. The cold-path restore
+    must land at the monotonic tail floor effMaxTop = max(live tail 10290-1040
+    =9250, snapshot tail 10450-1040=9410) = 9410 — never the stale
+    maxTop-bottom=9210, never short of the tail."""
     m = _run_pinned_restore(snapshot_bottom=40, snapshot_scroll_height=10450,
                             live_scroll_height=10290, client_height=1040)
-    # maxTop = 10290 - 1040 = 9250. Old code: 9250-40 = 9210 (stale gap).
-    assert m["writes"] == [9250], f"expected single write to new tail 9250, got {m['writes']}"
+    assert m["writes"] == [9410], f"expected single write to tail floor 9410, got {m['writes']}"
     assert m["restored"] is True
 
 
@@ -142,12 +167,14 @@ def test_pinned_restore_zero_bottom_unchanged():
 
 @_node_tests
 def test_pinned_restore_targets_tail_even_when_stale_gap_exceeds_maxtop():
-    """Pathological shrink (stale bottom 5000 > new maxTop 1000): the OLD code
-    computed maxTop-bottom = -4000, clamped by the outer Math.max(0,...) into a
-    JUMP TO THE TOP (scrollTop 0). The fix targets the tail exactly — no jump."""
+    """Pathological shrink (stale bottom 5000 > new maxTop 1000): the ORIGINAL
+    code computed maxTop-bottom = -4000, clamped by the outer Math.max(0,...)
+    into a JUMP TO THE TOP (scrollTop 0). The restore targets effMaxTop — the
+    monotonic tail floor, here the snapshot's own tail (10000-1000=9000) — so
+    the reader never jumps to the top; the write is idempotent from initial_top."""
     m = _run_pinned_restore(snapshot_bottom=5000, snapshot_scroll_height=10000,
                             live_scroll_height=2000, client_height=1000)
-    assert m["writes"] == [1000], f"expected tail 1000, got {m['writes']}"
+    assert m["writes"] == [9000], f"expected tail floor 9000, got {m['writes']}"
     assert m["restored"] is True
 
 
@@ -182,8 +209,8 @@ def test_all_pinned_restore_sites_target_post_rebuild_tail():
             f"{fn} still restores to the stale pre-rebuild bottom gap"
         )
     pinned = _extract_fn(UI_JS, "_restorePinnedMessageScrollSnapshot")
-    assert "const target=maxTop;" in pinned, (
-        "_restorePinnedMessageScrollSnapshot must target the post-rebuild tail exactly"
+    assert "const target=effMaxTop;" in pinned, (
+        "_restorePinnedMessageScrollSnapshot must target the post-rebuild tail floor exactly"
     )
     same_frame = _extract_fn(UI_JS, "_restoreMessageScrollSnapshotSameFrame")
     assert "?maxTop" in same_frame.replace(" ", ""), (
@@ -210,13 +237,13 @@ def test_bite_old_formula_fails_executed_contract():
     and confirm the executed harness detects the regression. If this 'bite'
     ever passes, the oracle is not actually sensitive to the bug."""
     fn = _extract_fn(UI_JS, "_restorePinnedMessageScrollSnapshot")
-    assert "const target=maxTop;" in fn, (
+    assert "const target=effMaxTop;" in fn, (
         "production source must have the fix before the bite can be meaningful"
     )
     mutated = fn.replace(
-        "const target=maxTop;",
+        "const target=effMaxTop;",
         "const bottom=Number(snapshot.bottom);"
-        "const target=Number.isFinite(bottom)?maxTop-Math.max(0,bottom):maxTop;",
+        "const target=Number.isFinite(bottom)?effMaxTop-Math.max(0,bottom):effMaxTop;",
     )
     assert mutated != fn, "bite mutation did not change the source"
     harness = _PINNED_RESTORE_HARNESS.format(
@@ -229,6 +256,6 @@ def test_bite_old_formula_fails_executed_contract():
     if result.returncode != 0:
         raise RuntimeError(result.stderr)
     m = json.loads(result.stdout.strip())
-    assert m["writes"] != [9250], (
+    assert m["writes"] != [9410], (
         "bite failed: old formula reproduced the regression but the harness did not detect it"
     )

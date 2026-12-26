@@ -3215,6 +3215,9 @@ def _settle_result_messages(
         msg_text,
         source=source,
         verification_nudge_provenance=verification_nudge_provenance,
+        deleted_steers=getattr(session, 'deleted_steers', None),
+        steer_ids=getattr(session, 'steer_ids', None),
+        session_id=getattr(session, 'session_id', None),
     )
     trusted_agent_input = (
         active_turn_identity.get('trusted_agent_input_text')
@@ -5504,6 +5507,130 @@ def _message_text(value) -> str:
                 parts.append(_message_content_part_text(p))
         return _strip_thinking_markup('\n'.join(parts).strip())
     return _strip_thinking_markup(str(value or '').strip())
+
+
+def _steer_deleted_identity(text) -> str:
+    """Normalize a steer's text to the identity key stored in session.deleted_steers.
+
+    Must match the /api/session/delete-steer endpoint's normalization exactly:
+    strip the [OUT-OF-BAND USER MESSAGE ...] frame, strip the workspace prefix,
+    collapse whitespace, lowercase, cap at 500 chars.
+    """
+    import re as _re
+    t = _message_text(text)
+    t = _re.sub(r'\[OUT-OF-BAND\s+USER\s+MESSAGE(?:\s*(?:—|-)\s*.*?)?\]\s*?(.*?)\s*\[/OUT-OF-BAND\s+USER\s+MESSAGE\]', r'\1', t, flags=_re.S)
+    t = _re.sub(r'^\[Workspace::v1:[^\]]+\]\s*', '', t)
+    return ' '.join(t.split()).lower()[:500]
+
+
+def _is_deleted_steer_row(m, deleted_set, session_id=None) -> bool:
+    """True if m is a steer row whose identity is in deleted_set (session.deleted_steers).
+    The dual primary key is session_id:steer_id — a steer_id alone must
+    never match across chats."""
+    if not deleted_set:
+        return False
+    if not (
+        isinstance(m, dict)
+        and m.get('role') == 'user'
+        and (
+            m.get('display_kind') == 'steer'
+            or '[OUT-OF-BAND USER MESSAGE' in _message_text(m.get('content'))
+        )
+    ):
+        return False
+    # Dual-key only: session_id:steer_id. A bare steer_id must never
+    # match — that is exactly what the session half prevents.
+    if m.get('steer_id') and session_id and f"{session_id}:{m.get('steer_id')}" in deleted_set:
+        return True
+    return _steer_deleted_identity(m.get('content')) in deleted_set
+
+
+def _stamp_steer_ids(messages, steer_ids):
+    """Assign acceptance IDs in transcript order, including candidate rows.
+
+    Replay copies with the same text and timestamp share one ID. Already stamped
+    rows consume their record too, so a later unstamped row cannot incorrectly
+    receive an older duplicate's ID.
+    """
+    ids_by_text = {}
+    for rec in steer_ids or []:
+        if not isinstance(rec, dict) or rec.get('steer_id') is None or rec.get('text') is None:
+            continue
+        identity = _steer_deleted_identity(rec.get('text'))
+        ids_by_text.setdefault(identity, []).append(str(rec['steer_id']))
+
+    replay_ids = {}
+    for msg in messages:
+        if not (
+            isinstance(msg, dict)
+            and msg.get('role') == 'user'
+            and (
+                msg.get('display_kind') == 'steer'
+                or '[OUT-OF-BAND USER MESSAGE' in _message_text(msg.get('content'))
+            )
+        ):
+            continue
+        identity = _steer_deleted_identity(msg.get('content'))
+        replay_key = (identity, msg.get('timestamp'))
+        if replay_key in replay_ids:
+            if not msg.get('steer_id'):
+                msg['steer_id'] = replay_ids[replay_key]
+            continue
+        pending = ids_by_text.get(identity)
+        if not pending:
+            continue
+        current_id = msg.get('steer_id')
+        if current_id:
+            current_id = str(current_id)
+            replay_ids[replay_key] = current_id
+            try:
+                pending.remove(current_id)
+            except ValueError:
+                pass
+            continue
+        steer_id = pending.pop(0)
+        msg['steer_id'] = steer_id
+        replay_ids[replay_key] = steer_id
+
+
+def _drop_deleted_steer_rows(messages, deleted_steers, session_id=None):
+    """Drop deleted steer rows while preserving distinct identical sends.
+
+    A dual ``session_id:steer_id`` marker identifies one steer and removes all
+    of its replay copies. A legacy normalized-text marker drops only the most
+    recent occurrence, so earlier identical sends remain visible.
+    """
+    messages = list(messages or [])
+    deleted_set = set(deleted_steers or [])
+    if not deleted_set:
+        return messages
+
+    def id_deleted(msg):
+        return bool(
+            session_id
+            and isinstance(msg, dict)
+            and msg.get('steer_id')
+            and f"{session_id}:{msg.get('steer_id')}" in deleted_set
+            and _is_deleted_steer_row(msg, deleted_set, session_id)
+        )
+
+    _deleted_last_idx = {}
+    for idx, msg in enumerate(messages):
+        if id_deleted(msg) or not _is_deleted_steer_row(msg, deleted_set, session_id):
+            continue
+        _deleted_last_idx[_steer_deleted_identity(msg.get('content'))] = idx
+
+    kept = []
+    for idx, msg in enumerate(messages):
+        if id_deleted(msg):
+            continue
+        if (
+            _is_deleted_steer_row(msg, deleted_set, session_id)
+            and _deleted_last_idx.get(_steer_deleted_identity(msg.get('content'))) == idx
+        ):
+            continue
+        kept.append(msg)
+    return kept
 
 
 def _assistant_content_part_is_tool_use(part) -> bool:
@@ -8176,9 +8303,23 @@ def _unwrap_steer_row_oob_marker(message: dict) -> None:
     """
     if not isinstance(message, dict):
         return
-    if message.get('role') != 'user' or message.get('display_kind') != 'steer':
+    if message.get('role') != 'user':
+        return
+    # Typed steer row, OR an untyped user row whose content carries the OOB steer marker
+    # (gateway-persisted steers sometimes arrive with display_kind=None but the marker is intact).
+    dk = message.get('display_kind')
+    if dk not in ('steer', None, ''):
         return
     content = message.get('content')
+    # For untyped rows, only proceed if the content actually has the steer marker.
+    if not dk:
+        text = content if isinstance(content, str) else (
+            content[0].get('text', '') if isinstance(content, list) and len(content) == 1
+            and isinstance(content[0], dict) and content[0].get('type') == 'text' else '')
+        if not isinstance(text, str) or '[OUT-OF-BAND USER MESSAGE' not in text:
+            return
+        # Tag it so downstream consumers see it as a steer.
+        message['display_kind'] = 'steer'
     if isinstance(content, str):
         unwrapped = _unwrap_single_oob_frame(content)
         if unwrapped is not None:
@@ -12029,6 +12170,9 @@ def _merge_display_messages_after_agent_result(
     msg_text,
     source: str = "webui",
     verification_nudge_provenance=None,
+    deleted_steers=None,
+    steer_ids=None,
+    session_id=None,
 ):
     """Keep UI transcript durable while allowing model context to compact.
 
@@ -12103,7 +12247,11 @@ def _merge_display_messages_after_agent_result(
     previous_context = _drop_synthetic_control_messages(previous_context)
     result_messages = _drop_synthetic_control_messages(result_messages)
     if not result_messages:
-        return previous_display
+        # Even with no agent delta, honor user deletions. Stamp first so a
+        # dual session_id:steer_id marker also matches an unstamped row.
+        if steer_ids:
+            _stamp_steer_ids(previous_display, steer_ids)
+        return _drop_deleted_steer_rows(previous_display, deleted_steers, session_id)
     active_turn_row_index = _find_active_turn_checkpoint_index(
         result_messages, previous_context, _active_turn_identity, msg_text,
     )
@@ -12357,6 +12505,10 @@ def _merge_display_messages_after_agent_result(
         candidates = turn_candidates
 
     merged = previous_display[:]
+    # Stamp both durable and newly returned rows before deletion matching.
+    # Acceptance records are consumed in transcript order, not by first text.
+    if steer_ids:
+        _stamp_steer_ids(merged + candidates, steer_ids)
     seen = {_message_identity(m) for m in merged}
     current_user_key = _message_identity({'role': 'user', 'content': msg_text})
     current_user_in_candidates = any(
@@ -12492,6 +12644,21 @@ def _merge_display_messages_after_agent_result(
             continue
         if _is_context_compression_marker(msg) and key is not None and key in seen:
             continue
+        if (
+            isinstance(msg, dict)
+            and msg.get('role') == 'user'
+            and key is not None
+            and key in seen
+            and (
+                msg.get('display_kind') == 'steer'
+                or '[OUT-OF-BAND USER MESSAGE' in _message_text(msg.get('content'))
+            )
+        ):
+            # A steer already persisted in the display must not be re-appended
+            # by the settlement merge. The merge races the Stop/cancel path,
+            # which also writes steers; without this gate the same steer lands
+            # twice (observed as idx963 + idx968 in session 9661b053f890).
+            continue
         display_msg = msg
         if (
             ((key is not None and key == current_user_key) or is_current_user_turn or is_active_image_row)
@@ -12506,7 +12673,83 @@ def _merge_display_messages_after_agent_result(
         merged.append(copy.deepcopy(display_msg))
         if key is not None:
             seen.add(key)
-    return merged
+    # Dedup steer rows across the whole merged transcript. The seen-set above is
+    # built from previous_display, which can be a windowed subset that does not
+    # carry an earlier steer; each settle then re-appends the same steer (observed
+    # as 'steer test' landing 8x in session 9661b053f890, idx1073 original + seven
+    # id=None copies). Keep the first occurrence of each distinct steer.
+    # Also drop steers the user deleted (recorded in session.deleted_steers) so
+    # the merge does not re-append them from the AI's context.
+    # Drop deleted steers before deduplication. ID-based markers remove all
+    # replay copies; legacy text markers retain the most-recent-only rule.
+    merged = _drop_deleted_steer_rows(merged, deleted_steers, session_id)
+    _seen_steers = set()
+    _deduped = []
+    for _i, m in enumerate(merged):
+        if (
+            isinstance(m, dict)
+            and m.get('role') == 'user'
+            and (
+                m.get('display_kind') == 'steer'
+                or '[OUT-OF-BAND USER MESSAGE' in _message_text(m.get('content'))
+            )
+        ):
+            _skey = _message_identity(m)
+            if _skey is not None:
+                # P1 fix (#6): include the timestamp in the dedupe key. The
+                # identity tuple is text-only, so two steers the user sent at
+                # different times with the same text collapsed into one. The
+                # settle re-append duplicates carry the original row's identical
+                # timestamp, so they still collapse; distinct sends (different
+                # timestamps) are preserved.
+                _dedupe_key = (_skey, m.get('timestamp'))
+                if _dedupe_key in _seen_steers:
+                    continue
+                _seen_steers.add(_dedupe_key)
+        _deduped.append(m)
+    # Joe's order bug: a new prompt can be appended to the agent context
+    # while the previous turn is still draining its steers, so the merge
+    # can place the newest user row BEFORE the previous turn's steer
+    # rows. Everything from the previous prompt must stay ahead of the
+    # newest prompt. Move steer rows after the current user row that
+    # already existed in previous_display (previous turn's steers) to
+    # just before it, preserving their order. Steers from this turn
+    # (not in previous_display) stay after the prompt.
+    _prev_steer_keys = {
+        _message_identity(m)
+        for m in (previous_display or [])
+        if isinstance(m, dict) and m.get('role') == 'user'
+        and (m.get('display_kind') == 'steer'
+             or '[OUT-OF-BAND USER MESSAGE' in _message_text(m.get('content')))
+    }
+    _cur_idx = next(
+        (i for i, m in enumerate(_deduped)
+         if isinstance(m, dict) and m.get('role') == 'user'
+         and (_message_identity(m) == current_user_key
+              or _looks_like_current_user_turn(m, msg_text))),
+        None,
+    )
+    if _cur_idx is not None and _prev_steer_keys:
+        _moved = []
+        _kept = []
+        for i, m in enumerate(_deduped):
+            if i > _cur_idx and isinstance(m, dict) and m.get('role') == 'user' \
+               and (m.get('display_kind') == 'steer'
+                    or '[OUT-OF-BAND USER MESSAGE' in _message_text(m.get('content'))) \
+               and _message_identity(m) in _prev_steer_keys:
+                _moved.append(m)
+            else:
+                _kept.append(m)
+        if _moved:
+            _insert_at = next(
+                (i for i, m in enumerate(_kept)
+                 if isinstance(m, dict) and m.get('role') == 'user'
+                 and (_message_identity(m) == current_user_key
+                      or _looks_like_current_user_turn(m, msg_text))),
+                len(_kept),
+            )
+            _deduped = _kept[:_insert_at] + _moved + _kept[_insert_at:]
+    return _deduped
 
 
 def _stamp_missing_message_timestamps(messages, *, now: float | None = None) -> int:
@@ -14618,6 +14861,121 @@ def _refresh_cached_agent_primary_runtime_snapshot(agent) -> None:
             rt['is_anthropic_oauth'] = getattr(agent, '_is_anthropic_oauth')
 
 
+def _handoff_pending_steers(old_agent, candidate):
+    """Move pending steers from a replaced cached agent into the new one.
+
+    Copy BEFORE clearing — clearing first would lose the queue. Returns
+    the number of steers transferred.
+    """
+    if old_agent is None or old_agent is candidate:
+        return 0
+    if not callable(getattr(candidate, "steer", None)):
+        return 0
+    try:
+        _parts = vars(old_agent).get("_pending_steer_parts") or []
+    except Exception:
+        return 0
+    moved = 0
+    for _p in _parts:
+        _t = getattr(_p, "text", None) or str(_p)
+        if _t:
+            try:
+                candidate.steer(_t)
+                moved += 1
+            except Exception:
+                pass
+    if moved:
+        try:
+            from agent.interrupt_control import _drop_pending_steers
+            _drop_pending_steers(old_agent)
+        except Exception:
+            try:
+                vars(old_agent)["_pending_steer_parts"] = []
+                vars(old_agent)["_pending_steer"] = None
+            except Exception:
+                pass
+    return moved
+
+
+def _install_webui_steer_hooks(agent, put, session_id):
+    """Install the steer-drain wrapper and per-turn emitter on an agent.
+    Called for the initial agent and for credential-recovery replacements
+    (greptile P2: heal agents ran without the hook, so their steers
+    never emitted steer_delivered)."""
+    # Live steer delivery (Joe's rule): when the agent absorbs a steer
+    # mid-turn, emit it as a stream row so the browser promotes it out of
+    # the pending list BEFORE the agent responds to it. The wrap on
+    # _drain_pending_steer fires at each absorption boundary; the settle
+    # drain suppresses emission via _webui_steer_emit=None. Installed once
+    # per agent (cached agents keep the wrap across turns; only the
+    # per-turn emitter below is refreshed).
+    # Install only when the agent actually has a callable
+    # _drain_pending_steer — legacy agents without it must not fail
+    # before run_conversation().
+    if not getattr(agent, '_webui_steer_drain_wrapped', False) \
+       and callable(getattr(agent, '_drain_pending_steer', None)):
+        _orig_steer_drain = agent._drain_pending_steer
+
+        def _webui_drain_with_emit():
+            _steer_text = _orig_steer_drain()
+            _emit = getattr(agent, '_webui_steer_emit', None)
+            _emitted = getattr(agent, '_webui_steer_emitted', None)
+            _queue = getattr(agent, '_webui_steer_unpromoted', None)
+            if not isinstance(_queue, list):
+                _queue = []
+                try:
+                    agent._webui_steer_unpromoted = _queue
+                except Exception:
+                    pass
+            if _steer_text:
+                _parts = []
+                try:
+                    from agent.interrupt_control import last_drained_steer_parts
+                    _parts = [
+                        str(_part_text or '').strip()
+                        for _part_text, _voice in last_drained_steer_parts(agent, _steer_text)
+                        if str(_part_text or '').strip()
+                    ]
+                except Exception:
+                    logger.debug('[webui] steer part split failed for session %s', session_id, exc_info=True)
+                if not _parts:
+                    # Stand-ins and older agents may not expose interrupt_control.
+                    # Never drop drained text: emit the joined text as one part.
+                    _parts = [str(_steer_text).strip()]
+                for _t in _parts:
+                    if _t and not (isinstance(_emitted, set) and _t in _emitted):
+                        # Queue the drained parts; promote exactly ONE
+                        # per drain boundary (Joe, 2026-12-22: steers
+                        # sent at intervals must each get their own
+                        # turn — prompt output between steers, not
+                        # all merged into one prompt).
+                        _queue.append(_t)
+            if _queue and callable(_emit):
+                try:
+                    _t = _queue.pop(0)
+                    if not (isinstance(_emitted, set) and _t in _emitted):
+                        _emit(_t)
+                        if isinstance(_emitted, set):
+                            _emitted.add(_t)
+                except Exception:
+                    logger.debug('[webui] steer_delivered emit failed for session %s', session_id, exc_info=True)
+            # Drain cycle complete: the next acceptance promotes immediately
+            # again (one steer at a time per cycle).
+            try:
+                agent._webui_steer_first_acceptance = True
+            except Exception:
+                pass
+            return _steer_text
+
+        agent._drain_pending_steer = _webui_drain_with_emit
+        agent._webui_steer_drain_wrapped = True
+    agent._webui_steer_emit = lambda _steer_text, phase='drain': put(
+        'steer_delivered', {'text': _steer_text, 'session_id': session_id, 'phase': phase}
+    )
+    agent._webui_steer_emitted = set()
+    agent._webui_steer_first_acceptance = True
+    agent._webui_steer_unpromoted = []
+
 def _run_agent_streaming(
     session_id,
     msg_text,
@@ -15022,7 +15380,7 @@ def _run_agent_streaming(
         if isinstance(text, str) and text:
             _returned_pending_steer.append(text)
 
-    def _settle_pending_steer():
+    def _settle_pending_steer(completed=False):
         # Single terminal boundary for success, returned errors, exceptions and
         # successful self-heal. Admission closes before the last slot consumer;
         # registry locks never cover SSE writes or Agent drain callbacks.
@@ -15034,25 +15392,81 @@ def _run_agent_streaming(
             target = AGENT_INSTANCES.get(stream_id) or agent
             if stream_id in STREAMS and not cancel_event.is_set():
                 update_active_run(stream_id, phase="finalizing")
+        # Joe's general rule (2026-12-22): after a prompt finishes OR is
+        # canceled, pending steers are NEVER left in the pending box. On
+        # completion they drain into the stream (steer-labeled prompt
+        # boxes); only on cancel do they go back into the prompt box.
+        # So: completion does NOT suppress emission — drain normally and
+        # loop until the unpromoted queue is empty (the wrap emits one
+        # per call). Cancel suppresses emission and queues leftovers.
+        _cancelled = cancel_event.is_set() or not completed
+        _suppressees = [a for a in (agent, target) if a is not None]
+        _prev_emits = {}
+        if _cancelled:
+            for _s in _suppressees:
+                _prev_emits[id(_s)] = getattr(_s, '_webui_steer_emit', None)
+                try:
+                    _s._webui_steer_emit = None
+                except Exception:
+                    pass
         leftovers = list(_returned_pending_steer)
+        # Drain from BOTH the registered instance and the worker's local
+        # `agent`: a self-heal can swap AGENT_INSTANCES while the pending
+        # queue (and the wrap) lives on the other instance. Draining only
+        # one leaves the other's steers stranded (S3 never processed).
+        _drain_targets = []
+        for _cand in (target, agent):
+            if _cand is not None and _cand not in _drain_targets:
+                _drain_targets.append(_cand)
         try:
-            drain = getattr(target, '_drain_pending_steer', None)
-            text = drain() if callable(drain) else None
-            if text:
-                leftovers.append(str(text))
+            for _dt in _drain_targets:
+                drain = getattr(_dt, '_drain_pending_steer', None)
+                if not callable(drain):
+                    continue
+                if _cancelled:
+                    text = drain()
+                    if text:
+                        # One leftover event PER steer (not one joined blob): a joined
+                        # blob loses per-steer identity, so on cancel the 2nd pending
+                        # steer never gets restored. Split into parts like the drain.
+                        try:
+                            from agent.interrupt_control import last_drained_steer_parts
+                            _parts = [str(p or '').strip() for p, _v in
+                                      last_drained_steer_parts(_dt, text) if str(p or '').strip()]
+                        except Exception:
+                            _parts = [str(text)]
+                        leftovers.extend(_parts)
+                else:
+                    # Completion: drain ALL remaining into the stream. The wrap
+                    # emits one per call; loop until the queue is empty.
+                    while True:
+                        text = drain()
+                        _q = getattr(_dt, '_webui_steer_unpromoted', None)
+                        if not text and not (isinstance(_q, list) and _q):
+                            break
         except Exception:
             logger.debug("Failed to drain pending steer for session %s", session_id)
-        if leftovers:
-            put('pending_steer_leftover', {
-                'session_id': session_id, 'text': '\n'.join(leftovers),
-            })
+        finally:
+            if _cancelled:
+                for _s in _suppressees:
+                    try:
+                        _s._webui_steer_emit = _prev_emits.get(id(_s))
+                    except Exception:
+                        pass
+        for _leftover in leftovers:
+            if _leftover:
+                put('pending_steer_leftover', {
+                    'session_id': session_id, 'text': _leftover,
+                })
 
     def put(event, data):
         nonlocal _stream_end_published
-        if event in ('done', 'apperror', 'stream_end'):
-            _settle_pending_steer()
+        if event in ('done', 'apperror', 'stream_end', 'cancel'):
+            _settle_pending_steer(event in ('done', 'stream_end'))
         # If cancelled, drop all further events except the cancel event itself
-        if cancel_event.is_set() and not _success_writeback_committed and event not in ('cancel', 'apperror'):
+        # and pending_steer_leftover (terminal settlement must emit leftovers
+        # so the browser can restore them into the prompt box).
+        if cancel_event.is_set() and not _success_writeback_committed and event not in ('cancel', 'apperror', 'pending_steer_leftover'):
             return
         event_id = None
         if run_journal is not None:
@@ -15193,8 +15607,19 @@ def _run_agent_streaming(
                 if cache_signature is not None:
                     from api.config import SESSION_AGENT_CACHE, SESSION_AGENT_CACHE_LOCK
                     with SESSION_AGENT_CACHE_LOCK:
+                        _old_entry = SESSION_AGENT_CACHE.get(session_id)
                         SESSION_AGENT_CACHE[session_id] = (candidate, cache_signature)
                         SESSION_AGENT_CACHE.move_to_end(session_id)
+                    # Steer handoff: if a NEW agent replaced a cached one,
+                    # pending steers accepted into the old agent's queue must
+                    # move to the new agent, or they drain only at settle —
+                    # hours later, appended mid-tool-block near the tail.
+                    # (The dual-target settle drain stays as the safety net.)
+                    try:
+                        _old_agent = _old_entry[0] if _old_entry else None
+                        _handoff_pending_steers(_old_agent, candidate)
+                    except Exception:
+                        logger.debug("Steer handoff on agent replacement failed", exc_info=True)
                 if not ephemeral:
                     try:
                         # Pure in-memory bookkeeping; no Agent/provider call.
@@ -16766,6 +17191,9 @@ def _run_agent_streaming(
                 return
             if not ephemeral:
                 _put_session_memory_status(put, session_id, stream_id, _profile_home)
+
+            _install_webui_steer_hooks(agent, put, session_id)
+
 
             # Cache publication is already fenced with Stop above. Keep LRU
             # eviction and any memory-provider close outside the stream lock.
@@ -18799,7 +19227,7 @@ def _run_agent_streaming(
                 else None
             )
             # (reasoning trace already attached + saved above, before s.save())
-            _settle_pending_steer()
+            _settle_pending_steer(completed=True)
             # /goal parity: after a successful assistant turn, run the Hermes
             # GoalManager judge before terminal done/stream_end events. The
             # frontend surfaces the status line and queues continuation_prompt as
@@ -19192,6 +19620,10 @@ def _run_agent_streaming(
                     # Delta callbacks close over `agent`; the replacement, not
                     # the failed original, owns any successful retry output.
                     agent = _heal_agent
+                    # Greptile P2: install the same steer-delivery hooks on
+                    # the replacement, or its steers never emit
+                    # steer_delivered and stay pending until settlement.
+                    _install_webui_steer_hooks(_heal_agent, put, session_id)
                     _agent_sig = _compute_agent_cache_signature(
                         resolved_model,
                         resolved_api_key,
@@ -19747,6 +20179,55 @@ def _run_agent_streaming(
 _LOCAL_STEERABLE_PHASES = frozenset({"starting", "running"})
 
 
+def _emit_acceptance(agent, text: str) -> None:
+    """Tag a steer as ACCEPTED into the running prompt (Joe's steer choreography).
+
+    Joe's spec: a steer sits in the composer's pending-steers area (marked
+    delivered/committed) and only moves INTO the stream at the agent's next
+    tool-result boundary (the drain). The FIRST acceptance in a drain cycle
+    promotes immediately (phase='drain') so at least one steer is processed
+    from the pending steers and copied into the stream right away — one at a
+    time is fine; subsequent acceptances emit phase='acceptance' and wait for
+    the drain. The drain-time emission (phase='drain') later promotes the rest
+    into the stream at the tail.
+
+    This replaces the old acceptance-time promotion (which rendered the steer in
+    the stream the moment it was accepted, so steers "instantly hit the stream"
+    instead of sitting in the pending area). Acceptance no longer adds to
+    _webui_steer_emitted, so the drain-time emission still fires for the same
+    steer (it dedupes against its own set); the two emissions are distinct
+    actions (pending-box mark vs stream promotion), not duplicates.
+    """
+    _emit = getattr(agent, '_webui_steer_emit', None)
+    if not callable(_emit):
+        return
+    _t = str(text or '').strip()
+    if not _t:
+        return
+    try:
+        # Joe (2026-12-22): at least one steer must be immediately processed from
+        # the pending steers and copied into the stream — one at a time is fine.
+        # So the FIRST acceptance in a drain cycle promotes immediately
+        # (phase='drain'); subsequent acceptances stay in the pending box
+        # (phase='acceptance') until the next drain boundary. The drain wrap
+        # resets the first-acceptance flag, so each boundary cycle promotes
+        # exactly one steer immediately.
+        _first = getattr(agent, '_webui_steer_first_acceptance', True)
+        if _first:
+            _emit(_t, phase='drain')
+            _emitted = getattr(agent, '_webui_steer_emitted', None)
+            if isinstance(_emitted, set):
+                _emitted.add(_t)
+            try:
+                agent._webui_steer_first_acceptance = False
+            except Exception:
+                pass
+        else:
+            _emit(_t, phase='acceptance')
+    except Exception:
+        logger.debug('[webui] acceptance steer_delivered emit failed', exc_info=True)
+
+
 def _steer_bound_stream(sid: str, stream_id: str, text: str) -> dict | None:
     """Deliver to a verified live worker; None retains cache-only compatibility.
 
@@ -19754,6 +20235,7 @@ def _steer_bound_stream(sid: str, stream_id: str, text: str) -> dict | None:
     """
     from api import config as cfg
 
+    _pending_acceptance = None
     with cfg.STREAMS_LOCK:
         agent = cfg.AGENT_INSTANCES.get(stream_id)
         owner = cfg.stream_owner_session_id(stream_id)
@@ -19793,7 +20275,14 @@ def _steer_bound_stream(sid: str, stream_id: str, text: str) -> dict | None:
         except Exception:
             logger.debug("Stream-bound steer failed for session %s", sid, exc_info=True)
             return {"accepted": False, "fallback": "steer_error", "stream_id": stream_id}
-        return {"accepted": accepted, "fallback": None, "stream_id": stream_id}
+        # Greptile P1: _emit_acceptance() calls put() (journal writes) —
+        # publishing under STREAMS_LOCK delays Stop across chats. Defer
+        # the emission until after the lock is released.
+        _pending_acceptance = (agent, text) if accepted else None
+        result = {"accepted": accepted, "fallback": None, "stream_id": stream_id}
+    if _pending_acceptance:
+        _emit_acceptance(*_pending_acceptance)
+    return result
 
 
 def _deliver_gateway_steer(sid: str, result: dict, text: str) -> dict:
@@ -19827,6 +20316,77 @@ def _deliver_gateway_steer(sid: str, result: dict, text: str) -> dict:
     return result
 
 
+def _clear_steer_tombstone(sid: str, text: str, steer_id=None) -> None:
+    """Drop delete tombstones for PREVIOUS attempts of this text — never the
+    marker for this attempt's own steer_id. A delete recorded after this
+    attempt's acceptance must survive (the user dismissed it); clearing its
+    own marker would let a later settlement or state sync resurrect the
+    instruction. Runs under the per-session lock — the same one
+    /api/session/delete-steer holds — and re-reads the CURRENT deleted_steers
+    list before changing it, so a concurrent delete from another tab is not
+    clobbered (greptile P1 #4995311054)."""
+    _norm = _steer_deleted_identity(text)
+    _prev_ids = []
+    if steer_id:
+        try:
+            _prevsession = get_session(sid)
+            for _r in (getattr(_prevsession, 'steer_ids', None) or []):
+                if isinstance(_r, dict) and _r.get('steer_id') != str(steer_id) \
+                        and _steer_deleted_identity(_r.get('text')) == _norm:
+                    _prev_ids.append(str(_r.get('steer_id')))
+        except Exception:
+            pass
+    if not _norm and not _prev_ids:
+        return
+    try:
+        with _get_session_agent_lock(sid):
+            try:
+                _tsession = get_session(sid)
+            except KeyError:
+                return
+            _ds = list(getattr(_tsession, "deleted_steers", None) or [])
+            _changed = False
+            if _norm and _norm in _ds:
+                _ds = [d for d in _ds if d != _norm]
+                _changed = True
+            # Clear only previous-attempt dual markers, never this attempt's.
+            for _pid in _prev_ids:
+                _dual = f"{sid}:{_pid}"
+                if _dual in _ds:
+                    _ds = [d for d in _ds if d != _dual]
+                    _changed = True
+            if _changed:
+                _tsession.deleted_steers = _ds
+                _tsession.save()
+    except Exception:
+        logger.debug("steer tombstone clear failed for session %s", sid, exc_info=True)
+
+
+def _deliver_steer_with_tombstone(sid: str, result: dict, text: str, steer_id=None) -> dict:
+    """Deliver the steer, then clear its delete tombstone ONLY when delivery is
+    accepted. Clearing it up front (the old behavior) meant a re-sent steer that
+    was rejected — no_cached_agent / not_running / stream_dead — still dropped its
+    tombstone, so a later settlement merge could resurrect the deleted row
+    (greptile P1 #4995311046). Keeping the deletion until acceptance is what the
+    user expects: a rejected re-send leaves the steer deleted."""
+    delivered = _deliver_gateway_steer(sid, result, text)
+    if isinstance(delivered, dict) and delivered.get("accepted"):
+        if steer_id:
+            # Use the canonical loader and persist the acceptance record. The
+            # old api.sessions import raised ImportError and was swallowed,
+            # leaving settlement without the ID needed to honor the deletion.
+            # Keep this lock scope separate from _clear_steer_tombstone(): the
+            # session agent lock is non-reentrant.
+            with _get_session_agent_lock(sid):
+                _s = get_session(sid)
+                _ids = list(getattr(_s, 'steer_ids', None) or [])
+                _ids.append({'steer_id': str(steer_id), 'text': _steer_deleted_identity(text)})
+                _s.steer_ids = _ids[-50:]
+                _s.save()
+        _clear_steer_tombstone(sid, text, steer_id)
+    return delivered
+
+
 def _handle_chat_steer(handler, body: dict) -> bool:
     """Inject a /steer payload into the active agent for a session.
 
@@ -19858,10 +20418,17 @@ def _handle_chat_steer(handler, body: dict) -> bool:
 
     sid = str((body or {}).get("session_id", "") or "").strip()
     text = str((body or {}).get("text", "") or "").strip()
+    steer_id = str((body or {}).get("steer_id", "") or "").strip() or None
     if not sid:
         return bad(handler, "session_id required")
     if not text:
         return bad(handler, "text required")
+
+    # The delete tombstone for this text is cleared ONLY after the steer is
+    # accepted (see _deliver_steer_with_tombstone / _clear_steer_tombstone), so a
+    # rejected re-send keeps its deletion and a concurrent delete from another tab
+    # is not clobbered. The frontend already clears its own browser tombstone on a
+    # fresh send.
 
     # A compression rotates agent.session_id without replacing the running
     # worker. Resolve the stream-bound instance BEFORE consulting the reusable
@@ -19874,7 +20441,7 @@ def _handle_chat_steer(handler, body: dict) -> bool:
     if stream_id:
         result = _steer_bound_stream(sid, stream_id, text)
         if result is not None:
-            return j(handler, _deliver_gateway_steer(sid, result, text))
+            return j(handler, _deliver_steer_with_tombstone(sid, result, text, steer_id))
 
     with _cfg.SESSION_AGENT_CACHE_LOCK:
         cached = _cfg.SESSION_AGENT_CACHE.get(sid)
@@ -19894,9 +20461,9 @@ def _handle_chat_steer(handler, body: dict) -> bool:
                     with _cfg.ACTIVE_RUNS_LOCK:
                         active_run = dict((_cfg.ACTIVE_RUNS or {}).get(str(active_stream_id)) or {})
                     if active_run.get("backend") == "gateway":
-                        return j(handler, _deliver_gateway_steer(sid, {
+                        return j(handler, _deliver_steer_with_tombstone(sid, {
                             "accepted": False, "fallback": "gateway_steer_queued",
-                            "stream_id": active_stream_id}, text))
+                            "stream_id": active_stream_id}, text, steer_id))
                 except Exception:
                     logger.warning(
                         "Gateway ownership lookup failed before steer fallback for session=%s stream_id=%s",
@@ -19945,6 +20512,7 @@ def _handle_chat_steer(handler, body: dict) -> bool:
     # owns this run: Gateway resolves to its own outcome, the explicit local
     # tag may enqueue, and a missing, empty, or foreign backend fails closed.
     result = {"accepted": False, "fallback": "stream_dead", "stream_id": None}
+    _pending_acceptance = None
     with _cfg.STREAMS_LOCK:
         if active_stream_id in _cfg.STREAMS:
             owner = _cfg.stream_owner_session_id(active_stream_id)
@@ -19970,10 +20538,14 @@ def _handle_chat_steer(handler, body: dict) -> bool:
                         result = {"accepted": False, "fallback": "steer_error",
                                   "stream_id": active_stream_id}
                     else:
+                        # Greptile P1: defer _emit_acceptance() until after
+                        # STREAMS_LOCK is released (put() does journal writes).
+                        _pending_acceptance = (agent, text) if accepted else None
                         result = {"accepted": accepted, "fallback": None,
                                   "stream_id": active_stream_id}
-
-    return j(handler, _deliver_gateway_steer(sid, result, text))
+    if _pending_acceptance:
+        _emit_acceptance(*_pending_acceptance)
+    return j(handler, _deliver_steer_with_tombstone(sid, result, text, steer_id))
 
 
 # Bound on how long a server settle waits for the owning session's lock before
@@ -20074,6 +20646,47 @@ def cancel_stream(
                 _agent.interrupt(reason or "Cancelled by user")
             except Exception:
                 logger.debug("Failed to interrupt agent for stream %s", stream_id, exc_info=True)
+
+
+def _emit_cancel_pending_steer_leftovers(agent, q, session_id):
+    """Queue pending_steer_leftover frames BEFORE the cancel frame.
+
+    Stop can finish while the provider call is still unwinding: the
+    worker's finally may queue leftovers after the SSE relay has
+    already stopped and the browser has closed its EventSource. The
+    cancel path must settle accepted pending steers itself, before
+    queuing 'cancel', so the browser can restore them into the
+    prompt box."""
+    if not agent or not q:
+        return
+    try:
+        # Drain the queue (clearing it, so the worker's finally does not
+        # re-emit the same leftovers) and split per-steer via
+        # last_drained_steer_parts — the same single settlement path as
+        # _settle_pending_steer, so both paths report the same leftovers.
+        drain = getattr(agent, '_drain_pending_steer', None)
+        if callable(drain):
+            try:
+                text = drain()
+            except Exception:
+                text = None
+            if text:
+                try:
+                    from agent.interrupt_control import last_drained_steer_parts
+                    _parts = [str(p or '').strip() for p, _v in
+                              last_drained_steer_parts(agent, text) if str(p or '').strip()]
+                except Exception:
+                    _parts = [str(text)]
+                for _leftover in _parts:
+                    if _leftover:
+                        try:
+                            q.put_nowait(('pending_steer_leftover', {
+                                'session_id': session_id, 'text': _leftover,
+                            }))
+                        except Exception:
+                            pass
+    except Exception:
+        pass
 
 
 def _cancel_stream_impl(
@@ -20415,12 +21028,29 @@ def _cancel_stream_impl(
                     if _pending_user and _msgs_for_recovery is not None:
                         _last_user = None
                         _last_user_idx = None
-                        for _idx in range(len(_msgs_for_recovery) - 1, -1, -1):
-                            _m = _msgs_for_recovery[_idx]
-                            if isinstance(_m, dict) and _m.get('role') == 'user':
-                                _last_user = _m
-                                _last_user_idx = _idx
-                                break
+                        # Prefer the current turn's OWN user row (matched by turn
+                        # token) over merely the latest user row. A mid-turn steer is
+                        # also a role==user row; when it is the latest one it shadows
+                        # the turn's real prompt, so Stop fails to see the prompt as
+                        # already-persisted and re-appends it (double-persist).
+                        if _cancel_turn_token:
+                            for _idx in range(len(_msgs_for_recovery) - 1, -1, -1):
+                                _m = _msgs_for_recovery[_idx]
+                                if (
+                                    isinstance(_m, dict)
+                                    and _m.get('role') == 'user'
+                                    and _m.get('_active_turn_token') == _cancel_turn_token
+                                ):
+                                    _last_user = _m
+                                    _last_user_idx = _idx
+                                    break
+                        if _last_user is None:
+                            for _idx in range(len(_msgs_for_recovery) - 1, -1, -1):
+                                _m = _msgs_for_recovery[_idx]
+                                if isinstance(_m, dict) and _m.get('role') == 'user':
+                                    _last_user = _m
+                                    _last_user_idx = _idx
+                                    break
                         _already_persisted = False
                         if _last_user is not None:
                             _last_content = _last_user.get('content')
@@ -20718,6 +21348,10 @@ def _cancel_stream_impl(
             except Exception:
                 logger.debug("Failed to note cancel event_id %s for stream %s", _cancel_event_id, stream_id, exc_info=True)
         try:
+            # Settle accepted pending steers BEFORE the cancel frame — the
+            # relay stops on 'cancel' and the browser closes its
+            # EventSource, so leftovers queued later are never received.
+            _emit_cancel_pending_steer_leftovers(agent, q, _cancel_session_id)
             _payload = _cancel_event_payload('Cancelled by user', session=_cancel_session_payload)
             if reason:
                 _payload['message'] = str(reason)

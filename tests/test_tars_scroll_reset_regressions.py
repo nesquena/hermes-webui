@@ -19,6 +19,22 @@ def _function_body(src: str, signature: str) -> str:
     raise AssertionError(f"function body not found: {signature}")
 
 
+def _function_body_top_level(src: str, signature: str) -> str:
+    """Extract a top-level function's body by cutting at the next top-level
+    ``function`` declaration.
+
+    The brace-walk ``_function_body`` miscounts braces inside string/template
+    literals (e.g. renderMessages, whose body drifted past depth 0), so large
+    functions need the column-0 boundary instead. Top-level functions in the
+    static JS files all start at column 0, so ``\\nfunction `` is a safe cut.
+    """
+    start = src.index(signature)
+    nxt = src.find("\nfunction ", start + len(signature))
+    if nxt < 0:
+        raise AssertionError(f"no top-level boundary after: {signature}")
+    return src[start:nxt]
+
+
 def _scroll_listener_block() -> str:
     start = UI_JS.index("el.addEventListener('scroll'")
     return UI_JS[start : UI_JS.index("})();", start)]
@@ -68,21 +84,39 @@ def test_scroll_to_bottom_settles_across_late_markdown_layout_growth():
 def test_scroll_to_bottom_writes_scroll_position_immediately_before_delayed_settle():
     scroll = _function_body(UI_JS, "function scrollToBottom")
 
-    immediate_idx = scroll.index("_setMessageScrollToBottom();")
-    settle_idx = scroll.index("_settleMessageScrollToBottom(false, true)")
+    # The Glide refactor (bfd9456a6) replaced the direct _setMessageScrollToBottom(true)
+    # write with the named Glide API: jumpToBottom() (instant hard snap) in the
+    # instant / Auto-follow-off branch, glideToBottom() (smooth chase) in the smooth
+    # branch. Both write the scroll position synchronously BEFORE the delayed
+    # ResizeObserver settle is scheduled in the same branch.
+    jump_idx = scroll.index("jumpToBottom();")
+    settle_true_idx = scroll.index("_settleMessageScrollToBottom(false, true)")
+    glide_idx = scroll.index("glideToBottom();")
+    settle_false_idx = scroll.index("_settleMessageScrollToBottom(false, false)")
 
-    assert immediate_idx < settle_idx, (
-        "scrollToBottom() must write scrollTop synchronously before scheduling the "
-        "ResizeObserver settle; otherwise a DOM-rebuild scroll event can cancel the "
-        "delayed settle and strand the viewport at the top"
+    assert jump_idx < settle_true_idx, (
+        "scrollToBottom() must write scrollTop synchronously (jumpToBottom) before "
+        "scheduling the ResizeObserver settle; otherwise a DOM-rebuild scroll event "
+        "can cancel the delayed settle and strand the viewport at the top"
+    )
+    assert glide_idx < settle_false_idx, (
+        "the smooth branch must glide to the tail before scheduling its delayed settle"
     )
 
 
 def test_message_scroll_listener_does_not_downgrade_explicit_bottom_pin_on_first_near_bottom_event():
     listener_block = _scroll_listener_block()
     set_bottom = _function_body(UI_JS, "function _setMessageScrollToBottom")
+    move = _function_body(UI_JS, "function _moveMessages")
 
-    assert "_nearBottomCount=2" in set_bottom
+    # The Glide refactor moved the pin-state seeding out of the thin
+    # _setMessageScrollToBottom wrapper into _moveMessages (the shared Glide core it
+    # delegates to): a pinned explicit bottom write seeds _nearBottomCount=2 so the
+    # first near-bottom scroll event doesn't downgrade the pin.
+    assert "asBottom:true" in set_bottom, (
+        "_setMessageScrollToBottom must route through the Glide core aimed at the tail"
+    )
+    assert "if(pin) _nearBottomCount=2;" in move
     assert "_scrollPinned=_nearBottomCount>=2" not in listener_block
     assert "if(_nearBottomCount>=2){" in listener_block
     assert "_scrollPinned=false" in listener_block
@@ -101,13 +135,19 @@ def test_user_scroll_cancels_delayed_bottom_settling():
     assert "_lastNonMessageScrollIntentMs=performance.now();" in record
     assert "_scrollPinned=false" in record
     # scrollIfPinned() may now re-pin auto-follow (#5544), but ONLY when the
-    # reader has genuinely returned to the true bottom tail (<=80px) AND no
-    # recent scroll intent is active — it must never fight a manual scroll-up.
-    # Assert those guards are present instead of the old "bail unconditionally
-    # when unpinned" lock.
+    # reader has genuinely returned to the true bottom tail AND no recent
+    # scroll intent is active — it must never fight a manual scroll-up. Since
+    # the manual-scroll detach-shake fix (c8459dab9) the threshold is dynamic:
+    # an explicitly-detached reader (wheel/touch/keyboard-up or jump takeover)
+    # must return to <=20px to re-pin; a reader who merely lost the pin
+    # re-pins at <=80px. Assert both halves of that contract.
     _pinned_compact = pinned.replace(" ", "")
-    assert "_messageBottomDistance()>80" in _pinned_compact, (
-        "scrollIfPinned() re-pin must require the true bottom tail (<=80px), not mere proximity"
+    assert "rePinThreshold=_messageExplicitDetach?20:80" in _pinned_compact, (
+        "scrollIfPinned() re-pin threshold must be dynamic: <=20px for an "
+        "explicitly-detached reader, <=80px for a reader who merely lost the pin"
+    )
+    assert "_messageBottomDistance()>rePinThreshold" in _pinned_compact, (
+        "scrollIfPinned() re-pin must bail beyond the dynamic threshold, not mere proximity"
     )
     assert "_recentMessageWheelIntent()" in _pinned_compact and "_recentMessageKeyScrollIntent()" in _pinned_compact, (
         "scrollIfPinned() re-pin must bail on recent wheel/key scroll intent so it can't fight a reader"
@@ -148,13 +188,15 @@ def test_scroll_to_bottom_flushes_deferred_active_refresh_after_explicit_repin()
 
 
 def test_preserve_scroll_restores_unpinned_viewport_after_dom_rebuild():
-    render = _function_body(UI_JS, "function renderMessages")
+    # renderMessages is huge and its body contains braces inside string/template
+    # literals, so the brace-walk extractor drifts; use the top-level boundary.
+    render = _function_body_top_level(UI_JS, "function renderMessages")
     after_render = _function_body(UI_JS, "function _scrollAfterMessageRender")
     follow = _function_body(UI_JS, "function _followMessagesAfterDomReplace")
     capture = _function_body(UI_JS, "function _captureMessageScrollSnapshot")
     restore = _function_body(UI_JS, "function _restoreMessageScrollSnapshot")
 
-    snapshot_idx = render.index("const scrollSnapshot=(preserveScroll||_messageUserUnpinned)?_captureMessageScrollSnapshot():null")
+    snapshot_idx = render.index("const scrollSnapshot=(preserveScroll||_messageUserUnpinned||_scrollPinned)?_captureMessageScrollSnapshot():null")
     inner_idx = render.index("const inner=$('msgInner')")
     final_scroll_idx = render.rindex("_scrollAfterMessageRender(preserveScroll, scrollSnapshot)")
 
@@ -200,11 +242,32 @@ def test_pinned_preserve_scroll_uses_bottom_distance_before_viewport_anchor():
     same_frame = _function_body(UI_JS, "function _restoreMessageScrollSnapshotSameFrame")
 
     assert "snapshot.pinned!==true||snapshot.userUnpinned===true" in helper
-    # Bounce fix (Sep 6 2026): pinned restore targets the POST-rebuild tail
-    # (maxTop) exactly — the pre-rebuild `bottom` gap is stale after the
-    # rebuild grew content, and restoring to maxTop-bottom raced the follow
-    # writer's bottom snap across paint frames (visible bounce mid-stream).
-    assert "const target=maxTop;" in helper
+    # Hybrid restore contract (option C): a pinned follower restores its
+    # BOTTOM-RELATIVE gap (maxTop - preBottom) against the NEW maxTop in the
+    # mid-stream branch — the tail-relative invariant, not the viewport anchor.
+    # The old explicit shrink detection (`if(el.scrollHeight < prevHeight)`) was
+    # merged into this single mid-stream write: on a SHRINK — content above the
+    # viewport settling, e.g. a tall tool row compacting — scrollHeight drops and
+    # the browser clamps scrollTop down, stranding the pinned reader below the new
+    # tail; this write re-anchors them to newMaxTop-preBottom in the same frame. On
+    # a GROW it puts a pinned flush reader back at the tail the innerHTML wipe
+    # clamped away, and the chase eases it toward the new tail between rebuilds.
+    assert "const preBottom=Number(snapshot.bottom)||0;" in helper
+    # Mid-stream is a two-branch write (staccato fix + monotonic tail floor):
+    # CLAMPED (prevTop past the new effMaxTop — the innerHTML wipe collapsed
+    # scrollHeight and the browser clamped the reader up): restore the
+    # bottom-relative gap effMaxTop-preBottom against the tail floor. GREW (the
+    # normal streaming case): leave scrollTop where it is and let the velocity
+    # chase glide — hard-writing the gap on every chunk moves a flush reader in
+    # discrete chunk-height steps (the residual staccato). effMaxTop is the
+    # monotonic tail floor (max of current, snapshot, and remembered tail) so a
+    # collapsed virtualized scrollHeight cannot teleport the reader to the top.
+    assert "if(prevTop>effMaxTop){" in helper
+    assert "el.scrollTop=Math.max(0,Math.min(effMaxTop-preBottom,effMaxTop));" in helper
+    assert "el.scrollTop=Math.min(prevTop,effMaxTop);" in helper
+    assert "const effMaxTop=Math.max(maxTop,snapMaxTop,tailFloor);" in helper
+    # Pin state kept + near-bottom counter seeded so the first near-bottom scroll
+    # event doesn't downgrade the pin.
     assert "_messageUserUnpinned=false;" in helper
     assert "_scrollPinned=true;" in helper
     assert "_nearBottomCount=2;" in helper

@@ -35,7 +35,9 @@ def test_user_render_uses_stripped_display_content_without_preempting_context_ca
     assert loop_end != -1, "assistant render branch not found after user branch"
     render_prefix = src[loop_start:loop_end]
 
-    display_idx = render_prefix.find("const displayContent=isUser?_stripAttachedFilesMarkerForDisplay(_stripWorkspaceDisplayPrefix(content)):content;")
+    # The OOB-marker stripper is nested inside the display chain (ui.js render
+    # loop): attached-files -> workspace-prefix -> OOB marker.
+    display_idx = render_prefix.find("const displayContent=isUser?_stripAttachedFilesMarkerForDisplay(_stripWorkspaceDisplayPrefix(_stripOobMarker(content))):content;")
     context_idx = render_prefix.find("if(_isContextCompactionMessage(m))")
     user_idx = render_prefix.find("if(isUser)")
     assert display_idx != -1, "display content stripper not used in render loop"
@@ -47,5 +49,7 @@ def test_user_render_uses_stripped_display_content_without_preempting_context_ca
     # already-stripped displayContent, so the invariant holds either way.
     assert ("_renderUserFencedBlocks(displayContent)" in render_prefix or
             "_getCachedRender(displayContent, isUser)" in render_prefix)
-    assert "const newRawText=String(displayContent).trim();" in render_prefix
+    # The row's raw text is seeded from the stripped displayContent; the
+    # steer-combine rewrite seeds it via steerCombineText (newRawText aliases it).
+    assert "let steerCombineText=String(displayContent).trim();" in render_prefix
     assert "row.dataset.rawText=newRawText;" in render_prefix

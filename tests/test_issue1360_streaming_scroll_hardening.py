@@ -2,25 +2,12 @@
 
 from pathlib import Path
 
+from tests._jsfn import function_body as _extract_function
+
 REPO = Path(__file__).parent.parent
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
 MESSAGES_JS = (REPO / "static" / "messages.js").read_text(encoding="utf-8")
 STYLE_CSS = (REPO / "static" / "style.css").read_text(encoding="utf-8")
-
-
-def _extract_function(src: str, name: str) -> str:
-    marker = f"function {name}("
-    idx = src.find(marker)
-    assert idx != -1, f"{name} not found"
-    depth = 0
-    for i, ch in enumerate(src[idx:], idx):
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return src[idx:i + 1]
-    raise AssertionError(f"Could not extract {name}")
 
 
 def test_messages_scroller_disables_browser_scroll_anchoring_on_desktop():

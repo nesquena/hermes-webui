@@ -115,6 +115,10 @@ def _run(command: str, script_body: str, *, registry_error: bool = False, start_
         vm.runInContext({json.dumps(MESSAGES_JS)}, ctx);
         ctx.__msgInput = msgInput;
         ctx.__release = () => releaseCommands();
+        // The instant-feedback reorder awaits _yieldToPaint(), which needs a
+        // firing rAF/setTimeout; this realm stubs both. Resolve it like the
+        // browser's paint yield does (test_issue9237 harness pattern).
+        vm.runInContext("_yieldToPaint = function(){{ return Promise.resolve(); }};", ctx);
         vm.runInContext(`
           globalThis.__saves = [];
           _handleComposerDraftPostFailure = () => {{}};

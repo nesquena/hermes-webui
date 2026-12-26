@@ -52,6 +52,7 @@ from pathlib import Path
 import pytest
 
 from tests.js_source_extract import extract_function
+from tests._jsfn import function_body
 
 ROOT = Path(__file__).resolve().parents[1]
 UI_JS = (ROOT / "static" / "ui.js").read_text(encoding="utf-8")
@@ -64,21 +65,11 @@ def js(*names):
 
 
 def _function_body(src: str, name: str) -> str:
-    marker = f"function {name}("
-    start = src.find(marker)
-    assert start != -1, f"{name} not found"
-    brace = src.find("{", start)
-    assert brace != -1, f"{name} body not found"
-    depth = 0
-    for idx in range(brace, len(src)):
-        ch = src[idx]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return src[brace + 1 : idx]
-    raise AssertionError(f"{name} body not closed")
+    # Shared state-aware extractor (tests/_jsfn.function_body): the local naive
+    # brace counter trips on the braces inside renderMessages' string/template
+    # literals — the rewritten renderMessages carries several — so the body
+    # never "closed" and extraction raised.
+    return function_body(src, name)
 
 
 def run_node(script):

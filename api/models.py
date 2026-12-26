@@ -223,6 +223,12 @@ _LEGACY_SIDECAR_FACTS_LOCK = threading.Lock()
 _LEGACY_SIDECAR_FACTS: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()
 _LEGACY_SIDECAR_FACTS_MAX = 2000
 
+# Older sidecars can store steer_ids after messages. Cache only that small
+# field by stat signature so metadata polls do not rescan the transcript.
+_LEGACY_STEER_IDS_LOCK = threading.Lock()
+_LEGACY_STEER_IDS_CACHE: "collections.OrderedDict[tuple, list]" = collections.OrderedDict()
+_LEGACY_STEER_IDS_CACHE_MAX = 2000
+
 # ---------------------------------------------------------------------------
 # Stale temp-file cleanup
 # ---------------------------------------------------------------------------
@@ -1965,6 +1971,20 @@ class Session:
         # instead of silently normalizing a dict/string to an empty transcript.
         self.messages = messages if messages is not None else []
         self.tool_calls = tool_calls or []
+        # #steer-delete: normalized-text identities of steers the user deleted.
+        # Stored in the session sidecar (the database) so the settlement merge
+        # does not re-append a deleted steer and the delete syncs across every
+        # machine that loads this session. Replaces the frontend-only
+        # localStorage tombstone (per-browser, never synced).
+        self.deleted_steers = kwargs.get('deleted_steers') or []
+        # Steer acceptance records (sessionId:steerId dual key). Restored from
+        # persisted metadata so the UI can seed its per-session counter and the
+        # settlement merge can stamp IDs after a reload.
+        self.steer_ids = kwargs.get('steer_ids') or []
+        # Processing heartbeat log (Prompt/Steer processing lines). Durable
+        # session state, NOT a message — the model never sees it; the UI
+        # renders it after settle so heartbeat output survives cancel.
+        self.processing_log = kwargs.get('processing_log') or []
         self.created_at = created_at or time.time()
         self.updated_at = updated_at or time.time()
         self.pinned = bool(pinned)
@@ -2263,6 +2283,7 @@ class Session:
             'gateway_run', 'delegation_reservation', 'delegation_cutoff_ts',
             'skill_provenance',
             'skill_provenance_generation',
+            'steer_ids',
         ]
         guarded_messages, exact_replay_rows_removed = _deduplicate_exact_stable_messages(self.messages)
         if exact_replay_rows_removed:
@@ -2721,6 +2742,7 @@ class Session:
         p = SESSION_DIR / f'{sid}.json'
         if not p.exists():
             return None
+        pre_read_sig = _sidecar_stat_signature(p)
         try:
             prefix = _read_metadata_json_prefix(p)
             if not prefix:
@@ -2729,6 +2751,12 @@ class Session:
             needed = {'session_id', 'title', 'created_at', 'updated_at'}
             if not needed.issubset(parsed.keys()):
                 return cls.load(sid)
+            patched = _patch_legacy_session(
+                parsed, p, expected_sig=pre_read_sig
+            )
+            if patched is None:
+                return cls.load(sid)
+            parsed = patched
             # #8852: mark a stub whose body names another session, as
             # Session.load does, so writers that bypass save() refuse it too.
             _names_other_session = parsed.get('session_id') != sid
@@ -2859,11 +2887,14 @@ class Session:
     ) -> dict:
         active_stream_ids = active_stream_ids if active_stream_ids is not None else set()
         has_pending_user_message = bool(self.pending_user_message)
-        message_count = (
-            self._metadata_message_count
-            if self._metadata_message_count is not None
-            else len(self.messages)
-        )
+        # Full sessions count their live array; only metadata-only stubs use
+        # the sidecar's persisted count.
+        message_count = len(self.messages)
+        if (
+            getattr(self, '_loaded_metadata_only', False)
+            and self._metadata_message_count is not None
+        ):
+            message_count = self._metadata_message_count
         if has_pending_user_message:
             message_count = max(message_count, 1)
         # #quiet-delegation: labels that count "messages" for humans must not
@@ -2957,6 +2988,19 @@ class Session:
             'gateway_routing_history': self.gateway_routing_history,
             'last_used_model': self.last_used_model,
             'manual_title': self.manual_title,
+            # Steer deletions recorded via /api/session/delete-steer. The UI seeds
+            # its tombstone set from this on session load, so a deleted steer stays
+            # deleted across reloads and across every machine that opens the session
+            # (the database is the source of truth, not browser localStorage).
+            'deleted_steers': list(getattr(self, 'deleted_steers', None) or []),
+            # Steer acceptance records (sessionId:steerId dual key). The UI
+            # seeds its per-session integer counter from the max steer_id
+            # on load, so a new steer never reuses an id whose deletion
+            # is still recorded.
+            'steer_ids': list(getattr(self, 'steer_ids', None) or []),
+            # Processing heartbeat log persisted at settle (done/cancel) so
+            # Prompt/Steer processing output is durable, not live-only DOM.
+            'processing_log': list(getattr(self, 'processing_log', None) or []),
             # Only emit 'parent_session_id' when set (the /branch fork link, #1342).
             # Sessions without a fork must not leak None — see test_session_lineage_metadata_api.
             **({'parent_session_id': self.parent_session_id} if self.parent_session_id else {}),
@@ -6158,6 +6202,18 @@ def _sync_sidecar_from_state_db_if_newer(session) -> bool:
             locked,
             state_messages=state_messages,
         )
+        # P1 fix (#8): drop steers the user deleted so the state.db sync does not
+        # resurrect them. The sidecar records deleted steers in locked.deleted_steers;
+        # state.db rows whose text matches must not re-enter the transcript. Mirrors
+        # the settlement-merge deleted-steer filter in api.streaming.
+        _deleted_steers = set(getattr(locked, "deleted_steers", None) or [])
+        if _deleted_steers:
+            from api.streaming import _is_deleted_steer_row
+            _sync_sid = getattr(locked, "session_id", None)
+            merged_messages = [
+                m for m in merged_messages
+                if not _is_deleted_steer_row(m, _deleted_steers, _sync_sid)
+            ]
         # The baseline includes any proven WebUI-owned pending display row. Only
         # a later state.db row is an advance worth committing and clearing pending.
         if len(merged_messages) <= display_baseline_count:
@@ -6817,6 +6873,38 @@ def set_session_reasoning_effort(session_id_or_session, value, *, profile=_KEEP_
             target.reasoning_effort = normalized
             target._reasoning_effort_saved = normalized
         return previous
+
+
+def _patch_legacy_session(data, path, *, expected_sig):
+    """Normalize legacy steer metadata at the session-load boundary."""
+    if not isinstance(data, dict) or 'steer_ids' in data:
+        return data
+
+    sig = _sidecar_stat_signature(path)
+    if sig is not None and sig == expected_sig:
+        with _LEGACY_STEER_IDS_LOCK:
+            hit = _LEGACY_STEER_IDS_CACHE.get(sig)
+            if hit is not None:
+                _LEGACY_STEER_IDS_CACHE.move_to_end(sig)
+                patched = dict(data)
+                patched['steer_ids'] = copy.deepcopy(hit)
+                return patched
+
+    # A legacy prefix can omit steer_ids because they were written after
+    # messages. Read the raw object once and cache only this small field.
+    raw = json.loads(path.read_text(encoding='utf-8'))
+    if _sidecar_stat_signature(path) != expected_sig:
+        return None
+    steer_ids = raw.get('steer_ids') or []
+    if sig is not None and sig == expected_sig:
+        with _LEGACY_STEER_IDS_LOCK:
+            _LEGACY_STEER_IDS_CACHE[sig] = copy.deepcopy(steer_ids)
+            _LEGACY_STEER_IDS_CACHE.move_to_end(sig)
+            while len(_LEGACY_STEER_IDS_CACHE) > _LEGACY_STEER_IDS_CACHE_MAX:
+                _LEGACY_STEER_IDS_CACHE.popitem(last=False)
+    patched = dict(data)
+    patched['steer_ids'] = steer_ids
+    return patched
 
 
 def _legacy_sidecar_facts_get(sid):

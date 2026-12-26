@@ -2515,6 +2515,7 @@ async function newSession(flash, options={}){
       _clearEmptyComposerModelOverride();
     }
     S.session=data.session;if(typeof _adoptRegenerationRevision==='function') _adoptRegenerationRevision(data.session);S.messages=data.session.messages||[];
+    if(window._seedSteerTombstonesFromSession) window._seedSteerTombstonesFromSession();
     // #8356: New Chat takes the pane without going through loadSession(), so
     // an in-flight loadSession() for the previous session still owns the load
     // (its _loadingSessionId/_loadGeneration match) and its response can write
@@ -2859,6 +2860,10 @@ async function loadSession(sid){
   if (currentSid !== sid && typeof _messageUserUnpinned !== 'undefined') {
     _messageUserUnpinned = false;
     _scrollPinned = true;
+    // _messageExplicitDetach is shared across chats — a detach in the
+    // previous chat must not select the 20px re-pin threshold in the
+    // new chat. Reset it with the other scroll state.
+    if (typeof _messageExplicitDetach !== 'undefined') _messageExplicitDetach = false;
   }
   stopApprovalPolling();hideApprovalCard(forceReload);
   if(typeof stopSessionStream==='function') stopSessionStream();
@@ -3186,6 +3191,9 @@ async function loadSession(sid){
   S.session=data.session;
   if(typeof _adoptRegenerationRevision==='function') _adoptRegenerationRevision(data.session);
   if(typeof _clearEmptyComposerModelOverride==='function') _clearEmptyComposerModelOverride();
+  // Seed the steer-delete tombstones from the authoritative database record
+  // so a deleted steer stays deleted across reloads and machines.
+  if(window._seedSteerTombstonesFromSession) window._seedSteerTombstonesFromSession();
   // Loading a real existing session abandons any pre-session toolset override
   // staged on the empty composer before any deferred refresh work runs.
   S._pendingSessionToolsets=null;
@@ -4471,6 +4479,7 @@ async function _ensureMessagesLoaded(sid, opts) {
   }
   if(typeof clearVisibleMessageRowCache==='function') clearVisibleMessageRowCache();
   S.messages = msgs;
+  if(window._applySteerDeleteFilter) window._applySteerDeleteFilter();
   // Expand render window to cover all loaded messages so the next
   // renderMessages() doesn't hide most of them behind a tiny window.
   if(typeof _messageRenderableMessageCount==='function'&&typeof _currentMessageRenderWindowSize==='function'){

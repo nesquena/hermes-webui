@@ -1416,6 +1416,16 @@ def test_server():
     # hundreds of opaque failures from a single root cause.
     import tempfile as _tempfile
     _server_log = pathlib.Path(_tempfile.gettempdir()) / f"hermes-webui-test-server-{TEST_PORT}.log"
+    # Ensure the log's parent directory exists. TMPDIR can point at a directory
+    # that does not exist yet (e.g. a scratch dir under the test state dir that
+    # was rmtree'd at setup, or a per-shard temp root). open(..., "w") does NOT
+    # create parent directories, so a missing parent raises FileNotFoundError at
+    # fixture setup and cascades into ERROR-at-setup for every server-dependent
+    # test in the session. Create it defensively.
+    try:
+        _server_log.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
 
     # Boot the server, retrying once if it dies early or fails to bind. Boot
     # failures here are most often transient (a port not yet released by a prior

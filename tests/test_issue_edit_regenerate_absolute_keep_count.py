@@ -90,4 +90,7 @@ def test_submit_edit_is_guarded_against_reentry():
     # Guard at the function, not the click handler: the edit is also submittable
     # via Enter (the keydown handler clicks the button), so a handler-only guard
     # would leave that path open.
-    assert "await submitEdit(msgIdx, newText);" in UI_JS
+    # Call-site literal: the Send-edit handler truncates at the combined steer
+    # group's first message (P1 fix #1) — msgIdx minus the row's steer-group
+    # offset, re-read at click time so it survives data-msg-idx re-basing.
+    assert "await submitEdit(Math.max(0, msgIdx - groupOffset), newText);" in UI_JS

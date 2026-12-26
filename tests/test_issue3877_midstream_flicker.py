@@ -36,26 +36,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from tests._jsfn import function_body as _function_body
+
 REPO = Path(__file__).resolve().parent.parent
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
-
-
-def _function_body(src: str, name: str) -> str:
-    marker = f"function {name}("
-    start = src.find(marker)
-    assert start != -1, f"{name} not found"
-    brace = src.find("{", start)
-    assert brace != -1, f"{name} body not found"
-    depth = 0
-    for idx in range(brace, len(src)):
-        ch = src[idx]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return src[brace + 1 : idx]
-    raise AssertionError(f"{name} body not closed")
 
 
 def test_render_messages_captures_live_turn_before_rebuild():

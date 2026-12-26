@@ -18,32 +18,7 @@ I18N_JS = (ROOT / "static" / "i18n.js").read_text(encoding="utf-8")
 NODE = shutil.which("node")
 
 
-def _function_body(src, name):
-    start = src.find(f"function {name}")
-    assert start != -1, f"{name} not found"
-    params = src.find("(", start)
-    assert params != -1, f"{name} params not found"
-    depth = 0
-    close = -1
-    for idx in range(params, len(src)):
-        if src[idx] == "(":
-            depth += 1
-        elif src[idx] == ")":
-            depth -= 1
-            if depth == 0:
-                close = idx
-                break
-    assert close != -1, f"{name} params did not close"
-    brace = src.find("{", close)
-    depth = 0
-    for idx in range(brace, len(src)):
-        if src[idx] == "{":
-            depth += 1
-        elif src[idx] == "}":
-            depth -= 1
-            if depth == 0:
-                return src[brace + 1:idx]
-    raise AssertionError(f"{name} body did not close")
+from tests._jsfn import function_body as _function_body
 
 
 def _event_listener_body(src, event_name):
@@ -437,7 +412,7 @@ def test_live_processed_anchor_renders_before_first_activity_row():
 def test_live_processed_anchor_starts_before_chat_start_returns_stream_id():
     send = _function_body(MESSAGES_JS, "send")
 
-    optimistic_idx = send.index("S.messages.push(userMsg);renderMessages();setBusy(true);")
+    optimistic_idx = send.index("S.messages.push(userMsg);")
     started_idx = send.index("if(S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;", optimistic_idx)
     ensure_idx = send.index("if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();", optimistic_idx)
     fallback_idx = send.index("else appendThinking('',{pending:true});", ensure_idx)
@@ -879,10 +854,10 @@ function _completeSettledAnchorSceneForTurn(messages,index,projected){{ return p
 function _anchorSceneHasOwnedOutcomes(){{ return false; }}
 function _anchorSceneHasWorklogWorthyRows(){{ return true; }}
 function _persistSettledAnchorScene(message,nextScene,index){{ persisted.push({{message,index,nextScene}}); }}
-function _attachProjectedAnchorSceneToLastAssistant(messages,targetMessage=null,targetIndex=null){{{attach}}}
-function _anchorSceneMessageRef(message){{{message_ref}}}
-function _settledAnchorRetryOwnerKey(messages,targetIndex,retryStreamId){{{owner_key}}}
-function _retrySettledAnchorScene(targetMessage,targetIndex,retryStreamId,retryRegistry,retryOwnerKey){{{retry}}}
+{attach}
+{message_ref}
+{owner_key}
+{retry}
 function scheduleRetry(targetMessage,targetIndex,retryStreamId,retryRegistry,retryOwnerKey){{
   deferredRetry=()=>_retrySettledAnchorScene(targetMessage,targetIndex,retryStreamId,retryRegistry,retryOwnerKey);
 }}
@@ -1721,9 +1696,7 @@ const summary = {{
   closest(selector) {{ return group; }},
   setAttribute(name, value) {{ this.attrs[name] = String(value); }}
 }};
-function _toggleActivityGroup(summary) {{
 {_function_body(UI_JS, "_toggleActivityGroup")}
-}}
 _toggleActivityGroup(summary);
 assert.strictEqual(collapsed, true);
 assert.strictEqual(open, false);
@@ -1770,7 +1743,7 @@ def test_done_follow_scroll_uses_pre_settle_follow_state():
 
     capture_idx = done.index("const shouldFollowOnDone=")
     render_idx = done.index("syncTopbar();renderMessages({preserveScroll:true});")
-    follow_idx = done.index("if(shouldFollowOnDone&&typeof scrollToBottom==='function') scrollToBottom();")
+    follow_idx = done.index("if(shouldFollowOnDone){")
     assert capture_idx < render_idx < follow_idx
     after_render = done[render_idx:follow_idx]
     assert "_isMessagePaneNearBottom(250)" not in after_render

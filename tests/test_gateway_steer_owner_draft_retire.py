@@ -35,7 +35,7 @@ def _run(scenario):
         _slice(cmd, 'async function _steerPersistDraftForOwner(', '// #5459 gate'),
         _slice(cmd, 'async function _trySteer(', 'async function cmdTitle('),
     ]
-    leftover = _slice(msg, "source.addEventListener('pending_steer_leftover',", "source.addEventListener('compressing',")
+    leftover = _slice(msg, "source.addEventListener('pending_steer_leftover',", "source.addEventListener('steer_delivered',")
     leftover = leftover[leftover.index('e=>{'):leftover.rindex('});')] + '}'
     harness = r'''
 const assert=require('node:assert/strict');
@@ -69,7 +69,7 @@ const noop=()=>{};
 const updateQueueBadge=noop,clearLiveToolCards=noop,updateSendBtn=noop,setStatus=noop,setComposerStatus=noop,syncTopbar=noop,renderMessages=noop,
   _setActiveSessionUrl=noop,_setSessionViewedCount=noop,_steerTextWithPendingFiles=async(x,_s,f)=>x||(f&&f.length?'[files]':''),_steerFailureMessageKey=x=>x,_showSteerRecovery=noop,
   loadDir=async()=>{},startSessionStream=noop,_applyToAnchor=noop,_chatPayloadModelState=()=>({model:'m',model_provider:'p'});
-const _profileMatchesActiveProfile=()=>true,_showSteerIndicator=noop,_steerIndicatorText=x=>x;
+const _profileMatchesActiveProfile=()=>true,_showSteerIndicator=noop,_markSteerDelivered=noop,_steerIndicatorText=x=>x;
 function _steerOwnerIsCurrent(sid){return !!(S.session&&S.session.session_id===sid);}
 function queueSessionMessage(sid,p){(queues[sid]=queues[sid]||[]).push(p.text);}
 const activeSid='A';

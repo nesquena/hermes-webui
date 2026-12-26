@@ -137,6 +137,100 @@ class TestHandleChatSteerHappyPath:
         assert body == {"accepted": True, "fallback": None, "stream_id": stream_id}
 
 
+class TestHandleChatSteerTombstoneClear:
+    """A re-sent steer's delete tombstone is cleared ONLY on accepted delivery.
+
+    greptile P1 #4995311046: the tombstone used to be cleared up front, so a
+    re-send that was rejected (no_cached_agent / not_running / stream_dead) still
+    dropped its deletion and a later settlement merge could resurrect the deleted
+    row. greptile P1 #4995311054: the clear copied deleted_steers and replaced the
+    whole list without the per-session lock, clobbering a concurrent delete from
+    another tab. The fix clears it under _get_session_agent_lock (the same lock
+    /api/session/delete-steer holds) and only once delivery is accepted.
+    """
+
+    def test_rejected_resend_keeps_the_tombstone(self, _clear_caches, monkeypatch):
+        from api.streaming import _handle_chat_steer
+        sid = "sid_rejected"
+        sess = MagicMock()
+        sess.active_stream_id = None
+        sess.deleted_steers = ["use python instead"]
+        sess.save = MagicMock()
+        # No agent in the cache -> no_cached_agent rejection.
+        with patch("api.streaming.get_session", return_value=sess):
+            handler = _make_handler()
+            _handle_chat_steer(handler, {"session_id": sid, "text": "Use Python instead"})
+        body = _captured_response(handler)
+        assert body["accepted"] is False
+        assert body["fallback"] == "no_cached_agent"
+        # The deletion survives: the tombstone was NOT cleared on a rejected send.
+        assert sess.deleted_steers == ["use python instead"]
+        sess.save.assert_not_called()
+
+    def test_accepted_steer_clears_the_tombstone(self, _clear_caches, monkeypatch):
+        from api.streaming import _handle_chat_steer
+        from api import config
+        from api.config import (
+            ACTIVE_RUNS, ACTIVE_RUNS_LOCK, SESSION_AGENT_CACHE,
+            SESSION_AGENT_CACHE_LOCK, STREAMS, STREAMS_LOCK,
+        )
+        sid, stream_id = "sid_accepted", "stream_accepted"
+        agent = MagicMock()
+        agent.steer = MagicMock(return_value=True)
+        with SESSION_AGENT_CACHE_LOCK:
+            SESSION_AGENT_CACHE[sid] = (agent, "sig")
+        with STREAMS_LOCK:
+            import queue as _q
+            STREAMS[stream_id] = _q.Queue()
+        monkeypatch.setattr(config, "STREAM_SESSION_OWNERS", {stream_id: sid})
+        with ACTIVE_RUNS_LOCK:
+            ACTIVE_RUNS[stream_id] = {"session_id": sid, "backend": "legacy", "phase": "running"}
+
+        sess = MagicMock()
+        sess.active_stream_id = stream_id
+        sess.deleted_steers = ["use python instead"]
+        sess.save = MagicMock()
+        with patch("api.streaming.get_session", return_value=sess):
+            handler = _make_handler()
+            _handle_chat_steer(handler, {"session_id": sid, "text": "Use Python instead"})
+        body = _captured_response(handler)
+        assert body["accepted"] is True
+        agent.steer.assert_called_once_with("Use Python instead")
+        # Accepted delivery drops the tombstone so the settlement merge keeps the row.
+        assert sess.deleted_steers == []
+        sess.save.assert_called_once()
+
+    def test_concurrent_delete_tombstone_is_not_clobbered(self, _clear_caches, monkeypatch):
+        """#4995311054: the clear re-reads deleted_steers under the per-session
+        lock, so a delete from another tab that lands first is preserved."""
+        from api.streaming import _clear_steer_tombstone
+        from api.config import _get_session_agent_lock
+
+        sid = "sid_concurrent"
+
+        class _Sess:
+            def __init__(self):
+                self.deleted_steers = ["use python instead"]
+                self.saved = 0
+
+            def save(self):
+                self.saved += 1
+
+        sess = _Sess()
+        monkeypatch.setattr("api.streaming.get_session", lambda _sid: sess)
+
+        lock = _get_session_agent_lock(sid)
+        # Another tab deletes a DIFFERENT steer and appends its tombstone. Hold the
+        # session lock first so the append lands before _clear_steer_tombstone
+        # re-reads under the lock (a stale copy-then-replace would lose it).
+        with lock:
+            sess.deleted_steers.append("other steer")
+        _clear_steer_tombstone(sid, "Use Python instead")
+        # Only our tombstone was removed; the concurrent delete's survives.
+        assert sess.deleted_steers == ["other steer"]
+        assert sess.saved == 1
+
+
 class TestHandleChatSteerFallbacks:
     """Each gate that fails returns a structured fallback the frontend can branch on."""
 
@@ -321,7 +415,7 @@ class TestFrontendWiring:
     def test_cmd_steer_calls_endpoint(self):
         idx = self.cmds.find("async function cmdSteer(")
         assert idx >= 0
-        body = self.cmds[idx:idx + 600]
+        body = self.cmds[idx:idx + 1400]
         # Should call _trySteer (which calls the endpoint), not directly cancelStream
         assert "_trySteer" in body, "cmdSteer must delegate to _trySteer"
 
@@ -339,6 +433,9 @@ class TestFrontendWiring:
         assert "result&&result.accepted" in body or "result.accepted" in body
         assert "result&&result.fallback==='gateway_steer_queued'" in body
         assert "queueSessionMessage(ownerSid" in body
+        assert "_removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid)" in body, (
+            "queued-steer pending cleanup must scope to ownerSid, not the chat now on screen"
+        )
         assert "cancelStream" not in body, "fallback path must not cancel the stream"
         assert "inp.value" in body, "fallback path must restore the composer draft"
 
@@ -363,7 +460,7 @@ class TestFrontendWiring:
         assert "const ownerSid=(typeof S!=='undefined'&&S.session&&S.session.session_id)||null;" in body
         assert "const pendingFilesSnapshot=typeof S!=='undefined'&&Array.isArray(S.pendingFiles)?[...S.pendingFiles]:[];" in body
         assert "steerText=await _steerTextWithPendingFiles(originalMsg,ownerSid,pendingFilesSnapshot)" in body
-        assert "body:JSON.stringify({session_id:ownerSid,text:steerText})" in body, (
+        assert "body:JSON.stringify({session_id:ownerSid,text:steerText,steer_id:_steerEntry?_steerEntry.id:null})" in body, (
             "steer endpoint must receive the captured owner session id and attachment-enriched text"
         )
         assert "_clearComposerDraft(ownerSid,_steerRestoreText(originalMsg,explicitSteer),pendingFilesSnapshot)" in body
@@ -396,10 +493,10 @@ class TestFrontendWiring:
         assert "_steerSetComposerStatusForOwner(ownerSid,t('uploading')||'Uploading…')" in steer_helpers
         assert "_steerSetComposerStatusForOwner(ownerSid,'')" in steer_helpers
         assert "function _steerIndicatorText" in steer_helpers
-        assert "_showSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot))" in try_body, (
+        assert "_markSteerDelivered(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid)" in try_body, (
             "visible steer indicator must use original text or a file-only display label, not attachment tool instructions"
         )
-        assert "_showSteerIndicator(steerText)" not in try_body
+        assert "_markSteerDelivered(steerText)" not in try_body
 
     def test_file_steer_indicator_omits_attachment_tool_note(self):
         import json
@@ -429,6 +526,7 @@ class TestFrontendWiring:
             function showToast(){{}}
             function renderTray(){{}}
             function _showSteerIndicator(text){{indicatorText = text;}}
+            function _markSteerDelivered(text){{indicatorText = text;}}
             function _showSteerRecovery(){{}}
             function _clearComposerDraft(){{}}
             async function uploadPendingFiles(){{return [{{path:'/tmp/a.pdf'}}];}}
@@ -478,6 +576,7 @@ class TestFrontendWiring:
             function showToast(){{}}
             function renderTray(){{}}
             function _showSteerIndicator(text){{indicatorText = text;}}
+            function _markSteerDelivered(text){{indicatorText = text;}}
             function _showSteerRecovery(){{}}
             function _clearComposerDraft(){{}}
             async function uploadPendingFiles(){{return [{{path:'/tmp/a.pdf'}}];}}
@@ -529,6 +628,7 @@ class TestFrontendWiring:
             function showToast(){{}}
             function renderTray(){{trayRenders += 1;}}
             function _showSteerIndicator(){{indicatorCalls += 1;}}
+            function _markSteerDelivered(){{}}
             function _showSteerRecovery(){{}}
             function _clearComposerDraft(sid,text,files){{draftClears.push({{sid,text,files}});}}
             async function uploadPendingFiles(options){{
@@ -553,7 +653,9 @@ class TestFrontendWiring:
               assert.strictEqual(S.session.session_id, 'B');
               assert.strictEqual(S.pendingFiles.length, 1);
               assert.strictEqual(S.pendingFiles[0].name, 'b.pdf');
-              assert.strictEqual(trayRenders, 0);
+              // P1 fix (#2): the staged file is claimed out of S.pendingFiles at
+              // submit (before the slow upload), which re-renders the tray once.
+              assert.strictEqual(trayRenders, 1);
               assert.strictEqual(indicatorCalls, 0);
               assert.strictEqual(draftClears.length, 1);
               assert.strictEqual(draftClears[0].sid, 'A');
@@ -641,7 +743,7 @@ class TestFrontendWiring:
 
               const delivered = await _trySteer(msg, explicitSteer);
               assert.strictEqual(delivered, false);
-              assert.deepStrictEqual(apiPayload, {{session_id:'A', text:msg}});
+              assert.strictEqual(apiPayload.session_id, 'A'); assert.strictEqual(apiPayload.text, msg);
               assert.strictEqual(S.busy, false);
               assert.strictEqual(S.activeStreamId, null);
               assert.strictEqual(S.session.active_stream_id, null);
@@ -688,7 +790,7 @@ class TestFrontendWiring:
 
               const delivered = await _trySteer(msg, explicitSteer);
               assert.strictEqual(delivered, false);
-              assert.deepStrictEqual(apiPayload, {{session_id:'A', text:msg}});
+              assert.strictEqual(apiPayload.session_id, 'A'); assert.strictEqual(apiPayload.text, msg);
               assert.strictEqual(S.busy, true);
               assert.strictEqual(S.activeStreamId, 'stream-1');
               assert.strictEqual(S.session.active_stream_id, 'stream-1');
@@ -752,7 +854,7 @@ class TestFrontendWiring:
 
               const delivered = await _trySteer('queue me', false);
               assert.strictEqual(delivered, true);
-              assert.deepStrictEqual(apiPayload, {{session_id:'A', text:'queue me'}});
+              assert.strictEqual(apiPayload.session_id, 'A'); assert.strictEqual(apiPayload.text, 'queue me');
               assert.strictEqual(S.busy, true);
               assert.ok(Object.prototype.hasOwnProperty.call(INFLIGHT, 'A'));
               assert.deepStrictEqual(clearInflightCalls, []);
@@ -774,10 +876,15 @@ class TestFrontendWiring:
               if(switchDuringAwait){{
                 assert.strictEqual(S.session.session_id, 'B');
                 assert.deepStrictEqual(S.pendingFiles, [replacementFile]);
-                assert.strictEqual(globalThis.__trayRenders.count, 0);
+                // P1 fix (#2): the submit-time claim re-renders the tray once;
+                // the queued branch skips its own render because the user is no
+                // longer looking at the owning session.
+                assert.strictEqual(globalThis.__trayRenders.count, 1);
               }}else{{
                 assert.deepStrictEqual(S.pendingFiles, [replacementFile]);
-                assert.strictEqual(globalThis.__trayRenders.count, 1);
+                // Two renders: the submit-time claim (#2), then the queued
+                // branch dropping the delivered file from the tray.
+                assert.strictEqual(globalThis.__trayRenders.count, 2);
               }}
               delete globalThis.__draftClears;
               delete globalThis.__trayRenders;
@@ -1088,12 +1195,16 @@ class TestFrontendWiring:
         subprocess.run([node, "-e", script], check=True, capture_output=True, text=True)
 
     def test_pending_steer_leftover_listener(self):
-        """Frontend must listen for pending_steer_leftover SSE events and queue them."""
+        """Frontend must listen for pending_steer_leftover SSE events and
+        restore them into the prompt box (cancel only — never auto-queued)."""
         idx = self.msgs.find("addEventListener('pending_steer_leftover'")
         assert idx >= 0, "messages.js must add a listener for pending_steer_leftover"
-        block = self.msgs[idx:idx + 600]
-        assert "queueSessionMessage" in block, (
-            "pending_steer_leftover handler must queue the leftover text for the next turn"
+        block = self.msgs[idx:idx + 1300]
+        assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId})" in block, (
+            "pending_steer_leftover handler must restore the steer into the prompt box, respecting the tombstone"
+        )
+        assert "queueSessionMessage" not in block, (
+            "leftover steers must NOT auto-queue as next-turn messages"
         )
 
 
@@ -1140,7 +1251,7 @@ class TestLeftoverDelivery:
         on the same turn."""
         src = (Path(__file__).parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
         # Find the drain invocation and the next put('done', ...) AFTER it
-        drain_idx = src.find("_settle_pending_steer()", src.index("    def put(event, data):", src.index("def _run_agent_streaming(")))
+        drain_idx = src.find("_settle_pending_steer(", src.index("    def put(event, data):", src.index("def _run_agent_streaming(")))
         assert drain_idx >= 0
         done_idx = src.find("put('done'", drain_idx)
         assert done_idx >= 0

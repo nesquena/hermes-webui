@@ -17,7 +17,10 @@ def _scroll_listener_body() -> str:
 def test_programmatic_scroll_cannot_schedule_virtualized_rerender():
     listener = _scroll_listener_body()
 
-    guard_pos = listener.index("if(_freshProgrammaticScrollActive()) return;")
+    # The guard now lets genuine reader scroll intent through even when the
+    # programmatic latch is fresh (detach-vibration fix); pure programmatic
+    # writes are still swallowed.
+    guard_pos = listener.index("if(_freshProgrammaticScrollActive() && !_recentMessageWheelIntent()")
     schedule_pos = listener.index("_scheduleMessageVirtualizedRender();")
 
     assert guard_pos < schedule_pos

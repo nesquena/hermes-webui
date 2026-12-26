@@ -56,6 +56,15 @@ infer it from the status code. Clients that only need session updates should
 use `/api/session/stream` directly; the gateway probe is only relevant for
 clients that display CLI/TUI/messaging sessions.
 
+## Steer events
+
+The chat-turn relay (`/api/chat/stream`) also carries steer lifecycle events:
+
+- `steer_delivered` — a steer was accepted (`phase: 'acceptance'`) or drained into the stream (`phase: 'drain'`). The first acceptance in a drain cycle emits phase='drain' and promotes immediately; subsequent acceptances stay pending until the next drain boundary.
+- `pending_steer_leftover` — on cancel/error, one event per un-drained steer (emission suppressed for the drain; the browser restores it to the prompt box).
+
+Steer deletions persist via `POST /api/session/delete-steer` (stored in `session.deleted_steers` as the dual primary key `sessionId:steerId`, so a delete in one chat can never affect another chat's steer); the steer-test heartbeat log persists via `POST /api/session/heartbeat` (`session.processing_log`).
+
 ## Gateway watcher projection lifecycle
 
 The optional gateway stream's watcher owns a cheap database fingerprint and a

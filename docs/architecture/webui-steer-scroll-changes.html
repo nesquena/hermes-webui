@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Hermes WebUI — Steer + Scroll Changes</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body {
+      font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+      background: #020617;
+      color: #f8fafc;
+      min-height: 100vh;
+      padding: 24px;
+    }
+    .page { max-width: 1560px; margin: 0 auto; }
+    .header { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 20px; margin-bottom: 18px; }
+    .eyebrow { color: #fb923c; font-size: 11px; letter-spacing: .16em; text-transform: uppercase; margin-bottom: 8px; }
+    h1 { font-size: 28px; line-height: 1.15; margin: 0 0 8px; letter-spacing: -.04em; }
+    .subtitle { color: #94a3b8; font-size: 13px; line-height: 1.5; margin: 0; }
+    .badge { color: #fb923c; border: 1px solid #7c2d12; background: rgba(120,53,15,.25); border-radius: 999px; padding: 8px 12px; font-size: 10px; white-space: nowrap; }
+    .diagram-container { background: rgba(15,23,42,.65); border: 1px solid #1e293b; border-radius: 18px; padding: 12px; overflow-x: auto; }
+    .diagram-container:focus { outline: 2px solid #22d3ee; outline-offset: 4px; }
+    svg { width: 100%; min-width: 1500px; display: block; }
+    svg text { font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace; }
+    .legend { display: flex; flex-wrap: wrap; gap: 18px; margin: 16px 2px 0; color: #94a3b8; font-size: 11px; }
+    .legend-item { display: inline-flex; align-items: center; gap: 7px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+    .cyan { background: #22d3ee; } .emerald { background: #34d399; } .violet { background: #a78bfa; } .orange { background: #fb923c; } .rose { background: #fb7185; }
+    .footer { margin-top: 14px; color: #64748b; font-size: 10px; line-height: 1.5; }
+    @media print {
+      @page { size: landscape; margin: 8mm; }
+      body { padding: 0; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+      .page { max-width: none; }
+      .diagram-container { overflow: visible; padding: 6px; }
+      svg { min-width: 0; }
+      .header { margin-bottom: 10px; }
+      h1 { font-size: 22px; }
+      .footer { margin-top: 8px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="header">
+      <div>
+        <div class="eyebrow">PR #9701 · focused change map</div>
+        <h1>What Changed: Steers + Smooth Scroll</h1>
+        <p class="subtitle">Pending-box lifecycle, terminal settlement, session identity, and the new scroll chase</p>
+      </div>
+      <div class="badge">TWO LOGICAL GROUPS</div>
+    </header>
+
+    <div class="diagram-container" tabindex="0" role="region" aria-label="Scrollable diagram; use arrow keys to scroll horizontally">
+      <svg viewBox="0 0 1500 900" role="img" aria-labelledby="svgTitle svgDesc">
+        <title id="svgTitle">Hermes WebUI steer lifecycle and smooth scroll changes</title>
+        <desc id="svgDesc">Left panel shows composer pending steers, API acceptance, agent drain boundaries, SSE delivery, browser-only promotion, server settlement saving durable rows, and completion versus cancellation settlement. Right panel shows rebuild triggers, pin and scroll snapshot capture, bounded rendering, reader intent, and the persistent-velocity scroll chase. Bottom panels show session identity, cleanup, and invariants.</desc>
+        <defs>
+          <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+            <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.6"/>
+          </pattern>
+          <marker id="arrowCyan" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" fill="#22d3ee"/>
+          </marker>
+          <marker id="arrowEmerald" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" fill="#34d399"/>
+          </marker>
+          <marker id="arrowOrange" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" fill="#fb923c"/>
+          </marker>
+          <marker id="arrowViolet" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" fill="#a78bfa"/>
+          </marker>
+          <marker id="arrowRose" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" fill="#fb7185"/>
+          </marker>
+        </defs>
+
+        <rect width="1500" height="900" fill="url(#grid)"/>
+        <rect x="18" y="18" width="1464" height="864" rx="18" fill="none" stroke="#1e293b"/>
+
+        <!-- Group boundaries -->
+        <rect x="40" y="60" width="700" height="500" rx="14" fill="rgba(8,51,68,.16)" stroke="#22d3ee" stroke-width="1.2" stroke-dasharray="7,5"/>
+        <text x="58" y="86" fill="#22d3ee" font-size="12" font-weight="700" letter-spacing="1">1 · STEER LIFECYCLE</text>
+
+        <rect x="780" y="60" width="680" height="500" rx="14" fill="rgba(76,29,149,.14)" stroke="#a78bfa" stroke-width="1.2" stroke-dasharray="7,5"/>
+        <text x="798" y="86" fill="#a78bfa" font-size="12" font-weight="700" letter-spacing="1">2 · SMOOTH SCROLL</text>
+
+        <!-- Steer flow connections -->
+        <line x1="250" y1="170" x2="288" y2="170" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrowCyan)"/>
+        <line x1="470" y1="170" x2="508" y2="170" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrowCyan)"/>
+        <line x1="605" y1="220" x2="605" y2="268" stroke="#fb923c" stroke-width="2" marker-end="url(#arrowOrange)"/>
+        <line x1="508" y1="320" x2="472" y2="320" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrowCyan)"/>
+        <line x1="160" y1="428" x2="160" y2="372" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowEmerald)"/>
+        <text x="150" y="400" fill="#34d399" font-size="11" text-anchor="end">server save</text>
+
+        <!-- Terminal settlement bus: from the agent queue's left edge,
+             through the gap between columns, into each branch. -->
+        <path d="M 510 170 L 480 170 L 480 400 L 215 400 L 215 428" fill="none" stroke="#34d399" stroke-width="1.5" stroke-dasharray="5,5" marker-end="url(#arrowEmerald)"/>
+        <path d="M 480 400 L 555 400 L 555 428" fill="none" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="5,5" marker-end="url(#arrowRose)"/>
+        <text x="390" y="390" fill="#94a3b8" font-size="11" text-anchor="middle">terminal settlement</text>
+
+        <!-- Scroll flow connections -->
+        <line x1="990" y1="170" x2="1028" y2="170" stroke="#a78bfa" stroke-width="2" marker-end="url(#arrowViolet)"/>
+        <line x1="1210" y1="170" x2="1248" y2="170" stroke="#a78bfa" stroke-width="2" marker-end="url(#arrowViolet)"/>
+        <line x1="1340" y1="220" x2="1340" y2="268" stroke="#a78bfa" stroke-width="2" marker-end="url(#arrowViolet)"/>
+        <line x1="1248" y1="320" x2="1212" y2="320" stroke="#a78bfa" stroke-width="2" marker-end="url(#arrowViolet)"/>
+        <line x1="990" y1="320" x2="1028" y2="320" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="5,5" marker-end="url(#arrowRose)"/>
+        <line x1="1120" y1="370" x2="1120" y2="418" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arrowViolet)"/>
+
+        <!-- Steer components: composer -> API -> agent -->
+        <rect x="70" y="120" width="180" height="100" rx="8" fill="#0f172a"/>
+        <rect x="70" y="120" width="180" height="100" rx="8" fill="rgba(8,51,68,.55)" stroke="#22d3ee" stroke-width="1.5"/>
+        <text x="160" y="142" fill="#f8fafc" font-size="14" font-weight="700" text-anchor="middle">Composer UI</text>
+        <text x="160" y="164" fill="#94a3b8" font-size="12" text-anchor="middle">window._steerPending</text>
+        <text x="160" y="186" fill="#94a3b8" font-size="11" text-anchor="middle">inside #composerBox</text>
+        <text x="160" y="208" fill="#22d3ee" font-size="11" text-anchor="middle">stream unobstructed</text>
+
+        <rect x="290" y="120" width="180" height="100" rx="8" fill="#0f172a"/>
+        <rect x="290" y="120" width="180" height="100" rx="8" fill="rgba(6,78,59,.55)" stroke="#34d399" stroke-width="1.5"/>
+        <text x="380" y="148" fill="#f8fafc" font-size="14" font-weight="700" text-anchor="middle">API</text>
+        <text x="380" y="172" fill="#94a3b8" font-size="12" text-anchor="middle">POST /api/chat/steer</text>
+        <text x="380" y="194" fill="#34d399" font-size="11" text-anchor="middle">session-scoped acceptance</text>
+
+        <rect x="510" y="120" width="190" height="100" rx="8" fill="#0f172a"/>
+        <rect x="510" y="120" width="190" height="100" rx="8" fill="rgba(76,29,149,.55)" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="605" y="148" fill="#f8fafc" font-size="14" font-weight="700" text-anchor="middle">Agent queue</text>
+        <text x="605" y="172" fill="#94a3b8" font-size="12" text-anchor="middle">pending steers</text>
+        <text x="605" y="194" fill="#a78bfa" font-size="11" text-anchor="middle">drain boundary</text>
+
+        <!-- Steer flow: event -> browser state; server settlement -> durable row -->
+        <rect x="510" y="270" width="190" height="100" rx="8" fill="#0f172a"/>
+        <rect x="510" y="270" width="190" height="100" rx="8" fill="rgba(251,146,60,.35)" stroke="#fb923c" stroke-width="1.5"/>
+        <text x="605" y="298" fill="#f8fafc" font-size="14" font-weight="700" text-anchor="middle">SSE event</text>
+        <text x="605" y="322" fill="#94a3b8" font-size="12" text-anchor="middle">steer_delivered</text>
+        <text x="605" y="344" fill="#fb923c" font-size="11" text-anchor="middle">acceptance / drain</text>
+
+        <rect x="290" y="270" width="180" height="100" rx="8" fill="#0f172a"/>
+        <rect x="290" y="270" width="180" height="100" rx="8" fill="rgba(8,51,68,.55)" stroke="#22d3ee" stroke-width="1.5"/>
+        <text x="380" y="298" fill="#f8fafc" font-size="14" font-weight="700" text-anchor="middle">Browser state</text>
+        <text x="380" y="322" fill="#94a3b8" font-size="12" text-anchor="middle">promote + dedupe</text>
+        <text x="380" y="344" fill="#22d3ee" font-size="11" text-anchor="middle">inline DOM cleanup</text>
+
+        <rect x="70" y="270" width="180" height="100" rx="8" fill="#0f172a"/>
+        <rect x="70" y="270" width="180" height="100" rx="8" fill="rgba(76,29,149,.55)" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="160" y="298" fill="#f8fafc" font-size="14" font-weight="700" text-anchor="middle">Server-saved row</text>
+        <text x="160" y="322" fill="#94a3b8" font-size="12" text-anchor="middle">session.messages</text>
+        <text x="160" y="344" fill="#a78bfa" font-size="11" text-anchor="middle">written at settlement</text>
+
+        <!-- Settlement branches -->
+        <rect x="70" y="430" width="290" height="100" rx="8" fill="#0f172a"/>
+        <rect x="70" y="430" width="290" height="100" rx="8" fill="rgba(6,78,59,.55)" stroke="#34d399" stroke-width="1.5"/>
+        <text x="215" y="458" fill="#34d399" font-size="12" font-weight="700" text-anchor="middle">DONE / STREAM_END</text>
+        <text x="215" y="482" fill="#f8fafc" font-size="12" text-anchor="middle">drain all pending</text>
+        <text x="215" y="504" fill="#94a3b8" font-size="11" text-anchor="middle">nothing left over</text>
+
+        <rect x="390" y="430" width="330" height="100" rx="8" fill="#0f172a"/>
+        <rect x="390" y="430" width="330" height="100" rx="8" fill="rgba(136,19,55,.35)" stroke="#fb7185" stroke-width="1.5"/>
+        <text x="555" y="458" fill="#fb7185" font-size="12" font-weight="700" text-anchor="middle">CANCEL / ERROR</text>
+        <text x="555" y="482" fill="#f8fafc" font-size="12" text-anchor="middle">one leftover per steer</text>
+        <text x="555" y="504" fill="#94a3b8" font-size="11" text-anchor="middle">restore to composer</text>
+
+        <!-- Scroll components: triggers -> capture -> bounded render -->
+        <rect x="810" y="120" width="180" height="100" rx="8" fill="#0f172a"/>
+        <rect x="810" y="120" width="180" height="100" rx="8" fill="rgba(76,29,149,.55)" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="900" y="148" fill="#f8fafc" font-size="14" font-weight="700" text-anchor="middle">Rebuild triggers</text>
+        <text x="900" y="172" fill="#94a3b8" font-size="12" text-anchor="middle">post · promote · settle</text>
+        <text x="900" y="194" fill="#a78bfa" font-size="11" text-anchor="middle">DOM may change</text>
+
+        <rect x="1030" y="120" width="180" height="100" rx="8" fill="#0f172a"/>
+        <rect x="1030" y="120" width="180" height="100" rx="8" fill="rgba(8,51,68,.55)" stroke="#22d3ee" stroke-width="1.5"/>
+        <text x="1120" y="148" fill="#f8fafc" font-size="14" font-weight="700" text-anchor="middle">Capture</text>
+        <text x="1120" y="172" fill="#94a3b8" font-size="12" text-anchor="middle">pin + scroll snapshot</text>
+        <text x="1120" y="194" fill="#22d3ee" font-size="11" text-anchor="middle">before DOM changes</text>
+
+        <rect x="1250" y="120" width="180" height="100" rx="8" fill="#0f172a"/>
+        <rect x="1250" y="120" width="180" height="100" rx="8" fill="rgba(8,51,68,.55)" stroke="#22d3ee" stroke-width="1.5"/>
+        <text x="1340" y="148" fill="#f8fafc" font-size="14" font-weight="700" text-anchor="middle">Bounded render</text>
+        <text x="1340" y="172" fill="#94a3b8" font-size="12" text-anchor="middle">virtual window</text>
+        <text x="1340" y="194" fill="#22d3ee" font-size="11" text-anchor="middle">no full-screen erase</text>
+
+        <!-- Scroll flow: restore -> chase; reader intent is an input -->
+        <rect x="1250" y="270" width="180" height="100" rx="8" fill="#0f172a"/>
+        <rect x="1250" y="270" width="180" height="100" rx="8" fill="rgba(76,29,149,.55)" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="1340" y="298" fill="#f8fafc" font-size="14" font-weight="700" text-anchor="middle">Restore + re-pin</text>
+        <text x="1340" y="322" fill="#94a3b8" font-size="12" text-anchor="middle">captured pin first</text>
+        <text x="1340" y="344" fill="#a78bfa" font-size="11" text-anchor="middle">real tail recheck</text>
+
+        <rect x="1030" y="270" width="180" height="100" rx="8" fill="#0f172a"/>
+        <rect x="1030" y="270" width="180" height="100" rx="8" fill="rgba(76,29,149,.55)" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="1120" y="298" fill="#f8fafc" font-size="14" font-weight="700" text-anchor="middle">Velocity chase</text>
+        <text x="1120" y="322" fill="#94a3b8" font-size="12" text-anchor="middle">persistent velocity</text>
+        <text x="1120" y="344" fill="#a78bfa" font-size="11" text-anchor="middle">jerk-limited acceleration</text>
+
+        <rect x="810" y="270" width="180" height="100" rx="8" fill="#0f172a"/>
+        <rect x="810" y="270" width="180" height="100" rx="8" fill="rgba(136,19,55,.35)" stroke="#fb7185" stroke-width="1.5"/>
+        <text x="900" y="298" fill="#fb7185" font-size="14" font-weight="700" text-anchor="middle">Reader intent</text>
+        <text x="900" y="322" fill="#94a3b8" font-size="12" text-anchor="middle">wheel · touch · keys</text>
+        <text x="900" y="344" fill="#fb7185" font-size="11" text-anchor="middle">unpin / direction gate</text>
+
+        <!-- Scroll physics detail -->
+        <rect x="810" y="420" width="620" height="100" rx="8" fill="#0f172a"/>
+        <rect x="810" y="420" width="620" height="100" rx="8" fill="rgba(76,29,149,.45)" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="830" y="448" fill="#a78bfa" font-size="12" font-weight="700" letter-spacing="1">CHASE PHYSICS</text>
+        <text x="830" y="472" fill="#f8fafc" font-size="12">persistent velocity · jerk-limited acceleration</text>
+        <text x="830" y="494" fill="#94a3b8" font-size="12">continuous speed tiers · 5000 px/s ceiling</text>
+        <text x="830" y="516" fill="#94a3b8" font-size="12">overshoot clamp · 40 px/s floor · tail recheck</text>
+
+        <!-- Bottom identity and invariants -->
+        <rect x="40" y="600" width="700" height="110" rx="10" fill="#0f172a"/>
+        <rect x="40" y="600" width="700" height="110" rx="10" fill="rgba(251,146,60,.28)" stroke="#fb923c" stroke-width="1.5"/>
+        <text x="60" y="628" fill="#fb923c" font-size="12" font-weight="700" letter-spacing="1">IDENTITY + INDEPENDENT STEERS</text>
+        <text x="60" y="654" fill="#f8fafc" font-size="12">sessionId:steerId + tombstones · no cross-chat dedupe</text>
+        <text x="60" y="678" fill="#94a3b8" font-size="12">multiple steers managed + deleted independently</text>
+        <text x="60" y="702" fill="#94a3b8" font-size="12">event sequence preserved · inline cleanup before snapshot</text>
+
+        <rect x="780" y="600" width="680" height="110" rx="10" fill="#0f172a"/>
+        <rect x="780" y="600" width="680" height="110" rx="10" fill="rgba(8,51,68,.45)" stroke="#22d3ee" stroke-width="1.5"/>
+        <text x="800" y="628" fill="#22d3ee" font-size="12" font-weight="700" letter-spacing="1">INVARIANTS</text>
+        <text x="800" y="654" fill="#f8fafc" font-size="12">ordered handling · one promotion per drain boundary</text>
+        <text x="800" y="678" fill="#94a3b8" font-size="12">settle drains all; cancel restores each</text>
+        <text x="800" y="702" fill="#94a3b8" font-size="12">capture pin before rebuild · re-pin after</text>
+
+        <!-- Why it matters -->
+        <rect x="40" y="750" width="1420" height="90" rx="10" fill="#0f172a"/>
+        <rect x="40" y="750" width="1420" height="90" rx="10" fill="rgba(15,23,42,.8)" stroke="#1e293b" stroke-width="1.2"/>
+        <text x="60" y="776" fill="#fb923c" font-size="12" font-weight="700" letter-spacing="1">WHY IT MATTERS</text>
+        <text x="60" y="800" fill="#f8fafc" font-size="12">Multiple steers stay independent, ordered, and individually deletable.</text>
+        <text x="60" y="822" fill="#94a3b8" font-size="12">Browser updates display; server settlement saves the transcript.</text>
+        <text x="60" y="844" fill="#64748b" font-size="11">Heartbeat lines: hidden normally; visible only with ?steer_test=1.</text>
+
+        <text x="40" y="872" fill="#64748b" font-size="11">Source: PR #9701 · api/streaming.py · static/commands.js · static/messages.js · static/ui.js</text>
+        <text x="1460" y="872" fill="#64748b" font-size="11" text-anchor="end">Focused change map · not the general architecture</text>
+      </svg>
+    </div>
+
+    <div class="legend" aria-label="Diagram legend">
+      <span class="legend-item"><span class="dot cyan"></span>Frontend / pending UI</span>
+      <span class="legend-item"><span class="dot emerald"></span>API / durable delivery</span>
+      <span class="legend-item"><span class="dot violet"></span>Agent / scroll state</span>
+      <span class="legend-item"><span class="dot orange"></span>SSE / acceptance</span>
+      <span class="legend-item"><span class="dot rose"></span>Cancel / reader intent</span>
+    </div>
+    <footer class="footer">Focused on the functionality added by PR #9701; the general architecture diagram provides the surrounding system context.</footer>
+  </main>
+  <script>
+    document.querySelectorAll('.diagram-container').forEach((container) => {
+      container.addEventListener('keydown', (event) => {
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+        event.preventDefault();
+        const direction = event.key === 'ArrowRight' ? 1 : -1;
+        container.scrollLeft += direction * Math.max(40, container.clientWidth * 0.25);
+      });
+    });
+  </script>
+</body>
+</html>
