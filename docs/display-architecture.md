@@ -2,7 +2,31 @@
 
 ## Overview
 
-The WebUI display code is a three-layer system: backend (Python), frontend state (JS), and render engine (JS). The steer lifecycle and scroll system are the most complex parts, with several invariants that must be maintained.
+The WebUI is a browser frontend for the Hermes agent, not the model itself. The runtime uses standard-library Python HTTP, JSON session persistence, deferred classic JavaScript and SSE:
+
+```text
+Browser (static/index.html + vanilla JS)
+  -> server.py (ThreadingHTTPServer + auth/profile context)
+  -> api/routes.py (flat HTTP dispatcher)
+       -> api/models.py       durable sessions
+       -> api/streaming.py   agent worker and SSE
+       -> api/workspace.py   files/workspaces/terminals
+```
+
+The central invariant is: **server session state is durable truth; SSE events, live DOM rows and frontend state are ephemeral projections.**
+
+### End-to-end turn flow
+
+1. The browser sends `POST /api/chat/start`.
+2. The route validates the session, profile, workspace and model context and starts local execution or a gateway adapter.
+3. The server returns a `stream_id`; `api/streaming.py` runs the Hermes agent in a background thread.
+4. The browser connects to `/api/chat/stream` and applies token/tool/reasoning events to the live UI.
+5. Reconnects replay the run journal using the stream resume cursor.
+6. `done`, `cancel` or error settles the turn and restores the durable session projection.
+
+Sessions normally live in `~/.hermes/webui/sessions/<session_id>.json`, with an in-memory cache, atomic saves, metadata-only loading, bounded transcript windows and `state.db` reconciliation for CLI/imported sessions. `POST /api/chat` is a synchronous fallback not used by the frontend.
+
+The steer lifecycle and scroll system below are the most complex parts; the durable-versus-ephemeral distinction is the key rule for maintaining them.
 
 ## Layers
 
