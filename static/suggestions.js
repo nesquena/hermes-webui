@@ -152,7 +152,12 @@
       // Draft gespeichert hat. In diesem Fenster darf nichts zurückgelegt
       // werden (siehe _ownerPaneStillCurrent).
       const _paneCurrent=_ownerPaneStillCurrent(ownerSid);
-      const _untouched=!msg.value.trim()||msg.value===label;
+      // Getippt und wieder geleert ist NICHT unangetastet: der Nutzer wollte
+      // das Feld leer haben. Ein leerer Feldwert allein heißt nur "send() hat
+      // geleert", solange kein 'input' im eigenen Chat kam — sonst kam der alte
+      // Entwurf zurück und überschrieb die gelöschte Eingabe
+      // (Greptile P2, discussion_r5058846951).
+      const _untouched=(!msg.value.trim()&&!_draftTextEdited)||msg.value===label;
       // Die geparkten Anhänge gehören dem Entwurf ihres Chats, nicht der gerade
       // offenen Ansicht: solange derselbe Chat offen ist, kommen sie in den Tray
       // zurück — auch wenn der Nutzer während des Sendens weitergetippt hat.
