@@ -7688,6 +7688,14 @@ function _snapToTailIfPinned(snapshot){
         },_doneEvent);
         _scheduleAnchorRegistryCleanup();
         _clearAnchorProseIncrementalNode();
+        // Capture the live scroll snapshot BEFORE dropping the inline steer
+        // boxes: removing a box above an unpinned reader's view shifts
+        // that output first, so a snapshot taken after removal preserves
+        // the already-shifted view and completion loses the reader's
+        // place. Retain it through the settled render below.
+        const _doneLiveScrollSnapshot=typeof _captureMessageScrollSnapshot==='function'
+          ? _captureMessageScrollSnapshot()
+          : null;
         // Joe steer bug #2: drop the live-turn inline steer boxes before the
         // settled transcript rebuilds — the persisted steer rows take over at
         // their server-side positions. In-place settlement (no full rebuild)
@@ -7987,9 +7995,8 @@ function _snapToTailIfPinned(snapshot){
               if(typeof _renderPendingSteerArea==='function'){ try{ _renderPendingSteerArea(); }catch(_){} }
             }
           }catch(_){}
-          const _doneLiveScrollSnapshot=typeof _captureMessageScrollSnapshot==='function'
-            ? _captureMessageScrollSnapshot()
-            : null;
+          // _doneLiveScrollSnapshot was captured BEFORE the inline-box
+          // removal above (retained through this settled render).
           syncTopbar();renderMessages({preserveScroll:true});
           if(typeof _disarmKeepSettledWorklogOpen==='function') _disarmKeepSettledWorklogOpen();
           const _collapsedInPlace=typeof _collapseJustSettledWorklogInPlace==='function'

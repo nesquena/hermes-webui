@@ -225,6 +225,20 @@ def test_drain_promotes_exactly_one_per_boundary():
     assert "promote exactly ONE" in drain, "one-per-boundary must be documented in code"
 
 
+def test_done_snapshot_captured_before_inline_box_removal():
+    """The done handler must capture _doneLiveScrollSnapshot BEFORE removing
+    .steer-inline-box rows — removing a box above an unpinned reader's
+    view shifts the output first, so a later snapshot preserves the
+    already-shifted view."""
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
+    done = src[src.index("source.addEventListener('done'"):src.index("source.addEventListener('done'")+12000]
+    cap_idx = done.index("const _doneLiveScrollSnapshot")
+    rm_idx = done.index("document.querySelectorAll('.steer-inline-box')")
+    assert cap_idx < rm_idx, "snapshot must be captured before inline-box removal"
+    assert done.count("const _doneLiveScrollSnapshot") == 1, "single capture, retained through the settled render"
+
+
 def test_inline_boxes_carry_cleanup_class():
     """Inline steer boxes must carry .steer-inline-box so the settle
     cleanup (document.querySelectorAll('.steer-inline-box')) removes
