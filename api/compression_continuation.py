@@ -168,49 +168,66 @@ def compression_seal_state(session):
             db.close()
 
 
-def continuation_explicitly_closed(session, continuation_sid):
-    """True when the continuation's durable row records an explicit closure.
+def continuation_closure_state(session, continuation_sid):
+    """Classify a sidecar-verified continuation's durable row, fail-closed.
 
     The sidecar fallback of wakeup lineage resolution has no durable seal to
-    consult; an edge recorded before an explicit ``session_reset`` must still
-    not redirect a turn onto the closed conversation ("explicit closures and
-    unknown terminal reasons do not authorize a redirect", AGENTS.md).
+    consult, so the continuation's own profile-DB row decides whether an edge
+    may redirect a turn onto it. Same vocabulary as
+    :func:`compression_seal_state`:
 
-    Only a clean row read counts: a missing row, an unavailable profile DB or
-    an old Agent without the read API returns False so legacy sidecar
-    behaviour stays. A continuation that rotated again (``end_reason ==
-    "compression"``) is not closed — the caller keeps walking the lineage.
+      "unsealed"          -- no durable authority to consult (no profile
+                             ``state.db``, or an old Agent without the read
+                             API): callers keep the legacy sidecar behaviour.
+      "open"              -- row read cleanly and the conversation is
+                             resumable, or it rotated again (ordinary
+                             compression: the caller keeps walking).
+      "closed_confirmed"  -- row read cleanly and explicitly closed: the row
+                             is gone (confirmed deletion), or ``end_reason`` is
+                             a terminal one (``session_reset`` etc.) or
+                             ``ended_at`` is set without the observed idle
+                             closure. Never authorizes a redirect.
+      "unconfirmed"       -- the row could not be read or classified on this
+                             pass (failed read). Unknown is not allowed, so
+                             this must not authorize a redirect either, but it
+                             is not terminal — the refusal is retryable.
     """
     from api.profiles import _PROFILE_ID_RE, _resolve_profile_home_for_name
 
     sid = str(continuation_sid or "")
     profile = str(getattr(session, "profile", None) or "default")
     if not sid or (profile != "default" and not _PROFILE_ID_RE.fullmatch(profile)):
-        return False
+        return "unsealed"
     db = None
     try:
         path = Path(_resolve_profile_home_for_name(profile)) / "state.db"
         if not path.is_file():
-            return False
+            return "unsealed"
         db = open_compression_reads(path)
         if not callable(getattr(db, "get_session", None)):
-            return False
+            return "unsealed"
         row = db.get_session(sid)
         if not row:
-            return False
+            # The durable row is gone: confirmed deletion, like a missing
+            # durable tip in compression_seal_state.
+            return "closed_confirmed"
         # Only the observed automatic idle closure is resumable: explicit
         # resets/closures and unknown future reasons are terminal.
         reason = row.get("end_reason")
         if reason == "compression":
-            return False
+            return "open"
         if reason not in (None, "", "idle_timeout"):
-            return True
-        return row.get("ended_at") is not None and reason != "idle_timeout"
+            return "closed_confirmed"
+        if row.get("ended_at") is not None and reason != "idle_timeout":
+            return "closed_confirmed"
+        return "open"
+    except (ImportError, AttributeError, TypeError):
+        return "unsealed"
     except Exception:
         logger.debug(
             "Could not classify compression continuation closure", exc_info=True
         )
-        return False
+        return "unconfirmed"
     finally:
         if db is not None:
             db.close()

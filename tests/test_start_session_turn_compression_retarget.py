@@ -1343,3 +1343,80 @@ def test_sidecar_closed_continuation_does_not_authorize_redirect(
     assert resp == {"error": "Session not found", "_status": 404}
     assert started == []
 
+
+def test_sidecar_missing_continuation_row_is_confirmed_closure(
+    _stub_routes, monkeypatch, tmp_path
+):
+    """Greptile P2 on ffd46f779: a missing durable row is a confirmed closure.
+
+    The profile DB is readable and no longer holds the continuation's row —
+    the same confirmed deletion ``compression_seal_state`` treats as a closed
+    tip. The sidecar edge must not redirect the wakeup onto it: the key is
+    kept and admission refuses terminally (404).
+    """
+    state = pytest.importorskip("hermes_state")
+    from api import profiles
+
+    monkeypatch.syspath_prepend(str(Path(state.__file__).parent))
+    db = state.SessionDB(tmp_path / "state.db")
+    db.create_session("parent000001", source="webui")
+    db.close()
+    monkeypatch.setattr(
+        profiles, "_resolve_profile_home_for_name", lambda name: str(tmp_path)
+    )
+
+    routes_mod, started = _stub_routes
+
+    assert routes_mod.resolve_wakeup_session_id("parent000001") == "parent000001"
+
+    resp = routes_mod.start_session_turn(
+        "parent000001", "background process finished", source="process_wakeup"
+    )
+
+    assert resp == {"error": "Session not found", "_status": 404}
+    assert started == []
+
+
+def test_sidecar_unreadable_continuation_row_refuses_retryably(
+    _stub_routes, monkeypatch, tmp_path
+):
+    """Greptile P2 on ffd46f779: unknown closure must fail closed, retryably.
+
+    The durable row cannot be read on this pass. Unknown is not allowed
+    (AGENTS.md), so the sidecar edge must not redirect; but it is not terminal
+    either — admission refuses retryably (409
+    ``compression_continuation_unconfirmed``) so the wakeup callers re-defer
+    the prompt under the recorded key and arm the bounded retry drain.
+    """
+    state = pytest.importorskip("hermes_state")
+    from api import compression_continuation as cc_mod, profiles
+
+    monkeypatch.syspath_prepend(str(Path(state.__file__).parent))
+    db = state.SessionDB(tmp_path / "state.db")
+    db.create_session("parent000001", source="webui")
+    db.create_session("child0000001", source="webui", parent_session_id="parent000001")
+    db.close()
+    monkeypatch.setattr(
+        profiles, "_resolve_profile_home_for_name", lambda name: str(tmp_path)
+    )
+
+    def _boom(path):
+        raise RuntimeError("state.db is locked")
+
+    monkeypatch.setattr(cc_mod, "open_compression_reads", _boom)
+
+    routes_mod, started = _stub_routes
+
+    assert routes_mod.resolve_wakeup_session_id("parent000001") == "parent000001"
+
+    resp = routes_mod.start_session_turn(
+        "parent000001", "background process finished", source="process_wakeup"
+    )
+
+    assert resp == {
+        "error": "compression_continuation_unconfirmed",
+        "_status": 409,
+        "retryable": True,
+    }
+    assert started == []
+
