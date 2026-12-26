@@ -1432,6 +1432,57 @@ def _review_checks(page, check):
       renderTray();
       document.getElementById('msg').value = '';
     }""")
+    # ── Check 34: a typed-then-cleared field is not "untouched" ──
+    # Greptile P2 (discussion_r5058846951): click a suggestion with a draft,
+    # then type and clear the field in the SAME chat before the send resolves.
+    # The empty field is a user edit, not the send() clear: the old draft must
+    # not come back and must not be autosaved over the cleared draft.
+    page.evaluate(INJECT_ROW_JS, ["row34", _json(["Weiter"]), True])
+    _wait(page, "() => { const r = document.querySelector('[data-test-row=\\\"row34\\\"]'); "
+                "return r && r.querySelectorAll('.inline-suggestion-btn').length === 1; }")
+    page.evaluate("""() => {
+      window._saveComposerDraft = window.__realSaveComposerDraft;
+      window.__draftPosts = [];
+      window._postComposerDraftPayload = function(sid, draft){
+        window.__draftPosts.push([sid, draft && draft.text,
+          (draft && (draft.files || []).map(f => f && f.name)) || []]);
+        return Promise.resolve();
+      };
+      S.session = { session_id: 'sid-Y' };
+      _loadingSessionId = null;
+      document.getElementById('msg').value = 'alter Entwurf';
+      window.send = function(){
+        // Mirror the real send(): the composer is cleared before any await.
+        document.getElementById('msg').value = '';
+        return new Promise(function(resolve){ window.__resolve34 = resolve; });
+      };
+    }""")
+    page.evaluate(CLICK_BUTTON_JS, ["row34", 0])
+    _wait(page, "() => typeof window.__resolve34 === 'function'")
+    page.evaluate("""() => {
+      const msg = document.getElementById('msg');
+      msg.value = 'kurz getippt';
+      msg.dispatchEvent(new Event('input', { bubbles: true }));
+      msg.value = '';
+      msg.dispatchEvent(new Event('input', { bubbles: true }));
+      window.__resolve34();
+    }""")
+    page.wait_for_timeout(700)
+    cleared34 = page.evaluate(COMPOSER_VALUE_JS)
+    posts34 = page.evaluate("() => window.__draftPosts.slice()")
+    stale34 = [p for p in posts34 if p[0] == 'sid-Y' and p[1] == 'alter Entwurf']
+    check(cleared34 == '',
+          f"check34: a cleared composer stays empty after the suggestion send (got {cleared34!r})")
+    check(stale34 == [],
+          f"check34: the old draft is not autosaved over the cleared draft (got {posts34!r})")
+    page.evaluate("""() => {
+      window._postComposerDraftPayload = window.__realPostComposerDraftPayload;
+      _loadingSessionId = null;
+      S.session = { session_id: 'sid-A' };
+      S.pendingFiles = [];
+      renderTray();
+      document.getElementById('msg').value = '';
+    }""")
 
 
 def _narrow_checks(browser, base, check):
