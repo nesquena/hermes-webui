@@ -9671,7 +9671,15 @@ def _sidebar_reconcile_revision_is_growth(
     older: tuple[object, ...],
     newer: tuple[object, ...],
 ) -> bool:
-    """Return True only when *newer* is an append-only growth of *older*."""
+    """Return True when *newer* cannot have lowered the visible total.
+
+    The count, active-count, timestamp and truncation boundary are the shrink
+    signals. A pending-turn change (``pending_source`` /
+    ``pending_hidden_materialized``) only adds rows -- a hidden wakeup row or a
+    visible pending turn -- so it never lowers the visible total and must not
+    drop a proved floor: a deferred build that sees the wakeup turn would
+    otherwise fall back to the sidecar's stale count and regress.
+    """
     if not isinstance(older, tuple) or not isinstance(newer, tuple):
         return False
     if len(older) != 6 or len(newer) != 6:
@@ -9681,16 +9689,16 @@ def _sidebar_reconcile_revision_is_growth(
         old_active_raw,
         old_last_raw,
         old_boundary,
-        old_pending,
-        old_hidden,
+        _old_pending,
+        _old_hidden,
     ) = older
     (
         new_count_raw,
         new_active_raw,
         new_last_raw,
         new_boundary,
-        new_pending,
-        new_hidden,
+        _new_pending,
+        _new_hidden,
     ) = newer
     if (
         old_count_raw is None
@@ -9725,10 +9733,6 @@ def _sidebar_reconcile_revision_is_growth(
     if not (new_count >= old_count and new_active >= old_active and new_last >= old_last):
         return False
     if new_boundary != old_boundary:
-        return False
-    if new_pending != old_pending:
-        return False
-    if new_hidden != old_hidden:
         return False
     return True
 
