@@ -235,7 +235,7 @@ def test_show_steer_indicator_uses_passed_identity():
     assert "sessionId:(opts&&opts.sessionId)||_currentSessionId()" in show, "entry must use the passed sessionId"
     assert "streamId:(opts&&opts.streamId)||_currentStreamId()" in show, "entry must use the passed streamId"
     msgs = (pathlib.Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
-    leftover = msgs[msgs.index("source.addEventListener('pending_steer_leftover'"):msgs.index("source.addEventListener('pending_steer_leftover'")+900]
+    leftover = msgs[msgs.index("source.addEventListener('pending_steer_leftover'"):msgs.index("source.addEventListener('steer_delivered'")]
     assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId})" in leftover, "leftover handler must pass the payload identity"
 
 
@@ -398,7 +398,7 @@ def test_leftover_restore_respects_tombstone():
     (fromAcceptance), not as a fresh send that clears the tombstone."""
     msgs = (REPO / "static" / "messages.js").read_text(encoding="utf-8")
     leftover = msgs[msgs.index("source.addEventListener('pending_steer_leftover'"):msgs.index("source.addEventListener('steer_delivered'")]
-    assert "_showSteerIndicator(txt,{fromAcceptance:true})" in leftover, (
+    assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId})" in leftover, (
         "leftover restore must keep the tombstone check"
     )
 

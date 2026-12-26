@@ -738,7 +738,7 @@ def test_leftover_per_steer_and_pending_restore():
     # Frontend restores each leftover into the pending box.
     leftover_idx = msgs.index("source.addEventListener('pending_steer_leftover'")
     handler = msgs[leftover_idx:leftover_idx + 1500]
-    assert "_showSteerIndicator(txt,{fromAcceptance:true})" in handler, \
+    assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId})" in handler, \
         "leftover handler must restore the steer into the pending box"
 
 
@@ -1035,7 +1035,7 @@ def test_settle_completion_drains_cancel_restores():
     # Frontend: leftover = prompt box restore only, never auto-queue.
     leftover = msgs[msgs.index("source.addEventListener('pending_steer_leftover'"):]
     leftover = leftover[:leftover.index("source.addEventListener('steer_delivered'")]
-    assert "_showSteerIndicator(txt,{fromAcceptance:true})" in leftover, \
+    assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId})" in leftover, \
         "cancel leftovers must restore into the prompt box"
     assert "queueSessionMessage" not in leftover, \
         "cancel leftovers must not auto-queue as next-turn messages"
