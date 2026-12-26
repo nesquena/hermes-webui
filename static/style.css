@@ -2961,7 +2961,12 @@
   .ctx-indicator-wrap{position:relative;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;}
   .ctx-indicator{width:34px;height:34px;padding:0;border:none;background:none;color:var(--muted);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;transition:opacity .15s,transform .15s;}
   .ctx-indicator:hover{opacity:.88;transform:translateY(-1px);}
-  .ctx-ring{position:relative;display:flex;width:24px;height:24px;align-items:center;justify-content:center;}
+  .context-usage-bar{position:sticky;top:0;z-index:30;width:100%;height:3px;background:rgba(255,255,255,.08);pointer-events:none;}
+.context-usage-bar-fill{width:0%;height:100%;background:var(--muted);border-radius:0 2px 2px 0;transition:width .35s ease,background .25s ease;}
+.context-usage-bar.ctx-mid .context-usage-bar-fill{background:var(--warning);}
+.context-usage-bar.ctx-high .context-usage-bar-fill{background:var(--error);}
+:root:not(.dark) .context-usage-bar{background:rgba(0,0,0,.08);}
+.ctx-ring{position:relative;display:flex;width:24px;height:24px;align-items:center;justify-content:center;}
   .ctx-ring-svg{position:absolute;inset:0;width:24px;height:24px;transform:rotate(-90deg);}
   .ctx-ring-track,.ctx-ring-value{fill:none;stroke-width:3;}
   .ctx-ring-track{stroke:rgba(255,255,255,.12);}
