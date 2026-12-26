@@ -19,7 +19,7 @@ from bisect import bisect_left
 from typing import Any
 
 from api.config import LOCK, _get_session_agent_lock
-from api.models import get_session, SESSIONS
+from api.models import get_session, SESSIONS, _session_message_merge_key, _state_db_row_identity
 from api.agent_sessions import normalize_agent_session_source
 from api.process_event_utils import is_hidden_transcript_row
 
@@ -759,6 +759,131 @@ def _truncation_watermark_for(messages):
         return 0.0
 
 
+def _read_cli_session_messages_with_row_identity(sid, *, profile=None, reader=None):
+    """Read an origin transcript with durable row identity when supported.
+
+    This is the single compatibility fallback for both refresh and truncation
+    boundary recording.  ``reader`` lets route-level integrations keep their
+    existing substituted reader while sharing the same keyword fallback.
+    Non-``TypeError`` read failures propagate to the caller.
+    """
+    if reader is None:
+        import api.models as models
+        reader = models.get_cli_session_messages
+    try:
+        return reader(
+            sid,
+            profile=profile,
+            include_row_identity=True,
+        )
+    except TypeError:
+        return reader(sid, profile=profile)
+
+
+def _state_db_rows_for_session(sid, *, profile=None):
+    """Return the origin transcript with durable row identity when available.
+
+    ``None`` means the origin could not be read at all, while an empty list is
+    a proven empty transcript.  The shared reader owns the keyword fallback;
+    this wrapper only supplies the count helper's historical error semantics.
+    """
+    try:
+        return _read_cli_session_messages_with_row_identity(sid, profile=profile)
+    except Exception:
+        return None
+
+
+def _state_db_row_count_for_session(sid, *, profile=None):
+    """Return the number of state.db rows for *sid* at truncation time.
+
+    The count is recorded as ``truncation_state_db_row_count`` so the next
+    chat-start refresh can append only rows after that position.  Returns
+    ``None`` when the count cannot be determined.
+    """
+    rows = _state_db_rows_for_session(sid, profile=profile)
+    if rows is not None:
+        return len(rows)
+    return None
+
+
+def _truncation_state_db_row_frontier(messages, origin_messages=None):
+    """Return the durable state.db row id the copy had reached before the cut.
+
+    #9369: the frontier is the boundary the COPY had reached in the origin
+    transcript — the last origin row the copy held before the user truncated
+    it.  It must be read from the copy's OWN rows before the truncation, not
+    from the origin transcript's tail: the origin may already have moved
+    further ahead than the copy, and the tail would swallow genuinely new
+    rows.
+
+    When the origin transcript is available, match the copy's rows against it
+    in order.  Durable row id is authoritative when present; otherwise the
+    existing message merge key identifies the corresponding origin row.  This
+    handles both historically partial default-reader identities and a trailing
+    WebUI-owned row with no origin identity: the frontier is the last MATCHED
+    origin row, not simply the copy's last row or maximum stamped id.
+
+    Returns ``None`` when no origin row can be matched and the copy's last row
+    also has no proven identity, in which case the caller keeps the legacy
+    count-based marker.
+    """
+    if not messages:
+        return None
+    if origin_messages:
+        origin_rows = list(origin_messages)
+        last_row_id = None
+        pointer = 0
+        for copy_message in messages:
+            copy_row_id = _state_db_row_identity(copy_message)
+            matched_index = None
+            for index in range(pointer, len(origin_rows)):
+                origin_message = origin_rows[index]
+                if copy_row_id is not None:
+                    if _state_db_row_identity(origin_message) == copy_row_id:
+                        matched_index = index
+                        break
+                elif _session_message_merge_key(copy_message) == _session_message_merge_key(origin_message):
+                    matched_index = index
+                    break
+            if matched_index is None:
+                # A WebUI-owned row, or an origin row removed by compression,
+                # does not move the boundary.  Keep scanning from the same
+                # origin position so later copy rows can still match.
+                continue
+            pointer = matched_index + 1
+            origin_row_id = _state_db_row_identity(origin_rows[matched_index])
+            if origin_row_id is not None:
+                try:
+                    last_row_id = int(origin_row_id)
+                except (TypeError, ValueError):
+                    pass
+        if last_row_id is not None:
+            return last_row_id
+    return _state_db_row_identity(messages[-1])
+
+
+def _merge_truncation_state_db_row_frontier(prior_frontier, cut_frontier):
+    """Keep the higher of the previously recorded frontier and this cut's.
+
+    #9369 second cut: truncating the same claimed copy again sees an
+    already-shortened transcript, so the last matched origin row can sit
+    BELOW the frontier the first cut recorded.  Replacing the marker with
+    that lower value would move the boundary backwards and let the rows
+    removed by the first cut resurrect on the next refresh, so the frontier
+    only ever moves forward.  Either side may be ``None`` (no proven origin
+    row identity on that cut); the other one still stands.
+    """
+    candidates: list[int] = []
+    for candidate in (prior_frontier, cut_frontier):
+        if candidate is None:
+            continue
+        try:
+            candidates.append(int(candidate))
+        except (TypeError, ValueError):
+            continue
+    return max(candidates) if candidates else None
+
+
 def _stamp_intentional_shrink_generation(session, old_message_count: int, new_message_count: int) -> bool:
     """Stamp a new generation only when the visible message list shrinks."""
     if new_message_count >= old_message_count:
@@ -1073,6 +1198,37 @@ def truncate_context_for_display_keep(
     return _result(result, len(result) - 1 if result else None)
 
 
+def _record_cli_truncation_boundary(session, full_messages):
+    """Record the origin boundary before any display-history shrink.
+
+    Truncate, retry, and undo all remove a suffix from a claimed CLI/TUI copy.
+    They must leave the same durable frontier, otherwise the next refresh
+    cannot distinguish the removed suffix from genuinely newer origin rows.
+    """
+    # #9369: read the identity-bearing origin once.  The same snapshot supplies
+    # the legacy count and the evidence needed to match the copy's last
+    # consumed origin row.
+    origin_rows = _state_db_rows_for_session(
+        session.session_id, profile=getattr(session, "profile", None),
+    )
+    session.truncation_state_db_row_count = (
+        len(origin_rows)
+        if origin_rows is not None
+        else _state_db_row_count_for_session(
+            session.session_id, profile=getattr(session, "profile", None),
+        )
+    )
+    # The frontier is the last origin row the pre-cut copy held.  A repeated
+    # cut can derive a lower value from the already-shortened copy, so the
+    # prior frontier remains a monotonic lower bound.
+    session.truncation_state_db_row_frontier = (
+        _merge_truncation_state_db_row_frontier(
+            getattr(session, "truncation_state_db_row_frontier", None),
+            _truncation_state_db_row_frontier(full_messages, origin_rows),
+        )
+    )
+
+
 def truncate_session_at_keep(session, keep: int) -> tuple[int, int]:
     """Truncate display + context; set watermark/boundary. Returns old counts."""
     full_messages = list(session.messages or [])
@@ -1097,6 +1253,8 @@ def truncate_session_at_keep(session, keep: int) -> tuple[int, int]:
         )
     session.truncation_watermark = _truncation_watermark_for(session.messages)
     session.truncation_boundary = session.truncation_watermark
+    if getattr(session, "is_cli_session", False):
+        _record_cli_truncation_boundary(session, full_messages)
     # Gateway delegation results delivered before this point are cleared away with the transcript.
     session.delegation_cutoff_ts = time.time()
     return old_msg_count, old_ctx_count
@@ -1161,6 +1319,8 @@ def retry_last(session_id: str) -> dict[str, Any]:
             # Persist the original truncate cutoff so empty-sidecar recovery
             # can distinguish legitimate prefix from deleted suffix.
             s.truncation_boundary = s.truncation_watermark
+            if getattr(s, "is_cli_session", False):
+                _record_cli_truncation_boundary(s, history)
             if isinstance(getattr(s, 'context_messages', None), list) and s.context_messages:
                 truncated_context = _truncate_context_before_row(
                     s.context_messages, history[last_user_idx]
@@ -1226,6 +1386,8 @@ def undo_last(session_id: str) -> dict[str, Any]:
             s.truncation_watermark = _truncation_watermark_for(s.messages)
             # Persist the original truncate cutoff.
             s.truncation_boundary = s.truncation_watermark
+            if getattr(s, "is_cli_session", False):
+                _record_cli_truncation_boundary(s, history)
             if isinstance(getattr(s, 'context_messages', None), list) and s.context_messages:
                 truncated_context = _truncate_context_before_row(
                     s.context_messages, history[last_user_idx]

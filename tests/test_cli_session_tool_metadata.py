@@ -150,3 +150,66 @@ def test_existing_cli_import_refreshes_same_length_tool_metadata(monkeypatch):
     assert existing.messages == enriched
     assert response["session"]["messages"] == enriched
     assert save_calls == [False]
+
+
+def test_existing_cli_import_refresh_respects_truncation_frontier(monkeypatch):
+    """A marked claimed copy must not be replaced by the full origin on import."""
+    import api.routes as routes
+
+    session_id = "existing_truncated_cli_session_001"
+    retained = [
+        {"role": "user", "content": "first", "timestamp": 1.0, "_state_db_row_id": 1},
+        {"role": "assistant", "content": "reply first", "timestamp": 2.0, "_state_db_row_id": 2},
+    ]
+    origin = [
+        {"role": "user", "content": "first", "timestamp": 1.0, "_state_db_row_id": 1},
+        {"role": "assistant", "content": "reply first", "timestamp": 2.0, "_state_db_row_id": 2},
+        {"role": "user", "content": "removed", "timestamp": 3.0, "_state_db_row_id": 3},
+        {"role": "assistant", "content": "removed reply", "timestamp": 4.0, "_state_db_row_id": 4},
+        {"role": "user", "content": "new", "timestamp": 5.0, "_state_db_row_id": 5},
+        {"role": "assistant", "content": "new reply", "timestamp": 6.0, "_state_db_row_id": 6},
+    ]
+
+    class FakeSession:
+        def __init__(self):
+            self.messages = list(retained)
+            self.source_tag = "cli"
+            self.raw_source = "cli"
+            self.session_source = "cli"
+            self.source_label = "CLI"
+            self.parent_session_id = None
+            self.is_cli_session = True
+            self.profile = None
+            self.truncation_state_db_row_frontier = 4
+            self.truncation_state_db_row_count = 4
+
+        def compact(self):
+            return {"session_id": session_id, "title": "Imported CLI"}
+
+        def save(self, touch_updated_at=False):
+            save_calls.append(touch_updated_at)
+
+    save_calls = []
+    existing = FakeSession()
+    monkeypatch.setattr(routes.Session, "load", classmethod(lambda _cls, sid: existing if sid == session_id else None))
+    monkeypatch.setattr(routes, "require", lambda body, *keys: None)
+    monkeypatch.setattr(routes, "j", lambda _handler, payload, status=200, extra_headers=None: payload)
+    monkeypatch.setattr(
+        routes,
+        "get_cli_session_messages",
+        lambda sid, *, profile=None, include_row_identity=False: list(origin) if sid == session_id else [],
+    )
+    monkeypatch.setattr(routes, "get_cli_sessions", lambda source_filter=None, all_profiles=False: [{"session_id": session_id, "source_tag": "cli", "raw_source": "cli", "session_source": "cli", "source_label": "CLI"}])
+
+    response = routes._handle_session_import_cli(object(), {"session_id": session_id})
+
+    assert response["imported"] is False
+    assert [message["content"] for message in existing.messages] == [
+        "first",
+        "reply first",
+        "new",
+        "new reply",
+    ]
+    assert existing.truncation_state_db_row_frontier == 4
+    assert existing.truncation_state_db_row_count == 6
+    assert save_calls == [False]

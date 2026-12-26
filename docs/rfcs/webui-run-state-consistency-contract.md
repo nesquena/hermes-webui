@@ -472,6 +472,47 @@ shifts (#5513, #5542).
 | Client-side unread stores (`localStorage`) | Projection written by the sidebar layer in `static/sessions.js` — viewed counts, completion markers, and per-session clear records (`SESSION_VIEWED_COUNTS_KEY`, `SESSION_COMPLETION_UNREAD_KEY`) | Browser `localStorage` under the origin, shared by every client on that origin; clear/tombstone records age out on the documented retention window | Concurrent clients may transiently lose a whole-map entry; merges and storage-event repair must re-assert held facts | Fold stored markers and clear records per session; never lower a count across a transcript generation or resurrect a cleared marker |
 | Derived model/context metadata | Two sources: the model catalog — source config (`config.yaml`, `_PROVIDER_MODELS`), the profile's own config and auth under its profile home, and the `/api/models` response — and the window/threshold values the indicator reads from session and stream usage (`context_length`, `threshold_tokens`) | Catalog cache only: the profile-scoped path from `_get_models_cache_path(profile)` — `models_cache.json` for the default profile, `models_cache.<profile>.json` for a named profile — plus in-memory `_available_models_cache` / `_available_models_cache_ts` TTL; the cached snapshot is keyed by a source fingerprint over every axis that can change the catalog (config.yaml, auth.json semantic content, `.env`, plugins, and the provider catalog). Usage values live with the session/stream payload and persist only as far as the session store does | Catalog may lag its source only within the TTL and must be invalidated when the source changes (#2443); usage may lag until the next payload, never across a resume or model switch | Catalog: re-read from `/api/models` after a source change. Usage: re-sync from the session/stream payload after a resume or model switch, before the UI renders context windows or compression thresholds (#2442) |
 
+### Claimed CLI truncation refresh
+
+A claimed CLI/TUI sidecar is a WebUI-owned projection of an origin transcript that
+can continue growing independently. When WebUI truncates that projection — via
+truncate, retry, or undo — the removed origin rows must stay removed while
+genuinely newer origin rows still reach the next turn. Only claimed CLI/TUI
+sessions (`is_cli_session=True`) may read the origin or record these markers;
+WebUI-owned cuts must not stamp CLI refresh authority onto their sidecars.
+`truncation_state_db_row_frontier` is the durable authority for that boundary: it
+names the last origin row the pre-cut copy had consumed, derived by matching copy
+rows to the identity-bearing origin in order. A trailing WebUI-owned row does not
+move the boundary, and historically partial row-id projections are matched by the
+existing message identity key rather than by the maximum stamped id.
+
+A legacy `truncation_state_db_row_count` is translated into a frontier once and
+the translated value is persisted. Chat-start refresh, explicit CLI import
+refresh, and public-share snapshots for an empty or truncated claimed copy share
+the same marked admission path; none may replace or snapshot the full origin
+transcript. Share reads read the identity-bearing origin once, apply the helper
+on a session copy, and do not mutate the live sidecar. Once a frontier exists,
+identity-less origin rows fail closed because a stale count or compressed
+transcript cannot prove they are new.
+Without any frontier, the explicit legacy count remains the compatibility
+fallback. Every refresh must be idempotent: removed rows never reappear, and each
+newly admitted origin row appears exactly once.
+
+**Non-messaging empty sidecars cut to empty never read state.db on share.** A
+WebUI `/clear` or `/api/session/truncate keep=0` truncates the sidecar to `[]`
+and stamps `truncation_watermark == 0.0` (the #2914 truncate-to-empty
+sentinel), but the WebUI session's rows may still exist in the append-only
+`state.db` (Hermes Agent writes that store for every source). Public-share
+snapshots must treat that empty sidecar as authoritative: a non-messaging
+session whose `truncation_watermark` is exactly `0.0` returns the empty
+`current_messages` instead of falling back to `get_cli_session_messages`,
+so a cleared WebUI session never republishes its cleared history. Marked CLI
+copies take the marked admission path before this guard, messaging sessions
+keep their display-merge state.db fallback, and unmarked external CLI
+sidecars (no `0.0` watermark) keep reading the origin transcript. This closes
+the pre-existing WebUI empty-sidecar fallback gap that the marked admission
+path did not cover.
+
 ## Core Invariants
 
 1. **Visible current turns enter model context.** If the user can see a current
