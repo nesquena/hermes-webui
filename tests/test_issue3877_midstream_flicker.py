@@ -36,81 +36,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from tests._jsfn import function_body as _function_body
+
 REPO = Path(__file__).resolve().parent.parent
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
-
-
-def _function_body(src: str, name: str) -> str:
-    """Extract a function body with a state-aware brace scan.
-
-    The naive counter trips on a brace inside a string literal or comment —
-    `renderMessages` is ~2000 lines and carries several, so it never closed and
-    all #3877 assertions errored at extraction. Skip line/block comments and
-    quoted strings, skip backticks, and count braces in real code state;
-    `renderMessages`' template literals balance under this counting so the body
-    closes at the real function end.
-    """
-    marker = f"function {name}("
-    start = src.find(marker)
-    assert start != -1, f"{name} not found"
-    brace = src.find("{", start)
-    assert brace != -1, f"{name} body not found"
-    depth = 0
-    i = brace
-    n = len(src)
-    in_str = None
-    in_line_comment = False
-    in_block_comment = False
-    while i < n:
-        ch = src[i]
-        nxt = src[i + 1] if i + 1 < n else ""
-        if in_line_comment:
-            if ch == "\n":
-                in_line_comment = False
-            i += 1
-            continue
-        if in_block_comment:
-            if ch == "*" and nxt == "/":
-                in_block_comment = False
-                i += 2
-                continue
-            i += 1
-            continue
-        if in_str is not None:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == in_str:
-                in_str = None
-            i += 1
-            continue
-        if ch == "/" and nxt == "/":
-            in_line_comment = True
-            i += 2
-            continue
-        if ch == "/" and nxt == "*":
-            in_block_comment = True
-            i += 2
-            continue
-        if ch in ("'", '"'):
-            in_str = ch
-            i += 1
-            continue
-        if ch == "`":
-            i += 1
-            continue
-        if ch == "{":
-            depth += 1
-            i += 1
-            continue
-        if ch == "}":
-            depth -= 1
-            if depth == 0:
-                return src[brace + 1 : i]
-            i += 1
-            continue
-        i += 1
-    raise AssertionError(f"{name} body not closed")
 
 
 def test_render_messages_captures_live_turn_before_rebuild():

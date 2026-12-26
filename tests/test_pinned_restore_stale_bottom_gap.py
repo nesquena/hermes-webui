@@ -43,28 +43,14 @@ import subprocess
 
 import pytest
 
+from tests._jsfn import function_body as _extract_fn
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
 
 NODE_BIN = shutil.which("node") or str(pathlib.Path.home() / ".local/bin/node")
 _node_available = pathlib.Path(NODE_BIN).exists()
 _node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
-
-
-def _extract_fn(src: str, name: str) -> str:
-    marker = f"function {name}"
-    start = src.find(marker)
-    assert start >= 0, f"{name} not found"
-    brace = src.find("{", start)
-    depth = 0
-    for i in range(brace, len(src)):
-        if src[i] == "{":
-            depth += 1
-        elif src[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return src[start: i + 1]
-    raise AssertionError(f"{name} body did not close")
 
 
 _PINNED_RESTORE_HARNESS = """

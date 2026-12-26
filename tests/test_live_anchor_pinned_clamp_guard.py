@@ -26,30 +26,14 @@ import pytest
 
 from pathlib import Path
 
+from tests._jsfn import function_body as _extract_fn
+
 ROOT = Path(__file__).resolve().parents[1]
 UI_JS = (ROOT / "static" / "ui.js").read_text(encoding="utf-8")
 
 NODE = shutil.which("node") or str(Path.home() / ".local/bin/node")
 _node_available = Path(NODE).exists()
 _node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
-
-
-def _extract_fn(src: str, name: str) -> str:
-    marker = f"function {name}"
-    start = src.find(marker)
-    assert start >= 0, f"{name} not found"
-    brace = src.find("{", start)
-    assert brace >= 0, f"{name} body not found"
-    depth = 0
-    for i in range(brace, len(src)):
-        ch = src[i]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return src[start : i + 1]
-    raise AssertionError(f"{name} body did not close")
 
 
 def _run_guard(*, bottom_scroll_top: int, unpinned: bool, streaming: bool, live_turn: bool) -> dict:

@@ -24,6 +24,8 @@ import tempfile
 
 import pytest
 
+from tests._jsfn import function_body as _extract_js_function
+
 ROOT = pathlib.Path(__file__).parent.parent
 UI_JS_PATH = ROOT / "static" / "ui.js"
 NODE = shutil.which("node")
@@ -47,63 +49,6 @@ def _run_node(source: str) -> str:
     if result.returncode != 0:
         raise RuntimeError(result.stderr)
     return result.stdout.strip()
-
-
-def _extract_js_function(js: str, name: str) -> str:
-    """Extract a production function by its `function <name>(` marker (brace walk)."""
-    marker = f"function {name}("
-    start = js.index(marker)
-    brace = js.index("{", start)
-    depth = 0
-    quote = None
-    escaped = False
-    line_comment = False
-    block_comment = False
-    index = brace
-    while index < len(js):
-        char = js[index]
-        next_char = js[index + 1] if index + 1 < len(js) else ""
-        if line_comment:
-            if char == "\n":
-                line_comment = False
-            index += 1
-            continue
-        if block_comment:
-            if char == "*" and next_char == "/":
-                block_comment = False
-                index += 2
-                continue
-            index += 1
-            continue
-        if quote:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == quote:
-                quote = None
-            index += 1
-            continue
-        if char == "/" and next_char == "/":
-            line_comment = True
-            index += 2
-            continue
-        if char == "/" and next_char == "*":
-            block_comment = True
-            index += 2
-            continue
-        if char in "'\"`":
-            quote = char
-            index += 1
-            continue
-        if char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0:
-                return js[start:index + 1]
-        index += 1
-    raise AssertionError(f"JavaScript function {name} did not close")
 
 
 _STUBS = """
