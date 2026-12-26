@@ -41,14 +41,19 @@ spike-latch and blank-stranding failures are reproduced exactly as Joe saw them.
 
 import json
 import re
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from tests._jsfn import function_body
 
 REPO = Path(__file__).resolve().parents[1]
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
-NODE = "node"
+NODE = shutil.which("node") or str(Path.home() / ".local/bin/node")
+_node_available = Path(NODE).exists()
+_node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
 
 
 def _run_node(source: str) -> dict:
@@ -113,6 +118,7 @@ def _clamped_el(real_h: int, top: int, floor: int) -> str:
             .replace("__FLOOR__", str(floor)))
 
 
+@_node_tests
 def test_clamp_recovery_pins_accumulator_while_clamped_and_snaps_on_recovery():
     """A pinned follower whose scrollHeight collapsed a few px (virtualized row
     losing its remembered size) must have the float accumulator PINNED to the
@@ -161,6 +167,7 @@ console.log(JSON.stringify({{ posWhileClamped, topWhileClamped, topAfterRecovery
     )
 
 
+@_node_tests
 def test_tail_floor_spacer_holds_scrollHeight_at_the_floor():
     """When scrollHeight collapses below floor+clientHeight, the bottom spacer must
     grow so the scroller's effective height never dips below the floor — the belt
@@ -205,6 +212,7 @@ console.log(JSON.stringify({{ effectiveH, spacerH, spacerCreated, floorPlusClien
     )
 
 
+@_node_tests
 def test_transient_rebuild_spike_does_not_latch_the_tail_floor():
     """REDO guard 1 (the screen-blanking rollback): a transient rebuild spike —
     scrollHeight jumping 1000 -> 1300 while the reader is still below it — must
@@ -277,6 +285,7 @@ console.log(JSON.stringify({{ floorAfterSpike, topClamped, accWhileClamped, topR
     )
 
 
+@_node_tests
 def test_large_collapse_resets_the_floor_to_real_content():
     """REDO guard 2 (large-dip reset): when the REAL content collapses FAR below
     the floor — a worklog settle shrinking the transcript, a spike re-collapsing
