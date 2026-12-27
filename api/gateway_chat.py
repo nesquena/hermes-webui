@@ -3827,31 +3827,37 @@ def _run_gateway_chat_streaming(
                                     sse_event = "message"
                                     continue
                                 event_payload = {**event_payload, "text": _safe_reason}
-                            elif stream_id in STREAM_LIVE_TOOL_CALLS:
-                                # #9226: a REAL tool frame opens a new activity
-                                # group, so the reasoning that produced it ends
-                                # here. Release the held tail BEFORE the tool
-                                # row, or reasoning ending in "think" reaches
-                                # the page as "thin" and the missing "k" lands
-                                # after the tool row (replay keeps that order).
-                                release_reasoning_tail()
-                                if event_name == "tool":
-                                    STREAM_LIVE_TOOL_CALLS[stream_id].append({
-                                        "name": event_payload.get("name"),
-                                        "args": event_payload.get("args") or {},
-                                        "done": False,
-                                        **({"tid": event_payload.get("tid")} if event_payload.get("tid") else {}),
-                                    })
-                                else:
-                                    for shared_tc in reversed(STREAM_LIVE_TOOL_CALLS[stream_id]):
-                                        if shared_tc.get("done"):
-                                            continue
-                                        if (
-                                            event_payload.get("tid") and shared_tc.get("tid") == event_payload.get("tid")
-                                        ) or shared_tc.get("name") == event_payload.get("name"):
-                                            shared_tc["done"] = True
-                                            shared_tc["is_error"] = bool(event_payload.get("is_error"))
-                                            break
+                            else:
+                                # Same boundary contract as the Runs relay:
+                                # a real tool frame closes the visible paragraph,
+                                # so release its token tail BEFORE the tool row.
+                                # Reasoning frames above keep the window open.
+                                flush_stream_delta_tail(_delta_redactor, put_gateway_event)
+                                if stream_id in STREAM_LIVE_TOOL_CALLS:
+                                    # #9226: a REAL tool frame opens a new activity
+                                    # group, so the reasoning that produced it ends
+                                    # here. Release the held tail BEFORE the tool
+                                    # row, or reasoning ending in "think" reaches
+                                    # the page as "thin" and the missing "k" lands
+                                    # after the tool row (replay keeps that order).
+                                    release_reasoning_tail()
+                                    if event_name == "tool":
+                                        STREAM_LIVE_TOOL_CALLS[stream_id].append({
+                                            "name": event_payload.get("name"),
+                                            "args": event_payload.get("args") or {},
+                                            "done": False,
+                                            **({"tid": event_payload.get("tid")} if event_payload.get("tid") else {}),
+                                        })
+                                    else:
+                                        for shared_tc in reversed(STREAM_LIVE_TOOL_CALLS[stream_id]):
+                                            if shared_tc.get("done"):
+                                                continue
+                                            if (
+                                                event_payload.get("tid") and shared_tc.get("tid") == event_payload.get("tid")
+                                            ) or shared_tc.get("name") == event_payload.get("name"):
+                                                shared_tc["done"] = True
+                                                shared_tc["is_error"] = bool(event_payload.get("is_error"))
+                                                break
                             put_gateway_event(event_name, event_payload)
                             if event_name != "reasoning":
                                 update_active_run(stream_id, phase="gateway-tool", latest_tool=event_payload.get("name"))
