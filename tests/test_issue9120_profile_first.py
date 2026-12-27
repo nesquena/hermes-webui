@@ -203,3 +203,26 @@ def test_a_leftover_reference_reads_only_the_profiles_environment(named, install
             assert config.resolve_custom_provider_connection("custom:relay") == (OWN, THEIRS)
     finally:
         profiles.clear_request_profile()
+
+
+@pytest.mark.parametrize("where", ["process", "profile env"])
+def test_a_filled_provider_leaves_the_profiles_own_key_variable_alone(
+    installation, monkeypatch, tmp_path, where  # noqa: F811
+):
+    # OPENAI_API_KEY is also a name a filled `openai` record could read its key from.
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    if where == "process":
+        monkeypatch.setenv("OPENAI_API_KEY", OWN)
+    else:
+        (installation.home / ".env").write_text("OPENAI_API_KEY=" + OWN + "\n")
+    write_yaml(installation.profile, {
+        "model": {"provider": "custom:acme", "default": "m1"},
+        "providers": {"acme": {"base_url": MINE, "key_env": "OPENAI_API_KEY"}}})
+
+    def answer(managed):
+        write_yaml(installation.managed, {"providers": {"other": {"base_url": "https://other.invalid/v1"}, **managed}})
+        config.reload_config()
+        config.invalidate_models_cache()
+        return chat_as(monkeypatch, tmp_path, "m1", "custom:acme")
+
+    assert answer({"openai": {"base_url": THEIRS}}) == answer({})
