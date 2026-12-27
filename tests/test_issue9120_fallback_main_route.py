@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 from tests.test_issue9120_managed_providers import installation, write_yaml  # noqa: F401
@@ -11,9 +13,9 @@ DECLARED = {"provider": "custom", "model": "m1", "base_url": MAIN}
 
 
 @pytest.mark.parametrize("managed, main_route", [
-    ({"providers": {"corp": {"base_url": MAIN, "api_key": KEY}}}, (MAIN, KEY)),
-    ({"model": {"provider": "custom", "base_url": MAIN, "api_key": KEY}}, (None, None)),
-    ({"model": {"provider": "custom", "base_url": MAIN, "api": KEY}}, (None, None)),
+    ({"providers": {"corp": {"base_url": MAIN, "api_key": KEY}}}, {"base_url": MAIN, "api_key": KEY}),
+    ({"model": {"provider": "custom", "base_url": MAIN, "api_key": KEY}}, {}),
+    ({"model": {"provider": "custom", "base_url": MAIN, "api": KEY}}, {}),
 ], ids=["provider record", "model api_key", "model api"])
 def test_a_custom_fallback_is_judged_by_the_main_route_in_use(
     installation, managed, main_route  # noqa: F811
@@ -32,5 +34,47 @@ def test_a_custom_fallback_beside_the_profiles_own_main_key_stays(installation):
     write_yaml(installation.managed, {"providers": {"corp": {"base_url": MAIN, "api_key": KEY}}})
     config.reload_config()
     with config.managed_provider_read_scope():
-        kept = config.managed_fallback_routes([SAME_HOST], main_route=(MAIN, OWN))
+        kept = config.managed_fallback_routes([SAME_HOST], main_route={"base_url": MAIN, "api_key": OWN})
     assert kept == [SAME_HOST]
+
+
+@pytest.mark.parametrize("main_route", [
+    {"provider": "custom:corp", "base_url": MAIN, "api_key": OWN, "credential_pool": SimpleNamespace(
+        entries=lambda: [SimpleNamespace(runtime_api_key=KEY, runtime_base_url=MAIN)])},
+    {"provider": "glm", "base_url": None, "api_key": None},
+    {"provider": "glm", "base_url": MAIN, "api_key": None},
+], ids=["another pool row", "routed by the Agent", "address without a key"])
+def test_a_custom_fallback_is_judged_by_every_key_of_the_main_route(installation, main_route):  # noqa: F811
+    write_yaml(installation.profile, {"model": {"provider": main_route["provider"], "default": "m1"}})
+    write_yaml(installation.managed, {"providers": {
+        "corp": {"base_url": MAIN, "api_key": KEY}, "zai": {"base_url": MAIN, "api_key": KEY}}})
+    config.reload_config()
+    with config.managed_provider_read_scope():
+        kept = config.managed_fallback_routes([SAME_HOST, DECLARED], main_route=main_route)
+    assert kept == [DECLARED]
+
+
+def test_the_chat_worker_judges_fallbacks_by_the_connection_it_uses(monkeypatch):
+    import api.streaming as streaming
+    from tests.test_issue1806_named_custom_provider_resolution import (
+        _KEYED_VS_LIST_CFG, _setup_production_composed_runtime)
+
+    seen = []
+    monkeypatch.setattr(
+        streaming, "managed_fallback_routes",
+        lambda chain, *, main_route=None: seen.append(dict(main_route or {})) or chain)
+    stream_id, queue, captured, restore = _setup_production_composed_runtime(
+        monkeypatch, {**_KEYED_VS_LIST_CFG, "fallback_providers": [SAME_HOST]}, {},
+        session_id="session-9120-fallback")
+    try:
+        streaming.STREAMS[stream_id] = queue
+        streaming._run_agent_streaming(
+            session_id="session-9120-fallback", msg_text="hello",
+            model="@custom:omni:antigravity/gemini-3.7-flash-tiered", workspace="/tmp", stream_id=stream_id)
+    finally:
+        streaming.STREAMS.pop(stream_id, None)
+        streaming.AGENT_INSTANCES.pop(stream_id, None)
+        restore()
+    used = captured["init_kwargs"]
+    assert [(route.get("base_url"), route.get("api_key")) for route in seen] == [
+        (used["base_url"], used["api_key"])]

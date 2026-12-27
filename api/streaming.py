@@ -16483,7 +16483,7 @@ def _run_agent_streaming(
                     _resolved_profile_name, "fallback route check", logger_override=logger
                 ), managed_provider_read_scope(_resolved_profile_name):
                     _fallback_chain = managed_fallback_routes(
-                        _fallback_chain, main_route=(resolved_base_url, resolved_api_key)
+                        _fallback_chain, main_route=_runtime_bundle
                     )
             _fallback_resolved = _fallback_chain or None
 

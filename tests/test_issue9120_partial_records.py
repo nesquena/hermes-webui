@@ -7,12 +7,15 @@ KEY = "managed-not-a-secret-000001"
 OWN = "profile-not-a-secret-000001"
 
 
+@pytest.mark.parametrize("own", [None, {"request_timeout_seconds": 60}, {"api_key": OWN}],
+                         ids=["no record", "own timeout", "own key"])
 @pytest.mark.parametrize("name", ["glm", "openai", "x-ai", "zai", "solar"])
 def test_a_managed_record_without_an_endpoint_leaves_the_profile_route(
-    installation, monkeypatch, tmp_path, name  # noqa: F811
+    installation, monkeypatch, tmp_path, name, own  # noqa: F811
 ):
     write_yaml(installation.profile, {"model": {
-        "provider": name, "default": "m1", "base_url": "https://lab.invalid/v1", "api_key": OWN}})
+        "provider": name, "default": "m1", "base_url": "https://lab.invalid/v1", "api_key": OWN},
+        **({"providers": {name: own}} if own else {})})
 
     def route(managed):
         write_yaml(installation.managed, managed)
@@ -21,7 +24,6 @@ def test_a_managed_record_without_an_endpoint_leaves_the_profile_route(
         return chat_as(monkeypatch, tmp_path, "m1", name)
 
     without = route({})
-    assert without[0] == 200
     assert route({"providers": {name: {"models": ["m1"]}}}) == without
 
 

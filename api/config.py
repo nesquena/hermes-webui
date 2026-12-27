@@ -470,6 +470,10 @@ def _thread_local_env_value(name: str, default: str = "") -> str:
     if not env_name:
         return default or ""
 
+    managed_env = getattr(_thread_ctx, "managed_fill_env", None)
+    if managed_env and env_name in managed_env:
+        return managed_env[env_name] or default or ""
+
     thread_env = getattr(_thread_ctx, "env", {})
     if isinstance(thread_env, dict) and env_name in thread_env:
         thread_value = thread_env.get(env_name)
@@ -3407,59 +3411,116 @@ def _managed_provider_view(home, managed):
         yield
         return
 
-    from api.profiles import (
-        expand_profile_config,
-        load_profile_config,
-        profile_env_binding,
-    )
+    from api.profiles import expand_profile_config, profile_env_binding
     from hermes_cli.config import _deep_merge
 
-    path = isolated_profile_config_path(home)
-    env = profile_env_binding(home)
-    # Parse through the profile loader, pinned to the isolated config source, so
-    # this reader goes through the helper like every other ${VAR}-bound reader:
-    # the RAW document merges with the managed overlay first, and the single
-    # expansion below (under the same binding) covers the merged view.
-    raw = load_profile_config(home, env=env, raw=True, config_path=path) if path is not None else {}
-    # A managed record that names no endpoint adds to a record the profile has;
-    # on its own it is not a route, and the Agent resolves that provider itself.
-    own = raw.get("providers") if isinstance(raw, dict) else None
+    # The profile's own settings are read exactly as they are without a managed
+    # file; the managed records only fill in what they lack.
+    base = get_config()
+    base = base if isinstance(base, dict) else {}
+    own = base.get("providers")
     own = own if isinstance(own, dict) else {}
-    managed = {
-        name: record
-        for name, record in managed.items()
-        if name in own
-        or (isinstance(record, dict) and any(record.get(field) for field in _RAW_PROVIDER_URL_FIELDS))
-    }
-    previous_env = getattr(_thread_ctx, "env", {})
-    previous_block = getattr(_thread_ctx, "block_process_env_fallback", False)
-    previous_view = getattr(_thread_ctx, "provider_read_config", None)
+    fills = {}
+    for name, record in managed.items():
+        target = _managed_fill_key(base, own, name, record)
+        if target is not None:
+            fills[target] = record
+    if not fills:
+        yield
+        return
+    # The managed read can be shared with a nested scope, so the view never
+    # holds its objects.
+    env = profile_env_binding(home)
+    names = {name for key, record in fills.items() for name in _record_env_names(key, record)}
+    fills = expand_profile_config(home, copy.deepcopy(fills), env=env)
+    active = _active_provider_names(base)
+    chosen = {name: record for name, record in fills.items() if _provider_names(name, record) & active}
+    fields = ("provider_read_config", "provider_route_config", "managed_fill_env", "managed_fill_names")
+    previous = {field: getattr(_thread_ctx, field, None) for field in fields}
     try:
-        _set_thread_env(**env)
-        _thread_ctx.block_process_env_fallback = True
-        # Expand through the profile loader's own helper: it keeps the same
-        # RecursionError guard as the loader, so a recursive YAML alias
-        # elsewhere in the profile document cannot escape this scope and take
-        # down the catalog or chat with a 500. A cyclic document is served
-        # unexpanded, exactly as the profile loader serves it.
-        # The managed read can be shared with a nested scope, so the view
-        # never holds its objects.
-        view = expand_profile_config(
-            home, _deep_merge(raw, {"providers": copy.deepcopy(managed)}), env=env
-        )
-        assert isinstance(view, dict)  # a mapping merged and expanded as a mapping
-        _apply_config_defaults(view)
-        _thread_ctx.provider_read_config = view
+        _thread_ctx.provider_read_config = {**base, "providers": _deep_merge(copy.deepcopy(own), fills)}
+        _thread_ctx.provider_route_config = {**base, "providers": _deep_merge(copy.deepcopy(own), chosen)}
+        # A variable a managed record reads its key from is the profile's own
+        # value or nothing: never the server's, which can be another profile's.
+        _thread_ctx.managed_fill_env = {name: str(env.get(name) or "") for name in names}
+        _thread_ctx.managed_fill_names = {name for key, record in fills.items() for name in _provider_names(key, record)}
         yield
     finally:
-        _thread_ctx.provider_read_config = previous_view
-        _thread_ctx.env = previous_env
-        _thread_ctx.block_process_env_fallback = previous_block
+        for field, value in previous.items():
+            setattr(_thread_ctx, field, value)
+
+
+def _record_env_names(key: object, record: dict) -> set:
+    """The environment variables a provider record can read its key from."""
+    names = {str(record.get(field) or "").strip() for field in ("key_env", "api_key_env")}
+    names.update(re.findall(r"\$\{([^}]+)\}", str(record.get("api_key") or "")))
+    for provider in {str(key), _custom_provider_slug_key(key), "custom:" + _custom_provider_slug_key(key)}:
+        names |= {_api_key_env_name(provider), _legacy_custom_api_key_env_name(provider)}
+    return names - {""}
+
+
+def _provider_names(name, record=None) -> set:
+    """Every id a provider record keyed ``name`` answers to, for telling two records apart."""
+    labels = [name, record.get("name") if isinstance(record, dict) else None]
+    names = {_custom_provider_slug_key(label) for label in labels if str(label or "").strip()}
+    return names | {_canonicalise_provider_id(value) for value in names}
+
+
+def _active_provider_names(config: dict) -> set:
+    model = config.get("model")
+    provider = model.get("provider") if isinstance(model, dict) else None
+    return _provider_names(provider) if provider else set()
+
+
+def _record_endpoint(record: object) -> str:
+    if not isinstance(record, dict):
+        return ""
+    return next((str(record[field]).strip() for field in _RAW_PROVIDER_URL_FIELDS if record.get(field)), "")
+
+
+def _managed_fill_key(base: dict, own: dict, name: object, record: object):
+    """The ``providers`` key a managed record fills in, or ``None`` when it does not join the view.
+
+    It joins only when it names an endpoint and the profile has none for that
+    provider under any spelling: a record or ``custom_providers`` row with an
+    address, or a ``model:`` section naming the provider with another address,
+    stays the profile's route.
+    """
+    endpoint = _record_endpoint(record)
+    if not endpoint:
+        return None
+    names = _provider_names(name, record)
+    rows = base.get("custom_providers")
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and row.get("name") and _provider_names(row["name"]) & names:
+            return None
+    model = base.get("model")
+    model_url = str(model.get("base_url") or "").strip() if isinstance(model, dict) else ""
+    if model_url and _active_provider_names(base) & names and _managed_route_key(model_url) != _managed_route_key(endpoint):
+        return None
+    for key, value in own.items():
+        if _provider_names(key, value) & names:
+            return None if _record_endpoint(value) else key
+    return name
 
 
 def _provider_read_config(*, refresh=False):
     view = getattr(_thread_ctx, "provider_read_config", None)
     return view if view is not None else (get_config() if refresh else cfg)
+
+
+def _provider_route_config(model_id: object) -> dict:
+    """The view a turn picks its provider from.
+
+    A managed record takes part only when the turn names its provider: as the
+    active provider, or with an ``@provider:`` prefix. Its ``models`` list never
+    moves another provider's chat to it.
+    """
+    if not str(model_id or "").strip().startswith("@"):
+        view = getattr(_thread_ctx, "provider_route_config", None)
+        if view is not None:
+            return view
+    return _provider_read_config()
 
 
 def _get_providers_cfg() -> dict:
@@ -3658,7 +3719,7 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
     legacy redundant-prefix strip so it keeps routing when cold. Warm provenance
     (endpoint-advertised ids) always takes precedence over this flag.
     """
-    cfg = _provider_read_config()
+    cfg = _provider_route_config(model_id)
     config_provider = None
     config_base_url = None
     model_cfg = cfg.get("model", {})
@@ -5278,7 +5339,11 @@ def _router_record_holder(state: _ManagedRouteState, record: dict | None, urls: 
     """The managed holder whose key the router's ``record`` would send to an undeclared endpoint."""
     if not isinstance(record, dict):
         return None
-    for kind, field in (("cmd", "key_cmd"), ("lit", "api_key")):
+    # The Agent tries the credential pool first, and a literal api_key is always
+    # in it, so a key_cmd beside one is never run.
+    literal = str(record.get("api_key") or "").strip()
+    sources = [("lit", "api_key")] if literal and "${" not in literal else [("cmd", "key_cmd"), ("lit", "api_key")]
+    for kind, field in sources:
         text = str(record.get(field) or "").strip()
         if not text:
             continue
@@ -5441,22 +5506,35 @@ def _main_origin_key_holder(state: _ManagedRouteState, entry: dict, entry_url: o
     """The managed holder of the main key that a keyless ``custom`` fallback entry is judged with.
 
     A ``custom`` entry that names an endpoint and no key of its own, on the
-    scheme, host and port of the main route the turn uses, is judged with that
-    route's key at the entry's endpoint. ``main_route`` is the turn's resolved
-    ``(base_url, api_key)``; when the turn passed neither, the Agent reads the
-    main ``model:`` section, and so does this check.
+    scheme, host and port of the main route the turn uses, is judged at the
+    entry's endpoint with every key that route can use. ``main_route`` is the
+    turn's connection bundle: its key, the rows of its credential pool, and the
+    key the Agent's router attaches when the bundle isn't a complete pair. When
+    none of these names an endpoint, the Agent reads the main ``model:``
+    section, and so does this check.
     """
     if not entry_url or not _router_generic_custom(entry.get("provider")):
         return None
-    main_url, key = main_route if main_route else (None, None)
+    route = main_route if isinstance(main_route, dict) else {}
+    main_url, key = route.get("base_url"), route.get("api_key")
+    origin = _url_origin(entry_url)
+    if not main_url or not key:
+        record = _router_named_record(route.get("provider"))
+        if record is not None and origin[1] and origin == _url_origin(main_url or record.get("base_url")):
+            holder = _router_record_holder(state, record, [entry_url])
+            if holder is not None:
+                return holder
     if not main_url and not key:
         # The turn left the main route to the Agent, which reads the config.
         main = _merged_main_model()
         main_url, key = main.get("base_url"), main.get("api_key") or main.get("api")
-    origin = _url_origin(entry_url)
-    if not key or not origin[1] or origin != _url_origin(main_url):
+    if not origin[1] or origin != _url_origin(main_url):
         return None
-    return _managed_pair_verdict(state, key, entry_url)
+    for credential in [key, *(row_key for row_key, _url in _credential_pool_rows(route.get("credential_pool")))]:
+        holder = _managed_pair_verdict(state, credential, entry_url)
+        if holder is not None:
+            return holder
+    return None
 
 
 def _fallback_entry_holder(state: _ManagedRouteState, entry: dict, main_route: object = None) -> str | None:
@@ -5500,7 +5578,7 @@ def managed_fallback_routes(entries: object, main_route: object = None) -> list:
     attach for its provider. A refused entry is left out of the chain rather
     than failing the chat: the Agent already treats every fallback entry as
     optional and skips one it cannot use. ``main_route`` is the primary's
-    resolved ``(base_url, api_key)``, for a keyless ``custom`` entry on the
+    connection bundle, for a keyless ``custom`` entry on the
     primary's host (:func:`_main_origin_key_holder`). Call it inside the
     profile's :func:`managed_provider_read_scope`.
     """
@@ -6053,26 +6131,14 @@ def _keyless_placeholder(custom: dict) -> str:
     """The keyless placeholder for the endpoint of ``custom``'s record.
 
     :data:`KEYLESS_CUSTOM_API_KEY` for a record the profile declares itself;
-    :data:`MANAGED_KEYLESS_API_KEY` when the managed config of the current read
-    scope declares the record's endpoint (managed values win per leaf, so the
-    endpoint in use is the managed one).
+    :data:`MANAGED_KEYLESS_API_KEY` when the managed file fills in its endpoint
+    (:func:`_managed_provider_view`).
     """
-    scope = getattr(_thread_ctx, "managed_scope", None)
-    managed = scope[1].get("providers") if scope and isinstance(scope[1], dict) else None
-    if not isinstance(managed, dict) or not managed:
-        return KEYLESS_CUSTOM_API_KEY
-    try:
-        record, _source, _exact, _status = _select_custom_provider_record(
-            custom.get("provider_id") or "", custom.get("slug") or "", {"providers": managed}
-        )
-    except Exception:
-        # The merged view already selected this record, so a managed-only
-        # selection cannot normally fail; if it does, use the value both sides
-        # read as "no key".
-        return MANAGED_KEYLESS_API_KEY
-    if _custom_record_base_url(record):
+    filled = getattr(_thread_ctx, "managed_fill_names", None) or set()
+    if filled & (_provider_names(custom.get("provider_id")) | _provider_names(custom.get("slug"))):
         return MANAGED_KEYLESS_API_KEY
     return KEYLESS_CUSTOM_API_KEY
+
 
 # The constructor-routing fields AIAgent takes beside provider/base_url/api_key.
 # They travel with the connection: a bundle that replaces the endpoint and the
@@ -10778,16 +10844,6 @@ def _models_cache_source_fingerprint() -> dict:
         if directory is not None:
             path = directory / "config.yaml"
             stat = path.stat()
-            # The catalog reads the profile file only when the managed overlay
-            # actually contributes providers; a providers-less managed file is
-            # a no-op for `managed_provider_read_scope()`, so the catalog keeps
-            # reading the ambient/HERMES_CONFIG_PATH file in that case. Keep the
-            # cache identity on the same condition, or an edit to the file the
-            # catalog actually read would leave `/api/models` serving stale data.
-            managed_providers = _managed_scope_mapping().get("providers")
-            if isinstance(managed_providers, dict) and managed_providers:
-                profile_path = isolated_profile_config_path(home) or home / "config.yaml"
-                sources["config_yaml"] = _models_cache_file_fingerprint(profile_path)
             # No values: catches in-place edits, chmod and atomic replacement.
             sources["managed_config"] = [
                 str(path), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino,
