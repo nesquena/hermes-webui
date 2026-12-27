@@ -21,6 +21,7 @@ from api.streaming import (
 from tests.js_source_extract import extract_function
 from tests.voice_mode_summary_fallback_keys import VOICE_MODE_SUMMARY_FALLBACK_KEYS
 from tests.voice_mode_summary_harness import (
+    run_extracted_predicate,
     run_picker_scenario,
     run_shell_cache_check,
     run_voice_summary_send,
@@ -485,6 +486,23 @@ def test_voice_picker_fails_closed_when_support_is_unknown(tmp_path):
     assert out["afterPointer"]["posts"] == []
     assert out["afterPointer"]["storage"]["hermes-voice-mode-summary"] == "off"
     assert out["afterPointer"]["select"] == "off"
+
+
+def test_voice_summary_settings_blocked_unless_supported_legacy(tmp_path):
+    root = Path(__file__).resolve().parent.parent
+    panels = (root / "static" / "panels.js").read_text(encoding="utf-8")
+    source = extract_function(panels, "_voiceSummaryBackendBlocked")
+    cases = [
+        (None, True),
+        ({}, True),
+        ({"voice_mode_summary_supported": False, "webui_chat_backend": "legacy"}, True),
+        ({"voice_mode_summary_supported": True, "webui_chat_backend": "gateway"}, True),
+        ({"voice_mode_summary_supported": True, "webui_chat_backend": "unknown"}, True),
+        ({"voice_mode_summary_supported": True}, True),
+        ({"voice_mode_summary_supported": True, "webui_chat_backend": "legacy"}, False),
+    ]
+    for settings, expected in cases:
+        assert run_extracted_predicate(tmp_path, source, "_voiceSummaryBackendBlocked", settings) is expected, settings
 
 
 def test_gateway_backend_clearly_disables_voice_summary(monkeypatch):

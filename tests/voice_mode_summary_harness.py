@@ -247,3 +247,22 @@ def run_voice_summary_send(tmp_path: Path, function_source: str, scenario: dict)
     fn = tmp_path / "summary_send_fn.js"
     fn.write_text(function_source, encoding="utf-8")
     return _run_driver(tmp_path, _SEND_DRIVER, fn, json.dumps(scenario))
+
+
+_PREDICATE_DRIVER = r"""
+const vm = require('vm');
+const fs = require('fs');
+const source = fs.readFileSync(process.argv[2], 'utf8');
+const call = JSON.parse(process.argv[3]);
+const ctx = {};
+vm.createContext(ctx);
+vm.runInContext(source + '\nthis.__fn = ' + call.name, ctx);
+process.stdout.write(JSON.stringify({ result: ctx.__fn(call.arg) }));
+"""
+
+
+def run_extracted_predicate(tmp_path: Path, function_source: str, name: str, arg) -> bool:
+    fn = tmp_path / "predicate_fn.js"
+    fn.write_text(function_source, encoding="utf-8")
+    out = _run_driver(tmp_path, _PREDICATE_DRIVER, fn, json.dumps({"name": name, "arg": arg}))
+    return out["result"]
