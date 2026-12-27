@@ -26197,10 +26197,17 @@ function _syncToolRowsContainer(tools, isLiveWorklog){
       return;
     }
   }
+  const shouldGroup=tools.classList.contains('wl-step-tools') && rows.length>1;
+  if(!shouldGroup){
+    const directChildren=Array.from(tools.children);
+    // A single-row status update may already have the desired direct layout.
+    // Detaching and re-appending that row just to render the same node again
+    // creates a visible blank/redraw around Running/Ran/Updated summaries.
+    if(directChildren.length===rows.length&&directChildren.every((child,i)=>child===rows[i])) return;
+  }
   _unwrapNestedToolGroups(tools);
   rows.forEach(row=>{ if(row.parentElement) row.remove(); });
   tools.querySelectorAll(':scope > .tool-card-row').forEach(row=>row.remove());
-  const shouldGroup=tools.classList.contains('wl-step-tools') && rows.length>1;
   if(!shouldGroup){
     rows.forEach(row=>tools.appendChild(row));
     return;

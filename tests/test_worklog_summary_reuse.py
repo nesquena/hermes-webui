@@ -168,7 +168,15 @@ const rebuild = {
   disclosure: newGroup.getAttribute('data-tool-group-disclosure-key'),
   appendCalls: rebuildTools.appendCalls
 };
-console.log(JSON.stringify({ reuse, rebuild }));
+const singleRow=makeRow('shell',false,'shell');
+const singleTools=makeTools([singleRow]);
+_syncToolRowsContainer(singleTools,false);
+const single={
+  detached:singleRow.removed,
+  sameNode:singleTools.firstElementChild===singleRow,
+  childCount:singleTools.children.length,
+};
+console.log(JSON.stringify({ reuse, rebuild, single }));
 """
     proc = subprocess.run([NODE, "-e", script], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
@@ -196,3 +204,13 @@ def test_changed_tool_group_is_rebuilt_with_current_summary():
     assert rebuild["summaryRendered"], rebuild
     assert rebuild["disclosure"] == "group", rebuild
     assert rebuild["appendCalls"] == 1, rebuild
+
+
+@_node_tests
+def test_already_direct_single_tool_row_is_not_detached():
+    result = _run_sync_scenarios()
+    assert result["single"] == {
+        "detached": False,
+        "sameNode": True,
+        "childCount": 1,
+    }, result["single"]
