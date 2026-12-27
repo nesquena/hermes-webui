@@ -9667,23 +9667,49 @@ def _lookup_proved_sidebar_reconcile(
         return proved_total
 
 
-def _sidebar_reconcile_revision_is_growth(
+def _parse_reconcile_int(value: object) -> tuple[bool, int | None]:
+    """Parse an optional integer revision field, rejecting booleans and non-numeric values."""
+    if value is None:
+        return True, None
+    if isinstance(value, bool):
+        return False, None
+    try:
+        return True, int(value)
+    except (TypeError, ValueError, OverflowError):
+        return False, None
+
+
+def _parse_reconcile_float(value: object) -> tuple[bool, float]:
+    """Parse an optional finite float revision field, treating None as 0.0."""
+    if value is None:
+        return True, 0.0
+    if isinstance(value, bool):
+        return False, 0.0
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False, 0.0
+    if not math.isfinite(parsed):
+        return False, 0.0
+    return True, parsed
+
+
+def _classify_sidebar_reconcile_revision(
     older: tuple[object, ...],
     newer: tuple[object, ...],
-) -> bool:
-    """Return True when *newer* cannot have lowered the visible total.
+) -> str:
+    """Classify *newer* relative to *older* as ``'growth'``, ``'shrink'``, or ``'unknown'``.
 
-    The count, active-count, timestamp and truncation boundary are the shrink
-    signals. A pending-turn change (``pending_source`` /
-    ``pending_hidden_materialized``) only adds rows -- a hidden wakeup row or a
-    visible pending turn -- so it never lowers the visible total and must not
-    drop a proved floor: a deferred build that sees the wakeup turn would
-    otherwise fall back to the sidecar's stale count and regress.
+    Missing metadata facts (an absent active count or absent timestamp on a
+    row outside the count-metadata cap) are unknown rather than a shrink:
+    effective active-domain counts are compared when either side lacks an
+    active count, and timestamps are compared only when both sides carry a
+    positive value.
     """
     if not isinstance(older, tuple) or not isinstance(newer, tuple):
-        return False
+        return "unknown"
     if len(older) != 6 or len(newer) != 6:
-        return False
+        return "unknown"
     (
         old_count_raw,
         old_active_raw,
@@ -9700,41 +9726,52 @@ def _sidebar_reconcile_revision_is_growth(
         _new_pending,
         _new_hidden,
     ) = newer
-    if (
-        old_count_raw is None
-        or new_count_raw is None
-        or old_active_raw is None
-        or new_active_raw is None
-        or old_last_raw is None
-        or new_last_raw is None
-    ):
-        return False
-    if any(
-        isinstance(val, bool)
-        for val in (
-            old_count_raw,
-            new_count_raw,
-            old_active_raw,
-            new_active_raw,
-            old_last_raw,
-            new_last_raw,
-        )
-    ):
-        return False
-    try:
-        old_count = int(old_count_raw)
-        new_count = int(new_count_raw)
-        old_active = int(old_active_raw)
-        new_active = int(new_active_raw)
-        old_last = float(old_last_raw)
-        new_last = float(new_last_raw)
-    except (TypeError, ValueError):
-        return False
-    if not (new_count >= old_count and new_active >= old_active and new_last >= old_last):
-        return False
     if new_boundary != old_boundary:
-        return False
-    return True
+        return "shrink"
+    old_count_ok, old_count = _parse_reconcile_int(old_count_raw)
+    new_count_ok, new_count = _parse_reconcile_int(new_count_raw)
+    old_active_ok, old_active = _parse_reconcile_int(old_active_raw)
+    new_active_ok, new_active = _parse_reconcile_int(new_active_raw)
+    old_last_ok, old_last = _parse_reconcile_float(old_last_raw)
+    new_last_ok, new_last = _parse_reconcile_float(new_last_raw)
+    if not (
+        old_count_ok
+        and new_count_ok
+        and old_active_ok
+        and new_active_ok
+        and old_last_ok
+        and new_last_ok
+    ):
+        return "unknown"
+    if old_count is None or new_count is None:
+        return "unknown"
+    if old_active is not None and new_active is not None:
+        if new_active < old_active or new_count < old_count:
+            return "shrink"
+    else:
+        old_effective = old_active if old_active is not None else old_count
+        new_effective = new_active if new_active is not None else new_count
+        if new_effective < old_effective:
+            return "shrink"
+    if old_last > 0 and new_last > 0 and new_last < old_last:
+        return "shrink"
+    return "growth"
+
+
+def _sidebar_reconcile_revision_is_growth(
+    older: tuple[object, ...],
+    newer: tuple[object, ...],
+) -> bool:
+    """Return True when *newer* cannot have lowered the visible total.
+
+    The count, active-count, timestamp and truncation boundary are the shrink
+    signals. A pending-turn change (``pending_source`` /
+    ``pending_hidden_materialized``) only adds rows -- a hidden wakeup row or a
+    visible pending turn -- so it never lowers the visible total and must not
+    drop a proved floor: a deferred build that sees the wakeup turn would
+    otherwise fall back to the sidecar's stale count and regress.
+    """
+    return _classify_sidebar_reconcile_revision(older, newer) == "growth"
 
 
 def _proved_sidebar_reconcile_floor(
@@ -9749,12 +9786,13 @@ def _proved_sidebar_reconcile_floor(
         if entry is None:
             return None
         proved_revision, proved_total = entry
-        if proved_revision == revision or _sidebar_reconcile_revision_is_growth(
-            proved_revision,
-            revision,
-        ):
+        if proved_revision == revision:
             return proved_total
-        del _SIDEBAR_RECONCILE_PROVED[key]
+        status = _classify_sidebar_reconcile_revision(proved_revision, revision)
+        if status == "growth":
+            return proved_total
+        if status == "shrink":
+            del _SIDEBAR_RECONCILE_PROVED[key]
         return None
 
 
