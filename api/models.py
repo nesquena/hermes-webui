@@ -695,28 +695,26 @@ def _upgrade_index_owners():
     with _INDEX_WRITE_LOCK:
         rows = json.loads(SESSION_INDEX_FILE.read_bytes())
         if _session_index_format_is_current():
-            return rows
+            return rows, set()
         changed = False
-        complete = True
+        unverified = set()
         for row in rows:
             if 'profile' not in row or row['profile'] is not None:
                 continue
             try:
-                owner = _listing_profile(row['session_id'])
-            except (OSError, ValueError):
+                owner = _listing_profile(row.get('session_id'))
+            except (KeyError, OSError, ValueError):
                 # A partial restore must not mark an unverified owner as current.
-                complete = False
-                continue
-            except KeyError:
+                unverified.add(row.get('session_id'))
                 continue
             if owner is not None:
                 row['profile'] = owner
                 changed = True
         if changed:
             _replace_index_text(SESSION_INDEX_FILE, json.dumps(rows, ensure_ascii=False, indent=2))
-        if complete:
+        if not unverified:
             _write_session_index_format_marker()
-        return rows
+        return rows, unverified
 
 
 def _write_session_index(updates=None, *, session_dir: Path | None = None, session_index_file: Path | None = None):
@@ -10060,6 +10058,7 @@ def all_sessions(
     if SESSION_INDEX_FILE.exists():
         try:
             _diag_stage(diag, "all_sessions.read_index")
+            unverified_owners = set()
             index = json.loads(SESSION_INDEX_FILE.read_bytes())
             if (
                 not _session_index_format_is_current()
@@ -10069,7 +10068,7 @@ def all_sessions(
                 )
             ):
                 _diag_stage(diag, "all_sessions.upgrade_index_owners")
-                index = _upgrade_index_owners()
+                index, unverified_owners = _upgrade_index_owners()
             _diag_stage(diag, "all_sessions.prune_index")
             with LOCK:
                 in_memory_ids = set(SESSIONS.keys())
@@ -10162,6 +10161,11 @@ def all_sessions(
                         _write_session_index(updates=recovered_sidecars)
                     except Exception:
                         logger.debug("Failed to persist recovered sidebar index rows")
+            # Keep unresolved rows on disk for retry. Filter after recovery so
+            # a partial sidecar cannot be rediscovered as a default session.
+            for sid in unverified_owners:
+                if sid not in in_memory_ids:
+                    index_map.pop(sid, None)
             _diag_stage(diag, "all_sessions.refresh_sidecar_metadata")
             index_message_counts = _index_message_count_map(index)
             refreshed_index_rows = _refresh_index_rows_from_sidecar_metadata(

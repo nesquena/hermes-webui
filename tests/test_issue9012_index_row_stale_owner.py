@@ -293,7 +293,8 @@ def test_listing_does_not_reparse_unchanged_transcripts(tmp_path, monkeypatch, l
     assert reads == []
 
 
-def test_upgrade_retries_unverified_cached_owner(tmp_path, monkeypatch):
+@pytest.mark.parametrize("missing", [False, True])
+def test_upgrade_retries_unverified_cached_owner(tmp_path, monkeypatch, missing):
     index_file = tmp_path / "_index.json"
     monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
     monkeypatch.setattr(models, "SESSION_INDEX_FILE", index_file)
@@ -310,9 +311,10 @@ def test_upgrade_retries_unverified_cached_owner(tmp_path, monkeypatch):
         {"role": "assistant", "content": "hello", "timestamp": 2.0},
     ]
     data["profile"] = 42
-    path.write_text(json.dumps(data), encoding="utf-8")
-    assert models._load_session_for_listing(sid) is not None
-    models.all_sessions(include_lineage_metadata=False)
+    if not missing:
+        path.write_text(json.dumps(data), encoding="utf-8")
+        assert models._load_session_for_listing(sid) is not None
+    assert models.all_sessions(include_lineage_metadata=False) == []
     assert json.loads(index_file.read_bytes())[0]["profile"] is None
 
     # An outside writer finishes restoring the owner after the first poll.
