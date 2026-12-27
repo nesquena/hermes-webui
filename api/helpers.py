@@ -1491,12 +1491,12 @@ class StreamDeltaRedactor:
         if run is None:
             return ""
         lower_run = run.group(0).lower()
-        if not self._char_starts_a_token(text, run.start()):
-            # The whole run is held, so the run's start is what must open a
-            # token. A KEY-shaped run inside a word ("xxDB_PASS") is prose:
-            # holding it would split the word, and a secret split there is
-            # still caught by the cross-frame check.
-            return ""
+        # No token-boundary check here (unlike the literal marker prefixes):
+        # the one-shot env pattern has no left anchor, so "<lowercase>DB_PASSWORD=…"
+        # is masked by _redact_text too. A boundary-only hold released the
+        # partial name, and whitespace before "=" could then push the name
+        # out of the bounded emitted history before the cross-frame check
+        # saw it.
         for keyword in _STREAM_ENV_KEYWORDS:
             upper = len(keyword) - 1
             for size in range(min(upper, len(lower_run)), 0, -1):

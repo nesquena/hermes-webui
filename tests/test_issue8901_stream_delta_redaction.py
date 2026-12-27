@@ -1959,6 +1959,31 @@ def test_every_split_of_an_env_key_name_keeps_the_value_pinned(fallback_only, na
         )
 
 
+@pytest.mark.parametrize("name", ["myDB_PASSWORD", "theAPI_KEY", "svcCREDENTIAL"])
+@pytest.mark.parametrize("gap", [0, 80])
+def test_lowercase_prefixed_env_key_name_keeps_the_value_pinned(
+    fallback_only, name, gap
+):
+    """A lowercase-prefixed assignment name is still a secret start.
+
+    The one-shot fallback ``_ENV_RE`` has no left anchor, so
+    ``myDB_PASSWORD=…`` is masked in the single-pass redactor. The stream
+    hold must match that contract: the uppercase name run starts mid-word,
+    so a token-boundary rule released the partial name, and enough
+    whitespace before the value pushed it out of the 64-character emitted
+    history, where the cross-frame check could no longer see it.
+    """
+    cut = len(name) - 4  # inside the keyword: neither half matches alone
+    out = _stream(
+        [name[:cut], name[cut:] + " " * gap, "=" + _PLAIN_TOKEN_VALUE]
+    )
+
+    assert _PLAIN_TOKEN_VALUE not in out, (
+        f"split at {cut} leaked the value behind {name} (gap {gap}): {out!r}"
+    )
+    assert _PLAIN_TOKEN_VALUE[-40:] not in out
+
+
 @pytest.mark.parametrize("name", ["PASSWORDS", "DB_PASSWORDS"])
 def test_plural_password_key_names_mask_a_whole_delta(fallback_only, name):
     """The prefilter must flag plural PASSWORD keys before the tail is flushed."""

@@ -315,6 +315,13 @@ browser. This matches `_CRED_RE`, whose credential shapes are anchored with
 `(?<![A-Za-z0-9_-])`: a marker embedded mid-word is an identifier, not a key,
 in the one-shot pass and at every frame edge.
 
+The env key-name hold is NOT boundary-restricted: the one-shot assignment
+pattern has no left anchor, so a name preceded by a lowercase letter
+(`myDB_PASSWORD=…`) is masked in the single pass as well, and the stream hold
+must match that contract. A boundary-only hold released the partial name, and
+whitespace before `=` could push the name out of the bounded emitted history
+before the cross-frame check saw it.
+
 The emitted tail is also remembered (bounded) so the next segment can be
 re-scanned together with it; if the joined text is a secret where the segment
 alone is not, the segment is masked rather than released. That is defence in
