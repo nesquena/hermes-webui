@@ -2746,9 +2746,16 @@ $('btnDownload').onclick=async()=>{
   if(typeof _messagesTruncated!=='undefined'&&_messagesTruncated
      &&!S.busy&&!S.activeStreamId
      &&typeof _ensureAllMessagesLoaded==='function'){
-    try{await _ensureAllMessagesLoaded();}catch(_){}
+    let loaded=false;
+    try{loaded=Boolean(await _ensureAllMessagesLoaded());}catch(_){loaded=false;}
     if(S.session!==owner||!S.session||S.session.session_id!==sid)return;
     if(typeof _sessionLeftScreen==='function'&&_sessionLeftScreen(owner))return;
+    if(!loaded||_messagesTruncated){
+      if(typeof showToast==='function'){
+        showToast('Could not load complete transcript; export was not produced.',4000,'error');
+      }
+      return;
+    }
   }
   const blob=new Blob([transcript()],{type:'text/markdown'});
   const a=document.createElement('a');a.href=URL.createObjectURL(blob);

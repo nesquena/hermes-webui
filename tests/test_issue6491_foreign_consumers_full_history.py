@@ -156,6 +156,7 @@ def _run_node(body_js: str) -> dict:
     runtime = "\n".join([
         "const window = globalThis;",
         "const downloads = [];",
+        "const toasts = [];",
         "const apiCalls = [];",
         "const btnDownload = { onclick: null };",
         "const workspaceArtifacts = { innerHTML: '', querySelector: () => null };",
@@ -174,6 +175,7 @@ def _run_node(body_js: str) -> dict:
         "globalThis.URL = { createObjectURL(b) { const u = 'blob:' + (++blobSeq); blobStore.set(u, b.text); return u; }, revokeObjectURL() {} };",
         "const esc = s => String(s ?? '').replace(/[&<>\"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));",
         "const t = k => k;",
+        "function showToast(message, duration, kind) { toasts.push({ message, duration, kind }); }",
         "const S = { session: null, messages: [], toolCalls: [], busy: false, activeStreamId: null };",
         "let _messagesTruncated = false;",
         "let _oldestIdx = 0;",
@@ -399,3 +401,99 @@ async function api(url) {{
 """)
     assert res["apiCalls"] == []
     assert len(res["downloads"]) == 1
+
+
+def test_markdown_download_aborts_and_toasts_on_empty_history_response(monkeypatch):
+    bounded = _drive_foreign(monkeypatch, "&messages=1&msg_limit=3")
+    assert bounded["_messages_truncated"] is True
+
+    res = _run_node(f"""
+const bounded = {json.dumps(bounded)};
+S.session = bounded;
+S.messages = bounded.messages.slice();
+_messagesTruncated = !!bounded._messages_truncated;
+_oldestIdx = bounded._messages_offset || 0;
+async function api(url) {{
+  apiCalls.push(url);
+  return {{}};
+}}
+(async () => {{
+  await btnDownload.onclick();
+  process.stdout.write(JSON.stringify({{
+    apiCalls,
+    downloads,
+    toasts,
+    truncated: _messagesTruncated,
+    activeSid: S.session && S.session.session_id,
+  }}));
+}})();
+""")
+    assert len(res["apiCalls"]) == 1
+    assert "msg_limit=all" in res["apiCalls"][0]
+    assert res["truncated"] is True
+    assert res["activeSid"] == FOREIGN_SID
+    assert res["downloads"] == []
+    assert len(res["toasts"]) == 1
+    assert res["toasts"][0]["kind"] == "error"
+    assert isinstance(res["toasts"][0]["message"], str) and res["toasts"][0]["message"].strip()
+
+
+def test_markdown_download_aborts_on_rejected_history_and_allows_retry(monkeypatch):
+    bounded = _drive_foreign(monkeypatch, "&messages=1&msg_limit=3")
+    unbounded = _drive_foreign(monkeypatch, "&messages=1&msg_limit=all")
+    assert bounded["_messages_truncated"] is True
+
+    res = _run_node(f"""
+const bounded = {json.dumps(bounded)};
+const unbounded = {json.dumps(unbounded)};
+S.session = bounded;
+S.messages = bounded.messages.slice();
+_messagesTruncated = !!bounded._messages_truncated;
+_oldestIdx = bounded._messages_offset || 0;
+let attempt = 0;
+async function api(url) {{
+  apiCalls.push(url);
+  attempt += 1;
+  if (attempt === 1) {{
+    return Promise.reject(new Error('network'));
+  }}
+  return {{ session: unbounded }};
+}}
+(async () => {{
+  await btnDownload.onclick();
+  const afterFail = {{
+    apiCalls: apiCalls.slice(),
+    downloads: downloads.slice(),
+    toasts: toasts.slice(),
+    truncated: _messagesTruncated,
+    activeSid: S.session && S.session.session_id,
+  }};
+  await btnDownload.onclick();
+  const afterRetry = {{
+    apiCalls: apiCalls.slice(),
+    downloads: downloads.slice(),
+    toasts: toasts.slice(),
+    truncated: _messagesTruncated,
+    activeSid: S.session && S.session.session_id,
+  }};
+  process.stdout.write(JSON.stringify({{ afterFail, afterRetry }}));
+}})();
+""")
+    fail = res["afterFail"]
+    assert len(fail["apiCalls"]) == 1
+    assert "msg_limit=all" in fail["apiCalls"][0]
+    assert fail["truncated"] is True
+    assert fail["activeSid"] == FOREIGN_SID
+    assert fail["downloads"] == []
+    assert len(fail["toasts"]) == 1
+    assert fail["toasts"][0]["kind"] == "error"
+    assert isinstance(fail["toasts"][0]["message"], str) and fail["toasts"][0]["message"].strip()
+
+    retry = res["afterRetry"]
+    assert len(retry["apiCalls"]) == 2
+    assert "msg_limit=all" in retry["apiCalls"][1]
+    assert retry["truncated"] is False
+    assert retry["activeSid"] == FOREIGN_SID
+    assert len(retry["downloads"]) == 1
+    assert retry["downloads"][0]["download"] == f"hermes-{FOREIGN_SID}.md"
+    assert OLD_UNIQUE_TURN in retry["downloads"][0]["text"]
