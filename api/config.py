@@ -3421,6 +3421,16 @@ def _managed_provider_view(home, managed):
     # the RAW document merges with the managed overlay first, and the single
     # expansion below (under the same binding) covers the merged view.
     raw = load_profile_config(home, env=env, raw=True, config_path=path) if path is not None else {}
+    # A managed record that names no endpoint adds to a record the profile has;
+    # on its own it is not a route, and the Agent resolves that provider itself.
+    own = raw.get("providers") if isinstance(raw, dict) else None
+    own = own if isinstance(own, dict) else {}
+    managed = {
+        name: record
+        for name, record in managed.items()
+        if name in own
+        or (isinstance(record, dict) and any(record.get(field) for field in _RAW_PROVIDER_URL_FIELDS))
+    }
     previous_env = getattr(_thread_ctx, "env", {})
     previous_block = getattr(_thread_ctx, "block_process_env_fallback", False)
     previous_view = getattr(_thread_ctx, "provider_read_config", None)

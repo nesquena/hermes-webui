@@ -558,7 +558,7 @@ def test_generic_custom_numeric_key_catalog_does_not_crash(
     monkeypatch.setattr(request, "urlopen", fake_open)
     catalog()
     if source == "managed_provider":
-        assert sent == []
+        assert all(credential is None for _url, credential in sent)
     else:
         assert sent == [(other_url + "/models", "Bearer 314159")]
 
