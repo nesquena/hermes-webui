@@ -14897,84 +14897,128 @@ def _handoff_pending_steers(old_agent, candidate):
     return moved
 
 
+def _steer_pending_parts(agent):
+    """Return the original pending parts without joining their text."""
+    try:
+        parts = vars(agent).get('_pending_steer_parts') or getattr(agent, 'pending', None)
+        return list(parts) if isinstance(parts, list) else []
+    except Exception:
+        return []
+
+
+def _steer_part_text(part):
+    text = part.get('text') if isinstance(part, dict) else getattr(part, 'text', part)
+    return str(text).strip() if str(text or '').strip() else ''
+
+
+def _drained_steer_part_texts(agent, text, before_parts):
+    """Return the parts represented by one drain, not every part still queued.
+
+    Real agents expose ``last_drained_steer_parts``. Lightweight legacy
+    stand-ins may only expose ``pending`` and return a joined string, so use
+    the captured parts only for that exact joined-drain case. An exact match
+    against one pending part is the one-at-a-time case.
+    """
+    try:
+        from agent.interrupt_control import last_drained_steer_parts
+        parts = [
+            str(part or '').strip()
+            for part, _voice in last_drained_steer_parts(agent, text)
+            if str(part or '').strip()
+        ]
+    except Exception:
+        parts = []
+    text = str(text).strip()
+    before_texts = [_steer_part_text(part) for part in before_parts]
+    before_texts = [part for part in before_texts if part]
+    if len(before_texts) > 1:
+        if text == '\n'.join(before_texts):
+            return before_texts
+        if (not parts or parts[0] == text) and before_texts.count(text) == 1:
+            return [text]
+    return parts or ([text] if text else [])
+
+
+def _take_webui_steer_leftover_parts(agent, text):
+    """Consume and return the original parts recorded for one joined result."""
+    records = getattr(agent, '_webui_steer_leftover_results', None)
+    if not isinstance(records, list):
+        return None
+    for index, record in enumerate(records):
+        if isinstance(record, (tuple, list)) and len(record) == 2 \
+           and record[0] == text:
+            del records[index]
+            return record[1]
+    return None
+
+
 def _install_webui_steer_hooks(agent, put, session_id):
-    """Install the steer-drain wrapper and per-turn emitter on an agent.
-    Called for the initial agent and for credential-recovery replacements
-    (greptile P2: heal agents ran without the hook, so their steers
-    never emitted steer_delivered)."""
-    # Live steer delivery (Joe's rule): when the agent absorbs a steer
-    # mid-turn, emit it as a stream row so the browser promotes it out of
-    # the pending list BEFORE the agent responds to it. The wrap on
-    # _drain_pending_steer fires at each absorption boundary; the settle
-    # drain suppresses emission via _webui_steer_emit=None. Installed once
-    # per agent (cached agents keep the wrap across turns; only the
-    # per-turn emitter below is refreshed).
-    # Install only when the agent actually has a callable
-    # _drain_pending_steer — legacy agents without it must not fail
-    # before run_conversation().
+    """Install per-turn steer emitters on an agent.
+
+    A drain only removes one buffered steer for a possible handling attempt. The agent calls
+    ``_webui_steer_activated`` after it has appended the standalone user row for the next
+    response; only that callback may promote the steer into the browser stream.
+    """
+    # Keep the historical wrapper on cached agents, but make it a pass-through. Emitting here
+    # would promote a steer even when no tool result can take it and it is requeued.
     if not getattr(agent, '_webui_steer_drain_wrapped', False) \
        and callable(getattr(agent, '_drain_pending_steer', None)):
         _orig_steer_drain = agent._drain_pending_steer
 
         def _webui_drain_with_emit():
-            _steer_text = _orig_steer_drain()
-            _emit = getattr(agent, '_webui_steer_emit', None)
-            _emitted = getattr(agent, '_webui_steer_emitted', None)
-            _queue = getattr(agent, '_webui_steer_unpromoted', None)
-            if not isinstance(_queue, list):
-                _queue = []
-                try:
-                    agent._webui_steer_unpromoted = _queue
-                except Exception:
-                    pass
-            if _steer_text:
-                _parts = []
-                try:
-                    from agent.interrupt_control import last_drained_steer_parts
-                    _parts = [
-                        str(_part_text or '').strip()
-                        for _part_text, _voice in last_drained_steer_parts(agent, _steer_text)
-                        if str(_part_text or '').strip()
-                    ]
-                except Exception:
-                    logger.debug('[webui] steer part split failed for session %s', session_id, exc_info=True)
-                if not _parts:
-                    # Stand-ins and older agents may not expose interrupt_control.
-                    # Never drop drained text: emit the joined text as one part.
-                    _parts = [str(_steer_text).strip()]
-                for _t in _parts:
-                    if _t and not (isinstance(_emitted, set) and _t in _emitted):
-                        # Queue the drained parts; promote exactly ONE
-                        # per drain boundary (Joe, 2026-12-22: steers
-                        # sent at intervals must each get their own
-                        # turn — prompt output between steers, not
-                        # all merged into one prompt).
-                        _queue.append(_t)
-            if _queue and callable(_emit):
-                try:
-                    _t = _queue.pop(0)
-                    if not (isinstance(_emitted, set) and _t in _emitted):
-                        _emit(_t)
-                        if isinstance(_emitted, set):
-                            _emitted.add(_t)
-                except Exception:
-                    logger.debug('[webui] steer_delivered emit failed for session %s', session_id, exc_info=True)
-            # Drain cycle complete: the next acceptance promotes immediately
-            # again (one steer at a time per cycle).
-            try:
-                agent._webui_steer_first_acceptance = True
-            except Exception:
-                pass
-            return _steer_text
+            return _orig_steer_drain()
 
         agent._drain_pending_steer = _webui_drain_with_emit
         agent._webui_steer_drain_wrapped = True
+
+    # The finalizer can join several leftover steers into one returned string.
+    # Capture the original parts before that drain so terminal hand-back can
+    # restore each steer separately, including text containing newlines.
+    if not getattr(agent, '_webui_steer_leftover_wrapped', False) \
+       and callable(getattr(agent, '_drain_leftover_steer', None)):
+        _orig_leftover_drain = agent._drain_leftover_steer
+
+        def _webui_drain_leftover_with_capture():
+            _before_parts = _steer_pending_parts(agent)
+            _steer_text = _orig_leftover_drain()
+            if _steer_text:
+                _parts = _drained_steer_part_texts(agent, _steer_text, _before_parts)
+                _records = getattr(agent, '_webui_steer_leftover_results', None)
+                if not isinstance(_records, list):
+                    _records = []
+                    try:
+                        agent._webui_steer_leftover_results = _records
+                    except Exception:
+                        pass
+                if isinstance(_records, list):
+                    _records.append((_steer_text, _parts))
+            return _steer_text
+
+        agent._drain_leftover_steer = _webui_drain_leftover_with_capture
+        agent._webui_steer_leftover_wrapped = True
+
     agent._webui_steer_emit = lambda _steer_text, phase='drain': put(
         'steer_delivered', {'text': _steer_text, 'session_id': session_id, 'phase': phase}
     )
     agent._webui_steer_emitted = set()
-    agent._webui_steer_first_acceptance = True
     agent._webui_steer_unpromoted = []
+    agent._webui_steer_leftover_results = []
+
+    def _webui_steer_activated(_steer_text):
+        if not _steer_text:
+            return
+        _emit = getattr(agent, '_webui_steer_emit', None)
+        _emitted = getattr(agent, '_webui_steer_emitted', None)
+        if not callable(_emit) or (isinstance(_emitted, set) and _steer_text in _emitted):
+            return
+        try:
+            _emit(_steer_text, phase='drain')
+            if isinstance(_emitted, set):
+                _emitted.add(_steer_text)
+        except Exception:
+            logger.debug('[webui] steer activation emit failed for session %s', session_id, exc_info=True)
+
+    agent._webui_steer_activated = _webui_steer_activated
 
 def _run_agent_streaming(
     session_id,
@@ -15375,10 +15419,17 @@ def _run_agent_streaming(
     _steer_settled = False
     _returned_pending_steer = []
 
-    def _remember_pending_steer_result(value):
+    def _remember_pending_steer_result(value, source_agent=None):
         text = value.get('pending_steer') if isinstance(value, dict) else None
         if isinstance(text, str) and text:
-            _returned_pending_steer.append(text)
+            source = source_agent or agent
+            parts = _take_webui_steer_leftover_parts(source, text)
+            if parts is not None:
+                _returned_pending_steer.extend(parts or [text])
+            else:
+                # Older agents have no part metadata; preserve their joined
+                # result as one fallback rather than splitting on newlines.
+                _returned_pending_steer.append(text)
 
     def _settle_pending_steer(completed=False):
         # Single terminal boundary for success, returned errors, exceptions and
@@ -15392,13 +15443,10 @@ def _run_agent_streaming(
             target = AGENT_INSTANCES.get(stream_id) or agent
             if stream_id in STREAMS and not cancel_event.is_set():
                 update_active_run(stream_id, phase="finalizing")
-        # Joe's general rule (2026-12-22): after a prompt finishes OR is
-        # canceled, pending steers are NEVER left in the pending box. On
-        # completion they drain into the stream (steer-labeled prompt
-        # boxes); only on cancel do they go back into the prompt box.
-        # So: completion does NOT suppress emission — drain normally and
-        # loop until the unpromoted queue is empty (the wrap emits one
-        # per call). Cancel suppresses emission and queues leftovers.
+        # Unhandled steers use the existing leftover/next-prompt path. They keep
+        # their Steer badge in the composer; completion must not silently drain
+        # them into the current response. Ticketed transfers remain owned by their
+        # withdraw_steer callers on a normal completion.
         _cancelled = cancel_event.is_set() or not completed
         _suppressees = [a for a in (agent, target) if a is not None]
         _prev_emits = {}
@@ -15410,40 +15458,37 @@ def _run_agent_streaming(
                 except Exception:
                     pass
         leftovers = list(_returned_pending_steer)
-        # Drain from BOTH the registered instance and the worker's local
-        # `agent`: a self-heal can swap AGENT_INSTANCES while the pending
-        # queue (and the wrap) lives on the other instance. Draining only
-        # one leaves the other's steers stranded (S3 never processed).
+        # Drain from BOTH the registered instance and the worker's local `agent`:
+        # a self-heal can swap AGENT_INSTANCES while the queue lives on the other
+        # instance. Each drain returns one steer; loop until that queue is empty.
         _drain_targets = []
         for _cand in (target, agent):
             if _cand is not None and _cand not in _drain_targets:
                 _drain_targets.append(_cand)
         try:
             for _dt in _drain_targets:
-                drain = getattr(_dt, '_drain_pending_steer', None)
+                # Prefer the finalizer's ticket-aware drain on every terminal
+                # exit. It returns one ticketless steer at a time and leaves
+                # gateway-owned transfers buffered for their owner.
+                drain = getattr(_dt, '_drain_leftover_steer', None)
+                if not callable(drain):
+                    drain = getattr(_dt, '_drain_pending_steer', None)
                 if not callable(drain):
                     continue
-                if _cancelled:
+                previous_text = None
+                while True:
+                    before_parts = _steer_pending_parts(_dt)
                     text = drain()
-                    if text:
-                        # One leftover event PER steer (not one joined blob): a joined
-                        # blob loses per-steer identity, so on cancel the 2nd pending
-                        # steer never gets restored. Split into parts like the drain.
-                        try:
-                            from agent.interrupt_control import last_drained_steer_parts
-                            _parts = [str(p or '').strip() for p, _v in
-                                      last_drained_steer_parts(_dt, text) if str(p or '').strip()]
-                        except Exception:
-                            _parts = [str(text)]
-                        leftovers.extend(_parts)
-                else:
-                    # Completion: drain ALL remaining into the stream. The wrap
-                    # emits one per call; loop until the queue is empty.
-                    while True:
-                        text = drain()
-                        _q = getattr(_dt, '_webui_steer_unpromoted', None)
-                        if not text and not (isinstance(_q, list) and _q):
-                            break
+                    if not text:
+                        break
+                    # A broken/legacy drain can return the same text without
+                    # changing its queue. Do not spin forever in that case;
+                    # real duplicate steers still have a changed queue.
+                    if text == previous_text and not before_parts:
+                        break
+                    previous_text = text
+                    _parts = _drained_steer_part_texts(_dt, text, before_parts)
+                    leftovers.extend(_parts)
         except Exception:
             logger.debug("Failed to drain pending steer for session %s", session_id)
         finally:
@@ -17551,7 +17596,7 @@ def _run_agent_streaming(
                 _run_conversation_kwargs.get("conversation_history") or []
             )
             result = agent.run_conversation(**_run_conversation_kwargs)
-            _remember_pending_steer_result(result)
+            _remember_pending_steer_result(result, agent)
             # #7237 review round-N+1 residual (nesquena-hermes, 2026-09-28):
             # wholesale-replacement authority for the settle must come from the
             # PRODUCER, never from marker text or position. The producer's own
@@ -18148,7 +18193,7 @@ def _run_agent_streaming(
                                     _heal_result = agent.run_conversation(**_heal_kwargs)
                                 finally:
                                     _agent_lock.acquire()
-                                _remember_pending_steer_result(_heal_result)
+                                _remember_pending_steer_result(_heal_result, agent)
                                 _active_turn_identity = _resolve_active_turn_authority(
                                     _active_turn_identity,
                                     result=_heal_result,
@@ -19714,7 +19759,7 @@ def _run_agent_streaming(
                             _heal_kwargs2.get("conversation_history") or []
                         )
                         _heal_result = _heal_agent.run_conversation(**_heal_kwargs2)
-                        _remember_pending_steer_result(_heal_result)
+                        _remember_pending_steer_result(_heal_result, _heal_agent)
                         _active_turn_identity = _resolve_active_turn_authority(
                             _active_turn_identity,
                             result=_heal_result,
@@ -20180,23 +20225,12 @@ _LOCAL_STEERABLE_PHASES = frozenset({"starting", "running"})
 
 
 def _emit_acceptance(agent, text: str) -> None:
-    """Tag a steer as ACCEPTED into the running prompt (Joe's steer choreography).
+    """Acknowledge that the agent accepted a steer into its pending queue.
 
-    Joe's spec: a steer sits in the composer's pending-steers area (marked
-    delivered/committed) and only moves INTO the stream at the agent's next
-    tool-result boundary (the drain). The FIRST acceptance in a drain cycle
-    promotes immediately (phase='drain') so at least one steer is processed
-    from the pending steers and copied into the stream right away — one at a
-    time is fine; subsequent acceptances emit phase='acceptance' and wait for
-    the drain. The drain-time emission (phase='drain') later promotes the rest
-    into the stream at the tail.
-
-    This replaces the old acceptance-time promotion (which rendered the steer in
-    the stream the moment it was accepted, so steers "instantly hit the stream"
-    instead of sitting in the pending area). Acceptance no longer adds to
-    _webui_steer_emitted, so the drain-time emission still fires for the same
-    steer (it dedupes against its own set); the two emissions are distinct
-    actions (pending-box mark vs stream promotion), not duplicates.
+    Acceptance is not handling. The steer remains in the browser's pending area
+    until the agent appends its standalone row and calls ``_webui_steer_activated``.
+    That post-append callback emits the separate ``phase='drain'`` event which
+    promotes the steer into the live stream before the next model response.
     """
     _emit = getattr(agent, '_webui_steer_emit', None)
     if not callable(_emit):
@@ -20205,25 +20239,7 @@ def _emit_acceptance(agent, text: str) -> None:
     if not _t:
         return
     try:
-        # Joe (2026-12-22): at least one steer must be immediately processed from
-        # the pending steers and copied into the stream — one at a time is fine.
-        # So the FIRST acceptance in a drain cycle promotes immediately
-        # (phase='drain'); subsequent acceptances stay in the pending box
-        # (phase='acceptance') until the next drain boundary. The drain wrap
-        # resets the first-acceptance flag, so each boundary cycle promotes
-        # exactly one steer immediately.
-        _first = getattr(agent, '_webui_steer_first_acceptance', True)
-        if _first:
-            _emit(_t, phase='drain')
-            _emitted = getattr(agent, '_webui_steer_emitted', None)
-            if isinstance(_emitted, set):
-                _emitted.add(_t)
-            try:
-                agent._webui_steer_first_acceptance = False
-            except Exception:
-                pass
-        else:
-            _emit(_t, phase='acceptance')
+        _emit(_t, phase='acceptance')
     except Exception:
         logger.debug('[webui] acceptance steer_delivered emit failed', exc_info=True)
 
@@ -20659,34 +20675,55 @@ def _emit_cancel_pending_steer_leftovers(agent, q, session_id):
     prompt box."""
     if not agent or not q:
         return
-    try:
-        # Drain the queue (clearing it, so the worker's finally does not
-        # re-emit the same leftovers) and split per-steer via
-        # last_drained_steer_parts — the same single settlement path as
-        # _settle_pending_steer, so both paths report the same leftovers.
+
+    def _emit_leftover(text):
+        if not text:
+            return
+        try:
+            q.put_nowait(('pending_steer_leftover', {
+                'session_id': session_id, 'text': text,
+            }))
+        except Exception:
+            pass
+
+    # Restore any parts left by an older drain wrapper, then drain the agent
+    # itself one steer at a time. The finalizer's leftover drain leaves
+    # ticketed gateway transfers buffered for their owning caller.
+    _queue = getattr(agent, '_webui_steer_unpromoted', None)
+    if isinstance(_queue, list) and _queue:
+        for _leftover in list(_queue):
+            _emit_leftover(_leftover)
+        _queue.clear()
+
+    drain = getattr(agent, '_drain_leftover_steer', None)
+    if not callable(drain):
         drain = getattr(agent, '_drain_pending_steer', None)
-        if callable(drain):
-            try:
-                text = drain()
-            except Exception:
-                text = None
-            if text:
-                try:
-                    from agent.interrupt_control import last_drained_steer_parts
-                    _parts = [str(p or '').strip() for p, _v in
-                              last_drained_steer_parts(agent, text) if str(p or '').strip()]
-                except Exception:
-                    _parts = [str(text)]
-                for _leftover in _parts:
-                    if _leftover:
-                        try:
-                            q.put_nowait(('pending_steer_leftover', {
-                                'session_id': session_id, 'text': _leftover,
-                            }))
-                        except Exception:
-                            pass
+    if not callable(drain):
+        return
+
+    _previous_emit = getattr(agent, '_webui_steer_emit', None)
+    try:
+        # A legacy drain wrapper may emit as a side effect. Terminal leftovers
+        # are restoration events, never new stream promotions.
+        agent._webui_steer_emit = None
+        previous_text = None
+        while True:
+            before_parts = _steer_pending_parts(agent)
+            text = drain()
+            if not text:
+                break
+            if text == previous_text and not before_parts:
+                break
+            previous_text = text
+            for _leftover in _drained_steer_part_texts(agent, text, before_parts):
+                _emit_leftover(_leftover)
     except Exception:
         pass
+    finally:
+        try:
+            agent._webui_steer_emit = _previous_emit
+        except Exception:
+            pass
 
 
 def _cancel_stream_impl(

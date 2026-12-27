@@ -257,15 +257,15 @@ def test_recovery_bar_respects_manual_scroll():
     )
 
 
-def test_drain_promotes_exactly_one_per_boundary():
-    """Promotion is one per drain boundary by design — the drain wrap
-    pops exactly one queued steer (the rest wait for the next boundary
-    or settle)."""
+def test_drain_is_not_a_promotion_boundary():
+    """Draining only inspects/removes one buffered steer; activation emits separately."""
     import pathlib
     src = (pathlib.Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
     drain = src[src.index("def _webui_drain_with_emit"):src.index("agent._drain_pending_steer = _webui_drain_with_emit")]
-    assert drain.count("_queue.pop(0)") == 1, "drain must promote exactly one queued steer"
-    assert "promote exactly ONE" in drain, "one-per-boundary must be documented in code"
+    assert "return _orig_steer_drain()" in drain
+    assert "_queue.pop(0)" not in drain
+    activation = src[src.index("def _webui_steer_activated"):src.index("agent._webui_steer_activated = _webui_steer_activated")]
+    assert "_emit(_steer_text, phase='drain')" in activation
 
 
 def test_show_steer_indicator_uses_passed_identity():

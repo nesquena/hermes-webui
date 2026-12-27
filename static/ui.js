@@ -19303,6 +19303,8 @@ function _anchorSceneWorklogGroup(blocks, opts){
       activityKey,
       beforeAnchor:!!(opts&&opts.beforeAnchor),
       anchor:(opts&&opts.anchor)||null,
+      segmentSeq:opts&&opts.segmentSeq,
+      burstId:opts&&opts.burstId,
       turnDuration:opts&&opts.turnDuration,
       turnStartedAt:opts&&opts.turnStartedAt,
       syncAnchorReason:false,
@@ -19347,7 +19349,7 @@ function _anchorSceneDataRowKey(row, streamId){
   if(!id) return '';
   return `${String(streamId||'').trim()}\u0000${id}\u0000${String(row.role||'activity').trim()}\u0000${String(row.source_event_type||'').trim()}`;
 }
-function _anchorScenePlaceChildren(parent, nodes){
+function _anchorScenePlaceChildren(parent, nodes, preserveInlineSteer=false){
   let next=null;
   for(let i=nodes.length-1;i>=0;i--){
     const node=nodes[i];
@@ -19355,7 +19357,7 @@ function _anchorScenePlaceChildren(parent, nodes){
     next=node;
   }
   const keep=new Set(nodes);
-  Array.from(parent.children).forEach(node=>{if(!keep.has(node)) node.remove();});
+  Array.from(parent.children).forEach(node=>{if(!keep.has(node)&&!(preserveInlineSteer&&node.hasAttribute('data-steer-inline'))) node.remove();});
 }
 function _renderAnchorSceneRowsIntoWorklog(group, rows, opts){
   // Greptile P1: an empty scene must not erase the retained worklog.
@@ -19464,6 +19466,9 @@ function _dedupeLiveProcessedWorklogAnchors(turn){
     '.live-worklog[data-live-worklog-shell="1"]'
   )).filter(group=>group&&group.isConnected!==false);
   if(groups.length<=1) return groups[0]||null;
+  // Steer-created segment groups are intentional boundaries, not duplicates.
+  // The compact section renderer owns their placement and stale-group cleanup.
+  if(groups.some(group=>group.hasAttribute('data-steer-boundary-group'))) return groups[0]||null;
   let keep=groups[0];
   let keepScore=_liveProcessedWorklogAnchorScore(keep,0);
   groups.forEach((group,index)=>{
@@ -19690,6 +19695,63 @@ function _updateLiveAnchorReasoningRowForFallback(turn, text, opts){
   if(typeof scrollIfPinned==='function') scrollIfPinned();
   return true;
 }
+function _liveSteerSegmentAfterBox(blocks, box){
+  if(!blocks||!box) return null;
+  const segmentSeq=box.getAttribute('data-steer-segment-seq')||'';
+  if(segmentSeq){
+    const exact=Array.from(blocks.children).find(el=>el.classList.contains('assistant-segment')&&
+      el.getAttribute('data-live-segment-seq')===segmentSeq);
+    if(exact) return exact;
+  }
+  let next=box.nextElementSibling;
+  while(next&&next.parentElement===blocks){
+    if(next.hasAttribute('data-steer-inline')) break;
+    if(next.classList.contains('assistant-segment')&&next.hasAttribute('data-live-assistant')) return next;
+    next=next.nextElementSibling;
+  }
+  return box;
+}
+function _liveSteerCompactSections(blocks, rows, activityKey){
+  if(!blocks) return null;
+  const orderOf=value=>value===undefined||value===null||value===''?NaN:Number(value);
+  const boxes=Array.from(blocks.querySelectorAll('[data-steer-inline][data-steer-order-index]'))
+    .map((node,index)=>({node,index,key:String(node.getAttribute('data-steer-inline')||index),order:orderOf(node.getAttribute('data-steer-order-index'))}))
+    .filter(box=>Number.isFinite(box.order))
+    .sort((a,b)=>a.order-b.order||a.index-b.index);
+  if(!boxes.length) return null;
+  const orderedRows=(rows||[]).map((row,index)=>({row,index,order:orderOf(row.order_index)}));
+  if(!orderedRows.every(item=>Number.isFinite(item.order))) return null;
+  const sections=[];
+  let previous=-Infinity;
+  const metadataFor=(anchor,fallbackBox)=>{
+    const segmentSeq=(anchor&&anchor.getAttribute('data-live-segment-seq'))||
+      (fallbackBox&&fallbackBox.getAttribute('data-steer-segment-seq'))||'';
+    const burstId=(anchor&&anchor.getAttribute('data-activity-burst-id'))||'';
+    return {segmentSeq,burstId};
+  };
+  boxes.forEach((box,index)=>{
+    const sectionRows=orderedRows.filter(item=>item.order>previous&&item.order<=box.order).map(item=>item.row);
+    const anchor=index===0?box.node:_liveSteerSegmentAfterBox(blocks,boxes[index-1].node);
+    const metadata=metadataFor(anchor,box.node);
+    if(index===0){
+      const firstSegment=Array.from(blocks.children).find(el=>el.classList.contains('assistant-segment')&&el.hasAttribute('data-live-assistant'));
+      if(firstSegment){metadata.segmentSeq=firstSegment.getAttribute('data-live-segment-seq')||'';metadata.burstId=firstSegment.getAttribute('data-activity-burst-id')||'';}
+    }
+    sections.push({
+      activityKey:index===0?activityKey:`${activityKey}:steer:${boxes[index-1].key}:${boxes[index-1].order}:${boxes[index-1].index}`,
+      rows:sectionRows,anchor,beforeAnchor:index===0,...metadata,
+    });
+    previous=box.order;
+  });
+  const last=boxes[boxes.length-1];
+  const anchor=_liveSteerSegmentAfterBox(blocks,last.node);
+  sections.push({
+    activityKey:`${activityKey}:steer:${last.key}:${last.order}:${last.index}`,
+    rows:orderedRows.filter(item=>item.order>previous).map(item=>item.row),
+    anchor,beforeAnchor:false,...metadataFor(anchor,last.node),
+  });
+  return sections;
+}
 function renderLiveAnchorActivityScene(streamId, scene, opts){
   opts=opts||{};
   const requestedMode=opts.mode;
@@ -19753,8 +19815,19 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
   // still busy. Requiring the live flag makes the sweep remove the finalized
   // group so _anchorSceneWorklogGroup builds a fresh live one (#7495 re-gate).
   const retainedGroup=blocks.querySelector(`.tool-worklog-group[data-anchor-scene-owner="1"][data-live-tool-call-group="1"][data-tool-worklog-key="${CSS.escape(activityKey)}"]`);
+  const steerSections=typeof _liveSteerCompactSections==='function'
+    ? _liveSteerCompactSections(blocks,rows,activityKey)
+    : null;
+  const retainedGroups=retainedGroup?[retainedGroup]:[];
+  if(steerSections){
+    blocks.querySelectorAll('.tool-worklog-group[data-anchor-scene-owner="1"][data-live-tool-call-group="1"]').forEach(el=>{
+      const owner=el.getAttribute('data-anchor-stream-id')||'';
+      if((!streamId||!owner||owner===String(streamId))&&!retainedGroups.includes(el)) retainedGroups.push(el);
+    });
+  }
+  const isRetainedGroup=el=>retainedGroups.some(group=>group===el||group.contains(el));
   blocks.querySelectorAll('[data-anchor-scene-owner="1"],[data-anchor-scene-row="1"]').forEach(el=>{
-    if(el===retainedGroup||(retainedGroup&&retainedGroup.contains(el))) return;
+    if(isRetainedGroup(el)) return;
     // Paragraph->tool / Thinking-line gap: the incoming scene has no rows yet. Keep the
     // previous scene rows (prose/reasoning) AND the live worklog group that holds them on
     // screen instead of sweeping them into a blank shell the bottom-pinned viewport lands
@@ -19766,7 +19839,7 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
     el.remove();
   });
   blocks.querySelectorAll('.live-worklog[data-live-worklog-shell="1"],.tool-worklog-group[data-live-tool-call-group="1"],.tool-call-group[data-live-tool-call-group="1"],.tool-card-row[data-live-tid]:not(.transparent-event-row),.agent-activity-thinking[data-live-thinking="1"],.interim-collapse-toggle').forEach(el=>{
-    if(el===retainedGroup||(retainedGroup&&retainedGroup.contains(el))) return;
+    if(isRetainedGroup(el)) return;
     // Gap (no incoming rows): keep the live worklog group / shell on screen so the
     // previous prose/reasoning rows survive the gap; stale tool cards and the interim
     // toggle are still swept (greptile P1 #4994217383).
@@ -19780,28 +19853,63 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
     // the screen at the paragraph -> tool boundary.
     el.dataset.anchorProseHidePending='1';
   });
-  const group=_anchorSceneWorklogGroup(blocks,{
-    live:true,
-    collapsed:false,
-    activityKey:`live:${streamId||S.activeStreamId||'anchor'}`,
-    streamId:streamId||S.activeStreamId||'',
-    turnStartedAt:S.session&&S.session.pending_started_at,
-  });
-  // #14: an incoming scene with no rows yet (paragraph->tool / Thinking-line gap)
-  // must not wipe the retained worklog rows. _renderAnchorSceneRowsIntoWorklog(group,[])
-  // removes every child of the retained list and the !ok fallback clears it again,
-  // erasing the previous scene's prose/reasoning rows. Skip the rebuild and keep the
-  // retained rows on screen when there are no incoming rows.
-  if(rows.length){
-    const ok=_renderAnchorSceneRowsIntoWorklog(group,rows,{live:true,settled:false});
+  let activityGroups=[];
+  if(steerSections){
+    const desiredKeys=new Set(steerSections.map(section=>section.activityKey));
+    activityGroups=steerSections.map(section=>{
+      let target=blocks.querySelector(`.tool-worklog-group[data-anchor-scene-owner="1"][data-tool-worklog-key="${CSS.escape(section.activityKey)}"]`);
+      if(!target&&section.rows.length){
+        target=_anchorSceneWorklogGroup(blocks,{
+          live:true,collapsed:false,activityKey:section.activityKey,
+          streamId:streamId||S.activeStreamId||'',
+          turnStartedAt:S.session&&S.session.pending_started_at,
+          segmentSeq:section.segmentSeq,burstId:section.burstId,
+          anchor:section.anchor,beforeAnchor:section.beforeAnchor,
+        });
+      }
+      if(target){
+        target.setAttribute('data-steer-boundary-group','1');
+        if(section.segmentSeq&&!target.getAttribute('data-live-segment-seq')) target.setAttribute('data-live-segment-seq',section.segmentSeq);
+        if(section.burstId&&!target.getAttribute('data-activity-burst-id')) target.setAttribute('data-activity-burst-id',section.burstId);
+        const anchor=section.anchor;
+        if(anchor&&anchor.parentElement===blocks&&target.parentElement===blocks){
+          if(section.beforeAnchor){
+            if(target.nextElementSibling!==anchor) blocks.insertBefore(target,anchor);
+          }else if(target.previousElementSibling!==anchor){
+            anchor.insertAdjacentElement('afterend',target);
+          }
+        }
+      }
+      return {group:target,rows:section.rows};
+    });
+    // A steer creates intentional segment groups. Remove only stale scene groups;
+    // retain the groups on both sides of each inline box during later rebuilds.
+    blocks.querySelectorAll('[data-anchor-scene-owner="1"]').forEach(el=>{
+      if(el.parentElement===blocks&&!desiredKeys.has(el.getAttribute('data-tool-worklog-key'))) el.remove();
+    });
+  }else{
+    const group=_anchorSceneWorklogGroup(blocks,{
+      live:true,
+      collapsed:false,
+      activityKey,
+      streamId:streamId||S.activeStreamId||'',
+      turnStartedAt:S.session&&S.session.pending_started_at,
+    });
+    activityGroups=[{group,rows}];
+  }
+  // Paint each section independently. The pre-steer group stays before the box;
+  // later rows belong to the fresh segment group after that box.
+  activityGroups.forEach(({group,rows:sectionRows})=>{
+    if(!group||!sectionRows.length) return;
+    const ok=_renderAnchorSceneRowsIntoWorklog(group,sectionRows,{live:true,settled:false});
     if(!ok){
       const list=_toolWorklogListEl(group);
       if(list) list.innerHTML='';
       _syncToolCallGroupSummary(group);
     }
-  }
+  });
   if(typeof _restoreWorklogDetailDisclosureState==='function') _restoreWorklogDetailDisclosureState(blocks, liveDisclosureState);
-  if(typeof _startActivityElapsedTimer==='function') _startActivityElapsedTimer(group);
+  if(typeof _startActivityElapsedTimer==='function') activityGroups.forEach(({group})=>{if(group) _startActivityElapsedTimer(group);});
   _dedupeLiveProcessedWorklogAnchors(turn);
   if(typeof _moveLiveRunStatusToTurnEnd==='function') _moveLiveRunStatusToTurnEnd();
   // Paragraph->tool / Thinking-line gap AND the prose-fold: hold the live turn's
@@ -19948,6 +20056,7 @@ function _renderLiveAnchorActivitySceneTransparent(streamId, scene, opts){
       // Reconcile it in place so toggles preserve disclosure and text selection.
       if(typeof _syncTransparentEventTimestampVisibility==='function') _syncTransparentEventTimestampVisibility(cached);
       preserveByKey.delete(dataKey);
+      cached._anchorSceneOrderIndex=row.order_index;
       renderedRows.push(cached);
       continue;
     }
@@ -19963,6 +20072,7 @@ function _renderLiveAnchorActivitySceneTransparent(streamId, scene, opts){
     if(existing) preserveByKey.delete(key);
     if(!renderedNode) continue;
     if(signature) renderedNode._anchorToolRenderSignature=signature;
+    renderedNode._anchorSceneOrderIndex=row.order_index;
     renderedRows.push(renderedNode);
   }
   const transparentLiveRowAlreadyPositioned=(node, expectedNextSibling)=>{
@@ -19974,9 +20084,19 @@ function _renderLiveAnchorActivitySceneTransparent(streamId, scene, opts){
     while(next&&next.nodeType===1&&next.hidden&&next.getAttribute('data-live-assistant')==='1') next=next.nextSibling;
     return next===expectedNextSibling;
   };
+  const _orderOf=node=>node._anchorSceneOrderIndex===null||node._anchorSceneOrderIndex===undefined?NaN:Number(node._anchorSceneOrderIndex);
+  const _steerBoxes=Array.from(blocks.querySelectorAll('[data-steer-inline]')).map((box,index)=>({
+    node:box,order:Number(box.getAttribute('data-steer-order-index')),index,isBox:true,
+  })).filter(item=>Number.isFinite(item.order));
+  let _positionedItems=renderedRows.map((node,index)=>({node,order:_orderOf(node),index,isBox:false}));
+  const _rowsHaveOrder=renderedRows.every(node=>Number.isFinite(_orderOf(node)));
+  if(_steerBoxes.length&&_rowsHaveOrder){
+    _positionedItems.push(..._steerBoxes);
+    _positionedItems.sort((a,b)=>a.order-b.order||(a.isBox===b.isBox?a.index-b.index:(a.isBox?1:-1)));
+  }
   let expectedNextSibling=(liveFooter&&liveFooter.parentElement===blocks) ? liveFooter : null;
-  for(let i=renderedRows.length-1;i>=0;i--){
-    const renderedNode=renderedRows[i];
+  for(let i=_positionedItems.length-1;i>=0;i--){
+    const renderedNode=_positionedItems[i].node;
     if(transparentLiveRowAlreadyPositioned(renderedNode,expectedNextSibling)){
       expectedNextSibling=renderedNode;
       continue;
@@ -23903,7 +24023,15 @@ function renderMessages(options){
       // scene rows already removed, i.e. the reported blank (#7676). A settled
       // pane (idle, no live stream ownership) therefore never preserves.
       const _paneSettled=S.busy===false && !S.activeStreamId;
-      if(S.activeStreamId || (_hasLiveAssistantProjection && !_paneSettled)){
+      // A transient busy/activeStreamId handoff must not erase a live turn while
+      // its SSE transport is still open and owns the same in-flight stream.
+      // Terminal done/cancel paths clear INFLIGHT before settlement, so this
+      // proof does not re-pin a settled transcript.
+      const _live=(typeof LIVE_STREAMS==='object'&&LIVE_STREAMS)?LIVE_STREAMS[sid]:null;
+      const _openOwnedLiveStream=!!(_live&&_live.streamId===INFLIGHT[sid].streamId&&
+        (!S.activeStreamId||S.activeStreamId===_live.streamId)&&
+        _live.source&&_live.source.readyState===1);
+      if(S.activeStreamId || _openOwnedLiveStream || (_hasLiveAssistantProjection && !_paneSettled)){
         _preservedLiveTurn=_lt;
       }
     }
@@ -24537,19 +24665,18 @@ function renderMessages(options){
         let isPending=_isSteerRow(m)&&pending.some(s=>!s.permanent&&(!s.sessionId||s.sessionId===(typeof S!=='undefined'&&S&&S.session?S.session.session_id:'')||!S||!S.session)&&String(s.text||'').trim().toLowerCase().slice(0,60)===contentHead);
         // Joe steer bug #2: while the live turn owns the stream, the steer's box
         // renders INSIDE the live turn at the stream's end (the steer_delivered
-        // inline box). Hide the S.messages copy so exactly one box is visible,
-        // in the right place. On settle (busy=false) the persisted row takes over.
-        if(!isPending&&_isSteerRow(m)&&(typeof S!=='undefined')&&S&&S.busy){
-          // Greptile P2: after innerHTML='' the live turn is detached —
-          // check _preservedLiveTurn too, or the saved row is drawn
-          // before the live response and the preserved turn re-attaches
-          // a duplicate box.
-          const _lt=document.getElementById('liveAssistantTurn')||_preservedLiveTurn;
-          const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
-          if(_blocks){
-            const _key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'+contentText.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
-            if(_key&&_blocks.querySelector('[data-steer-inline="'+_key+'"]')) isPending=true;
-          }
+        // inline box). Hide the S.messages copy whenever either live turn owns a
+        // matching inline box — including a busy=false handoff render. Otherwise
+        // the saved row is painted before the live turn for one frame and the
+        // inline box is later restored, producing the visible jump.
+        if(!isPending&&_isSteerRow(m)){
+          const _key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'+contentText.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
+          const _liveTurns=[document.getElementById('liveAssistantTurn'),_preservedLiveTurn].filter(Boolean);
+          const _hasInlineBox=_liveTurns.some(_lt=>{
+            const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
+            return !!(_key&&_blocks&&_blocks.querySelector('[data-steer-inline="'+_key+'"]'));
+          });
+          if(_hasInlineBox) isPending=true;
         }
         if(isPending){
           // P1 fix (#3): row is null when node recycling is off (the normal render
@@ -24574,70 +24701,11 @@ function renderMessages(options){
           continue;
         }
       }
-      // Steer combining: if this is a steer and the previous rendered message was also
-      // a steer, combine them into one row. All adjacent steers combine — no topic analysis.
+      // One-at-a-time steer handling: adjacent steers remain separate rows until
+      // relatedness classification exists. Never merge them from adjacency alone.
       let steerCombineText=String(displayContent).trim();
-      // P1 fix (#1): track the group's first message index so an edit can replace the
-      // whole displayed group instead of truncating at this row's own index.
+      // The group span remains the current row until explicit combining is implemented.
       let steerGroupFirstRawIdx=rawIdx;
-      if(_isSteerRow(m)&&vi>0){
-        const prevEntry=renderVisWithIdx[vi-1];
-        if(prevEntry&&_isSteerRow(prevEntry.m)){
-          // P1 fix (#4982374696): Check if prevEntry and current entry are actually
-          // adjacent in the full message list. renderVisWithIdx joins the visible
-          // history window to the retained tail across an omitted middle. If both
-          // sides of that gap are Steers, they should NOT be combined even if they
-          // are adjacent in renderVisWithIdx.
-          const prevRawIdx=prevEntry.rawIdx;
-          const curRawIdx=rawIdx;
-          const areActuallyAdjacent=(curRawIdx===prevRawIdx+1);
-          
-          if(areActuallyAdjacent){
-            const _stripOob=(txt)=>{
-              let t=String(txt||'');
-              t=t.replace(/^\[OUT-OF-BAND USER MESSAGE[^\]]*\]\s*/,'');
-              t=t.replace(/^\{STEER_MARKER[_A-Z]*\}\s*/,'');
-              t=t.replace(/\s*\{STEER_MARKER[_A-Z]*\}$/,'');
-              return t.trim();
-            };
-            // P1 fix (#4982374710): Extract text from text parts before combining.
-            // prevEntry.m.content can be a list of text parts, so String() becomes
-            // "[object Object]". Extract text from parts just as the normal render path does.
-            const _extractText=(content)=>{
-              if(Array.isArray(content)){
-                return content.map(p=>typeof p==='string'?p:(p&&p.text)||'').join('').trim();
-              }
-              return String(content||'').trim();
-            };
-            // P1 fix (#4982374696): Accumulate the whole consecutive group.
-            // Check if the previous row was already a combined group (e.g. A+B).
-            // If so, append C to the combined text instead of reading B's stored message.
-            const prevRow=userRows.get(prevRawIdx);
-            let prevText='';
-            if(prevRow&&prevRow._steerCombinedText){
-              // Previous row was a combined group — use its accumulated text
-              prevText=prevRow._steerCombinedText;
-            }else{
-              // Previous row is a single steer — extract its text
-              prevText=_stripOob(_extractText(prevEntry.m.display_content||prevEntry.m.content||''));
-            }
-            const curText=_stripOob(_extractText(displayContent));
-            // Combine all adjacent steers into one row
-            steerCombineText=prevText+'\n'+curText;
-            // Mark this row as a combined group so the next steer can append to it
-            // instead of reading the stored message.
-            if(prevRow) prevRow.style.display='none';
-            // P1 fix (#1): record the group's first message. If the previous row was
-            // itself a combined group, inherit its first index; otherwise the group
-            // starts at the previous steer.
-            if(prevRow&&typeof prevRow._steerGroupFirstRawIdx==='number'){
-              steerGroupFirstRawIdx=prevRow._steerGroupFirstRawIdx;
-            }else{
-              steerGroupFirstRawIdx=prevRawIdx;
-            }
-          }
-        }
-      }
       // Store the combined text on the row so the next steer can append to it
       // instead of reading the stored message. This accumulates the whole
       // consecutive group (A+B, then A+B+C, etc.).

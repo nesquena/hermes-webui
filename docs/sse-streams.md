@@ -60,8 +60,8 @@ clients that display CLI/TUI/messaging sessions.
 
 The chat-turn relay (`/api/chat/stream`) also carries steer lifecycle events:
 
-- `steer_delivered` — a steer was accepted (`phase: 'acceptance'`) or drained into the stream (`phase: 'drain'`). The first acceptance in a drain cycle emits phase='drain' and promotes immediately; subsequent acceptances stay pending until the next drain boundary.
-- `pending_steer_leftover` — on cancel/error, one event per un-drained steer (emission suppressed for the drain; the browser restores it to the prompt box).
+- `steer_delivered` — a steer was accepted (`phase: 'acceptance'`, remains pending) or activated after the agent appends its standalone row (`phase: 'drain'`, promotes into the stream). A drain return value alone does not promote.
+- `pending_steer_leftover` — on completion, cancel, or error, one event per unhandled steer (emission suppressed while collecting leftovers; the browser restores each exact steer to the prompt box). Ticketed transfers remain owned by their callers.
 
 Steer deletions persist via `POST /api/session/delete-steer` (stored in `session.deleted_steers` as the dual primary key `sessionId:steerId`, so a delete in one chat can never affect another chat's steer); the steer-test heartbeat log persists via `POST /api/session/heartbeat` (`session.processing_log`).
 

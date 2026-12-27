@@ -80,6 +80,113 @@ def test_cancel_emits_pending_leftover_before_cancel(worker_scene):
     assert scene.agent.pending == []
 
 
+def test_cancel_restores_multiple_pending_steers_individually(worker_scene):
+    """Cancel must restore each unhandled steer, not one joined leftover blob."""
+    scene = worker_scene
+    reached, release = threading.Event(), threading.Event()
+
+    def running():
+        scene.agent.session_id = 'compressed-child'
+        scene.agent.steer('first steer')
+        scene.agent.steer('second steer')
+        reached.set()
+        assert release.wait(5), 'cancel barrier timed out'
+
+    scene.on_run = running
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(scene.run)
+        try:
+            assert reached.wait(5), 'worker never reached the cancel boundary'
+            assert streaming.cancel_stream('run') is True
+        finally:
+            release.set()
+        worker.result(timeout=10)
+
+    events = list(scene.events.queue)
+    leftover_indices = [i for i, item in enumerate(events)
+                        if item[0] == 'pending_steer_leftover']
+    cancel_indices = [i for i, item in enumerate(events) if item[0] == 'cancel']
+    leftovers = [item[1]['text'] for item in events
+                 if item[0] == 'pending_steer_leftover']
+    assert leftovers == ['first steer', 'second steer'], events
+    assert leftover_indices and cancel_indices, events
+    assert max(leftover_indices) < min(cancel_indices), events
+
+
+def test_cancel_relay_preserves_ticketed_gateway_steer():
+    """The cancel relay must not consume a gateway-owned buffered transfer."""
+    ticketed = types.SimpleNamespace(ticket="gateway-claim", text="gateway steer")
+    agent = types.SimpleNamespace(
+        _pending_steer_parts=[ticketed],
+        pending=[ticketed.text],
+    )
+
+    def drain_leftover():
+        return None
+
+    def drain_pending():
+        agent.pending.clear()
+        agent._pending_steer_parts.clear()
+        return ticketed.text
+
+    agent._drain_leftover_steer = drain_leftover
+    agent._drain_pending_steer = drain_pending
+    events = []
+    q = types.SimpleNamespace(put_nowait=lambda item: events.append(item))
+
+    streaming._emit_cancel_pending_steer_leftovers(agent, q, "session")
+
+    assert agent.pending == ["gateway steer"]
+    assert agent._pending_steer_parts == [ticketed]
+    assert events == []
+
+
+def test_cancel_relay_restores_unpromoted_steers_separately():
+    """Accepted steers left by an earlier drain must survive Stop too."""
+    agent = types.SimpleNamespace(
+        _pending_steer_parts=[],
+        pending=[],
+        _webui_steer_unpromoted=["first steer", "second steer"],
+        _drain_leftover_steer=lambda: None,
+        _drain_pending_steer=lambda: None,
+    )
+    events = []
+    q = types.SimpleNamespace(put_nowait=lambda item: events.append(item))
+
+    streaming._emit_cancel_pending_steer_leftovers(agent, q, "session")
+
+    assert [item[1]["text"] for item in events] == ["first steer", "second steer"]
+    assert agent._webui_steer_unpromoted == []
+
+
+def test_cancel_relay_preserves_multiple_pending_steer_parts():
+    """Cancel returns each original steer separately, without newline splitting."""
+    parts = [
+        types.SimpleNamespace(ticket=None, text="first steer"),
+        types.SimpleNamespace(ticket=None, text="second steer\nwith a newline"),
+    ]
+    agent = types.SimpleNamespace(
+        _pending_steer_parts=list(parts),
+        pending=[part.text for part in parts],
+    )
+
+    def drain_leftover():
+        agent._pending_steer_parts.clear()
+        agent.pending.clear()
+        return "\n".join(part.text for part in parts)
+
+    agent._drain_leftover_steer = drain_leftover
+    agent._drain_pending_steer = lambda: None
+    events = []
+    q = types.SimpleNamespace(put_nowait=lambda item: events.append(item))
+
+    streaming._emit_cancel_pending_steer_leftovers(agent, q, "session")
+
+    assert [item[1]["text"] for item in events] == [
+        "first steer", "second steer\nwith a newline"
+    ]
+
+
 def test_delete_only_removes_most_recent_matching_steer():
     """Deleting one steer must not erase identical steers from earlier
     turns — text alone cannot distinguish them."""
@@ -125,44 +232,126 @@ def test_cancel_guard_emits_late_pending_leftover(worker_scene):
     assert scene.agent.pending == []
 
 
-def test_completion_drains_all_pending_steers_into_stream(worker_scene, monkeypatch):
-    """Joe's general rule: on completion, pending steers drain into the
-    stream (steer-labeled prompt boxes) — never left in the pending box.
-    Two pending steers must both emit steer_delivered at settle, with
-    no pending_steer_leftover events. Force the splitter unavailable so
-    stand-ins without agent.interrupt_control still deliver the text."""
-    import builtins
-
-    real_import = builtins.__import__
-
-    def missing_interrupt_control(name, *args, **kwargs):
-        if name == "agent.interrupt_control":
-            raise ImportError("simulated missing agent.interrupt_control")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", missing_interrupt_control)
+def test_completion_hands_back_pending_steers_one_at_a_time(worker_scene):
+    """Completion must not silently turn unhandled steers into the current response."""
     scene = worker_scene
 
     def running():
         scene.agent.session_id = 'compressed-child'
         scene.agent.steer('first steer')
         scene.agent.steer('second steer')
-        # No manual drain: the settle boundary must drain ALL remaining.
+
+        def drain_leftover():
+            with scene.agent.pending_lock:
+                return scene.agent.pending.pop(0) if scene.agent.pending else None
+
+        scene.agent._drain_leftover_steer = drain_leftover
 
     scene.on_run = running
     scene.run()
     events = list(scene.events.queue)
     delivered = [data['text'] for event, data in events if event == 'steer_delivered']
     leftovers = [data['text'] for event, data in events if event == 'pending_steer_leftover']
-    # The fake joins pending into one text, so the drain emits one joined
-    # delivery (the real agent splits into per-steer parts). The invariant:
-    # everything drains into the stream, nothing is left over.
-    assert delivered and 'first steer' in delivered[0] and 'second steer' in delivered[0], \
-        f"delivered={delivered}"
-    assert leftovers == [], f"leftovers={leftovers}"
+    assert delivered == [], f'delivered={delivered}'
+    assert leftovers == ['first steer', 'second steer'], f'leftovers={leftovers}'
     assert scene.agent.pending == []
-    assert getattr(scene.agent, '_webui_steer_unpromoted', []) == [], \
-        "unpromoted queue must be empty after completion drain"
+
+
+def test_finalizer_joined_leftover_preserves_original_steer_parts(worker_scene):
+    """The real finalizer joins leftover text; WebUI must not lose part identity."""
+    scene = worker_scene
+
+    def on_init():
+        agent = scene.agent
+        agent._pending_steer_parts = []
+        agent._pending_steer = None
+
+        def steer(text):
+            agent._pending_steer_parts.append(
+                types.SimpleNamespace(ticket=None, text=text)
+            )
+            agent.pending.append(text)
+            return True
+
+        def drain_leftover():
+            parts = list(agent._pending_steer_parts)
+            remaining = [part for part in parts if part.ticket is not None]
+            agent._pending_steer_parts = remaining
+            agent.pending = [part.text for part in remaining]
+            return "\n".join(
+                part.text for part in parts if part.ticket is None
+            ) or None
+
+        agent.steer = steer
+        agent._drain_leftover_steer = drain_leftover
+
+    def running():
+        scene.agent.session_id = "compressed-child"
+        scene.agent.steer("first steer")
+        scene.agent.steer("second steer")
+        text = scene.agent._drain_leftover_steer()
+        scene.result = {
+            "messages": [
+                {"role": "user", "content": "Do the task."},
+                {"role": "assistant", "content": "Finished."},
+            ],
+            "pending_steer": text,
+        }
+
+    scene.on_init = on_init
+    scene.on_run = running
+    scene.run()
+
+    leftovers = [
+        data["text"]
+        for event, data in scene.events.queue
+        if event == "pending_steer_leftover"
+    ]
+    assert leftovers == ["first steer", "second steer"], leftovers
+
+
+def test_terminal_settlement_preserves_ticketed_gateway_steer(worker_scene):
+    """WebUI settlement must not consume a transfer owned by a gateway claim."""
+    scene = worker_scene
+
+    def on_init():
+        agent = scene.agent
+        agent._pending_steer_parts = []
+        agent._pending_steer = None
+
+        def drain_leftover():
+            parts = list(agent._pending_steer_parts)
+            remaining = [part for part in parts if part.ticket is not None]
+            agent._pending_steer_parts = remaining
+            agent.pending = [part.text for part in remaining]
+            return "\n".join(
+                part.text for part in parts if part.ticket is None
+            ) or None
+
+        agent._drain_leftover_steer = drain_leftover
+
+    def running():
+        scene.agent.session_id = "compressed-child"
+        ticketed = types.SimpleNamespace(ticket="gateway-claim", text="gateway steer")
+        scene.agent._pending_steer_parts.append(ticketed)
+        scene.agent.pending.append(ticketed.text)
+        scene.result = {
+            "messages": [
+                {"role": "user", "content": "Do the task."},
+                {"role": "assistant", "content": "Finished."},
+            ],
+        }
+
+    scene.on_init = on_init
+    scene.on_run = running
+    scene.run()
+
+    assert [part.text for part in scene.agent._pending_steer_parts] == ["gateway steer"]
+    assert scene.agent.pending == ["gateway steer"]
+    assert not [
+        data for event, data in scene.events.queue
+        if event == "pending_steer_leftover" and data.get("text") == "gateway steer"
+    ]
 
 
 def test_finalizing_response_preserves_browser_live_stream():

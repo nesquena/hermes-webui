@@ -7161,6 +7161,7 @@ function _snapToTailIfPinned(snapshot){
           _box.className='msg-row steer-inline-box';
           _box.dataset.role='user';
           _box.dataset.steerInline=k;
+          if(boxes[k].orderIndex!==null&&boxes[k].orderIndex!==undefined&&Number.isFinite(Number(boxes[k].orderIndex))) _box.setAttribute('data-steer-order-index',String(boxes[k].orderIndex));
           const _badge=document.createElement('span');
           _badge.className='steer-row-badge';
           _badge.title='Delivered as an interruption (steer)';
@@ -8122,10 +8123,10 @@ function _snapToTailIfPinned(snapshot){
     });
 
     source.addEventListener('steer_delivered',e=>{
-      // A steer was absorbed mid-turn at a tool-batch boundary. Emit it as a
-      // committed prompt row so it leaves the pending list and lands in the
-      // stream BEFORE the agent responds to it (Joe's rule). The agent already
-      // has the steer in its prompt; this is the visual promotion.
+      // A steer was activated after the agent appended its standalone row.
+      // Emit the visual boundary so it leaves the pending list and its response
+      // can appear immediately after it (Joe's rule). Acceptance uses a separate
+      // phase and returns above without promotion.
       try{
         const d=JSON.parse(e.data||'{}');
         const sid=d.session_id||activeSid;
@@ -8134,19 +8135,17 @@ function _snapToTailIfPinned(snapshot){
         if(typeof _steerIsDeleted==='function'&&_steerIsDeleted(sid,txt)) return;
         const _phase=d.phase||'drain';
         if(_phase==='acceptance'){
-          // Joe's steer choreography (2026-12-21): a steer sits in the composer's
-          // pending-steers area (marked delivered/committed) and only moves INTO
-          // the stream at the agent's next tool-result boundary (the drain). So on
-          // acceptance the steer must NOT render in the stream or be promoted out
-          // of the pending area — ensure it is visible in the pending box, then
-          // stop here. The drain-time emission (phase='drain') promotes it later.
+          // Acceptance is a pending-queue acknowledgement, not handling. Keep
+          // the steer in the composer and return without stream promotion;
+          // the agent's post-append activation callback emits phase='drain'.
           try{
             if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId});
             if(typeof _markSteerDelivered==='function') _markSteerDelivered(txt,sid);
           }catch(_){}
           return;
         }
-        // phase==='drain' (or legacy/absent): promote the steer into the stream.
+        // phase==='drain' is the post-append activation signal. The absent-phase
+        // fallback is retained only for legacy activation events.
         // Joe steer bug #3 (2026-12-21): a reader pinned to the tail must NOT lose
         // the tail when a steer lands mid-stream. The promo rebuild inserts the
         // steer row ABOVE the live turn and restoreScroll preserves the reader's
@@ -8194,7 +8193,13 @@ function _snapToTailIfPinned(snapshot){
               // had rendered yet (segCount 0), the restore places the box
               // by the text boundary instead of below all later text.
               if(!window._steerInlineBoxes) window._steerInlineBoxes={};
-              window._steerInlineBoxes[_key]={text:txt,segCount:_blocks.querySelectorAll('.assistant-segment').length,textLen:(typeof assistantText==='string'?assistantText.length:0),streamId:(typeof S!=='undefined'&&S.activeStreamId)||null};
+              let _steerOrderIndex=null;
+              try{
+                const _scene=typeof _projectLiveAnchorActivityScene==='function'?_projectLiveAnchorActivityScene():null;
+                const _orders=(_scene&&Array.isArray(_scene.activity_rows))?_scene.activity_rows.map(r=>Number(r.order_index)).filter(Number.isFinite):[];
+                if(_orders.length) _steerOrderIndex=Math.max(..._orders);
+              }catch(_){}
+              window._steerInlineBoxes[_key]={text:txt,segCount:_blocks.querySelectorAll('.assistant-segment').length,textLen:(typeof assistantText==='string'?assistantText.length:0),streamId:(typeof S!=='undefined'&&S.activeStreamId)||null,orderIndex:_steerOrderIndex};
               // Render exactly like a normal user prompt row (msg-row +
               // msg-body + the small yellow Steer badge) — not a distinct
               // bordered box (Joe: steers must show in the stream the same
@@ -8203,6 +8208,7 @@ function _snapToTailIfPinned(snapshot){
               _box.className='msg-row steer-inline-box';
               _box.dataset.role='user';
               _box.dataset.steerInline=_key;
+              if(_steerOrderIndex!==null) _box.setAttribute('data-steer-order-index',String(_steerOrderIndex));
               const _badge=document.createElement('span');
               _badge.className='steer-row-badge';
               _badge.title='Delivered as an interruption (steer)';
@@ -8213,12 +8219,14 @@ function _snapToTailIfPinned(snapshot){
               _box.appendChild(_badge);
               _box.appendChild(_body);
               _blocks.appendChild(_box);
-              // Issue #9520: the steer is a display boundary. Force the live
-              // turn to start a NEW segment for subsequent prose (reset
-              // segmentStart to the current assistantText length), so
-              // later output renders below this box instead of extending
-              // the earlier live segment above it.
+              // Issue #9520: the steer is a display boundary. Reset at the
+              // current assistantText length, then eagerly create the fresh
+              // segment after the box. The next response token fills that
+              // segment instead of waiting for a later render/rebuild to do it.
               if(typeof _resetAssistantSegment==='function'){ try{ _resetAssistantSegment(); }catch(_){} }
+              if(typeof ensureAssistantRow==='function'){ try{ ensureAssistantRow(true); }catch(_){} }
+              const _freshSegmentSeq=assistantRow&&assistantRow.getAttribute('data-live-segment-seq');
+              if(_freshSegmentSeq) _box.dataset.steerSegmentSeq=_freshSegmentSeq;
             }
           }
         }catch(_){}
@@ -8692,6 +8700,39 @@ function _snapToTailIfPinned(snapshot){
             : (typeof _messageUserUnpinned!=='undefined' && _messageUserUnpinned));
         S.session=sessionPayload;
         const _nextMsgs3018=(sessionPayload.messages||[]).filter(m=>m&&m.role);
+        // A terminal snapshot can omit a steer that was already promoted into
+        // the live stream. Preserve that committed row instead of letting the
+        // settled render delete it. Entries still pending in the composer must
+        // remain pending and must not be committed by this fallback.
+        const _previousMessages=Array.isArray(S.messages)?S.messages:[];
+        const _cancelText=m=>Array.isArray(m&&m.content)?m.content.map(p=>typeof p==='string'?p:(p&&p.text)||'').join(''):String((m&&m.content)||'');
+        const _cancelPending=typeof window._steerPendingList==='function'?window._steerPendingList():[];
+        const _inlineCancelTexts=new Set(typeof document.querySelectorAll==='function'
+          ? Array.from(document.querySelectorAll('#liveAssistantTurn .steer-inline-box .msg-body')).map(el=>el.textContent||'')
+          : []);
+        const _isPendingCancelSteer=m=>{
+          const head=_cancelText(m).trim().toLowerCase().slice(0,60);
+          return _cancelPending.some(s=>s&&!s.permanent&&(!s.sessionId||s.sessionId===activeSid)&&String(s.text||'').trim().toLowerCase().slice(0,60)===head);
+        };
+        const _promotedCancelSteers=new Set(_previousMessages.filter(m=>m&&m.role==='user'&&
+          (m.display_kind==='steer'||_cancelText(m).includes('[OUT-OF-BAND USER MESSAGE')||_cancelText(m).includes('{STEER_MARKER'))&&
+          (_inlineCancelTexts.has(_cancelText(m))||!_isPendingCancelSteer(m))));
+        if(_promotedCancelSteers.size){
+          const _merged=[..._nextMsgs3018];
+          for(let _i=0;_i<_previousMessages.length;_i++){
+            const _m=_previousMessages[_i];
+            if(!_promotedCancelSteers.has(_m)) continue;
+            const _existing=_merged.find(n=>n&&n.role==='user'&&_cancelText(n)===_cancelText(_m));
+            if(_existing){
+              if(_existing.display_kind!=='steer') _existing.display_kind='steer';
+              continue;
+            }
+            _merged.splice(Math.min(_i,_merged.length),0,_m);
+          }
+          _nextMsgs3018.splice(0,_nextMsgs3018.length,..._merged);
+          sessionPayload.messages=_nextMsgs3018;
+          sessionPayload.message_count=Math.max(Number(sessionPayload.message_count)||0,_nextMsgs3018.length);
+        }
         if(typeof _adoptRegenerationRevision==='function')_adoptRegenerationRevision(sessionPayload);
         // A bounded cancel-recovery reload returns a tail window: keep the
         // Load-earlier paging gate honest, and refresh _oldestIdx BEFORE

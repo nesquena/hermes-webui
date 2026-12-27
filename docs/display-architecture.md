@@ -39,7 +39,7 @@ The steer lifecycle and scroll system below are the most complex parts; the dura
 ### Backend (Python)
 
 - `api/routes.py` — HTTP endpoints: `/api/session` (message list), `/api/sessions` (list), `/api/chat` (send), `/api/chat/steer` (mid-turn steer injection), `/api/session/delete-steer` (persist a steer deletion in `session.deleted_steers`), `/api/session/heartbeat` (persist the steer-test `processing_log`)
-- `api/streaming.py` — SSE streaming, steer delivery to the agent, OOB marker unwrapping; emits `steer_delivered` (acceptance and drain phases) and `pending_steer_leftover` (per steer on cancel/error)
+- `api/streaming.py` — SSE streaming, steer delivery to the agent, OOB marker unwrapping; emits `steer_delivered` (acceptance and post-append activation phases) and `pending_steer_leftover` (one per unhandled steer at terminal settlement)
 - SQLite session store — messages persisted with `role`, `content`, `display_kind`, `display_content`
 
 ### Frontend State (JS)
@@ -90,6 +90,16 @@ For each message {m, rawIdx}:
 Scroll management (pinned/follow/chase)
 ```
 
+#### Steer inline-row ownership
+
+While a matching `[data-steer-inline]` box exists in either the current or preserved live turn, the persisted `S.messages` copy must remain hidden regardless of `S.busy`. A render can observe `busy=false` during a live-turn handoff; showing both copies then paints the saved row before the live turn for one frame and the inline box is restored afterward. Terminal settlement removes the inline boxes before rebuilding, so the persisted row takes over there. Regression: `tests/test_steer_transient_order.py`.
+
+### Steer-created live segments
+
+At `steer_delivered` activation, the inline box is appended at the current live-stream end, then `_resetAssistantSegment()` sets `segmentStart` to the current `assistantText.length` and `ensureAssistantRow(true)` eagerly creates the fresh segment after the box. The box records that segment as `data-steer-segment-seq`; later response tokens fill that segment rather than waiting for a rebuild to create it.
+
+Compact Worklog rendering must preserve this boundary. `_liveSteerCompactSections` divides scene rows by each box's `data-steer-order-index` and paints pre-steer rows into the original group and later rows into activity groups anchored to the fresh segment(s). These are intentional segment groups, not duplicates: rebuild retention and deduplication preserve them, while stale scene groups are removed. Transparent Stream continues to order rows and boxes directly by their order metadata. The no-steer path remains the original single-group renderer, and extracted-function harnesses use that fallback when the new helper is not declared. Regressions cover immediate insertion, compact and transparent ordering, two separate steer boundaries, transient rebuilds, idle handoff, and Cancel preservation in `tests/test_steer_transient_order.py`.
+
 ### Live tool-card status updates
 
 In the live Worklog path, `appendLiveToolCard` keys completion by `data-live-tid` and must keep the existing `.tool-card-row` attached while it updates the card. Replacing that row with `replaceWith` detaches and reinserts the layout unit, producing a blank/redraw around `Reading a file` → `Read {n} files` and the other single-row `Running`/`Ran`/`Updated` transitions. Update the row's contents, dataset, attributes, and `_tcData` in place, preserve its open state, and return early when `_syncToolRowsContainer` already has the desired direct layout. The branch-level regression is `tests/test_live_tool_card_status_redraw.py`.
@@ -108,13 +118,13 @@ In the live Worklog path, `appendLiveToolCard` keys completion by `data-live-tid
                          │ stream row created but HIDDEN
                          ▼
                     ┌──────────┐
-         done event │          │
-         ──────────►│PROMOTED  │
+  activation callback │          │
+  ──────────────────►│PROMOTED  │
                     │(stream)  │
                     └──────────┘
                          │
-                    adjacent steers combine
-                    into one visual row
+                    one steer per activation;
+                    adjacent steers stay separate
 ```
 
 ### Identity: durable dual key + session-scoped pending matching
@@ -127,7 +137,7 @@ available, durable deletion and ID-aware settlement matching use the **dual
 primary key `sessionId:steerId`**.
 
 Pending UI matching is intentionally different. Before acceptance, pending
-entries and drain events are correlated by `sessionId` plus a normalized text
+entries and activation events are correlated by `sessionId` plus a normalized text
 head. `_steerIsRendered` and `_steerInlineBoxPresent` perform text-head checks
 against the current visible session, while `_steerDrainPromoted` includes
 `sessionId` in its key; none requires a `steer_id`. Legacy rows without an ID
@@ -153,7 +163,8 @@ is available.
 
 3. **DELIVERY (backend)**
    - `/api/chat/steer` → `agent.steer(text)` → `_pending_steer` buffer
-   - At next tool-result boundary → `steer_user_row(text)` appended to conversation with `display_kind='steer'` → persisted to session store
+   - At the next tool-result boundary → `steer_user_row(text)` appended to conversation with `display_kind='steer'` → persisted to session store;
+     the agent then calls `_webui_steer_activated(text)`, which is the browser's promotion signal.
 
 4. **STREAM ROW (hidden while pending)**
    - Next `/api/session` load includes the steer as a user row
@@ -162,36 +173,37 @@ is available.
     (`display:none`)
    - Steer is ONLY visible in the composer
 
-5. **PROMOTION (drain, not done)**
-   - The backend emits `steer_delivered` at acceptance and at drain. The
-     FIRST acceptance in a drain cycle emits phase='drain' and promotes
-     immediately (one at a time); subsequent acceptances emit
-     phase='acceptance' and stay in the pending box. Promotion is
-     ONE PER DRAIN BOUNDARY by design (Joe, 2026-12-22: each steer gets
-     its own turn, with prompt output between steers, not merged into
-     one prompt). A steer accepted alongside others (e.g. C after A and
-     B) waits for the NEXT boundary or the successful settle, which
-     drains everything. The drain wrap resets the first-acceptance flag,
-     so each boundary cycle promotes exactly one steer immediately.
-   - The drain handler appends a DOM inline box in the live turn and flags
+5. **PROMOTION (post-append activation; one steer per boundary)**
+   - The backend emits `steer_delivered` at acceptance and at activation. Every
+     acceptance emits phase='acceptance' and stays in the pending box. Acceptance
+     is not processing.
+   - The agent drains one buffered steer per handling opportunity. The WebUI drain
+     hook is pass-through: a drain return value alone does not emit a stream event.
+     After the agent appends the standalone steer row for the next response,
+     `_webui_steer_activated` emits phase='drain' and promotes that one steer.
+   - If no standalone row is appended, the steer is requeued and remains pending.
+   - The activation handler appends a DOM inline box in the live turn and flags
      the entry in `window._steerDrainPromoted`.
    - `_reappendSteerIndicator()` promotes only entries flagged in
      `window._steerDrainPromoted` AND rendered (`_steerIsRendered` or an
      inline box present). It marks `s.permanent = true` and removes the entry
      from the pending box.
    - On `done`, `_reappendSteerIndicator()` runs BEFORE the settle render so
-     actual drain-flagged steers are promoted before the `isPending` hide guard
+     actual activation-flagged steers are promoted before the `isPending` hide guard
      can wipe them. It must not mark every remaining pending entry permanent.
+   - On completion, cancel, or error, the backend uses the ticket-aware leftover
+     drain when available and emits one `pending_steer_leftover` event per
+     unhandled steer before the terminal event. Already promoted steers are not
+     re-emitted; ticketed transfers remain buffered for their owning caller.
    - A `pending_steer_leftover` event restores the exact text with
      `leftover:true`: it stays editable and deletable in the composer and is
-     never auto-queued. On cancel/error, the backend emits one event per
-     unprocessed steer.
+     never auto-queued. Completion does not drain unhandled steers into the stream.
 
 6. **STREAM DISPLAY**
    - User row renders with clean text (OOB markers stripped)
-   - Adjacent steers combine into one visual row (render: `static/ui.js`
-     joins consecutive steer rows with `steerCombineText` and hides the
-     previous row)
+   - Each activated steer has its own visual row and response boundary. Adjacent
+     steers do not combine from adjacency alone; related-steer classification is
+     deferred, and no new object type is needed for the current behavior.
 
 ## The Scroll System
 
@@ -240,7 +252,7 @@ The render window stays **bounded** (default ~50) on `done` — completion
 does NOT expand it to the full session (issue #8989; older messages load
 only via the "Load earlier messages" button when the user scrolls up).
 
-1. Promote only actual drain-flagged steers BEFORE the settle render
+1. Promote only actual activation-flagged steers BEFORE the settle render
    (`_reappendSteerIndicator`). A leftover restored by `pending_steer_leftover`
    remains pending and deletable; `done` must never mark every remaining entry
    `permanent=true`.
@@ -268,14 +280,14 @@ previous user prompt, while pinned followers finish at the current tail.
 3. **No duplicates** — dedupe by session-scoped, case-insensitive, trimmed text
    in the pending list.
 4. **Clean display** — OOB markers (header + footer + steer markers) stripped at render time.
-5. **Adjacent steers combine** — `prevText + '\n' + curText` into one row, previous hidden.
+5. **Adjacent steers stay separate** — no adjacency-based merge; related-steer classification is deferred.
 6. **No done-jump** — retain the live snapshot through settlement/collapse;
    pinned readers use the synchronous tail snap, and unpinned readers keep their
    position.
 7. **Steers never vanish — and never change sequence** — promotion is
-   drain-gated (`window._steerDrainPromoted`, plus inline-box presence via
-   `_steerInlineBoxPresent`); a leftover restored before `done` stays pending
-   and deletable and is never blanket-promoted at settle.
+   activation-gated (`window._steerDrainPromoted`, set by `_webui_steer_activated`,
+   plus inline-box presence via `_steerInlineBoxPresent`); a leftover restored
+   before `done` stays pending and deletable and is never blanket-promoted at settle.
 8. **Render window** — backend caps message list (~50). Steers outside the window stay in composer until confirmed rendered.
 
 ## Common Mistakes to Avoid
@@ -314,17 +326,18 @@ apply one fraction/gap formula to both pin states.
 
 **Mistake:** Promoting a steer from the composer to the stream without confirming it's actually rendered in `S.messages`.
 
-**Fix:** Promotion is drain-gated: `_reappendSteerIndicator` promotes only
-entries flagged by the drain (`window._steerDrainPromoted`) and confirmed
-present (`_steerIsRendered` or `_steerInlineBoxPresent`). A
+**Fix:** Promotion is activation-gated: `_reappendSteerIndicator` promotes only
+entries flagged by `_webui_steer_activated` (`window._steerDrainPromoted`) and
+confirmed present (`_steerIsRendered` or `_steerInlineBoxPresent`). A
 `pending_steer_leftover` restored before `done` remains editable and is excluded
 from settle promotion; never mark all pending entries permanent.
 
-### 6. Adjacent Steers Not Combining
+### 6. Adjacent Steers Combining
 
-**Mistake:** Rendering adjacent steers as separate rows instead of combining them into one visual row.
+**Mistake:** Merging adjacent steers from adjacency alone or hiding the previous row.
 
-**Fix:** In the user row rendering path, if the previous rendered row was also a steer, merge texts (`prevText + '\n' + curText`) and hide the previous row.
+**Fix:** Keep each activated steer as its own row and response boundary. Relatedness
+classification is deferred; do not combine unrelated topics or add a new object type.
 
 ## Testing
 
@@ -335,6 +348,8 @@ Tests live in:
 - `tests/test_steer_active_run_identity.py` — steer delivery to the active run
 - `tests/test_steer_cancel_ordering.py` — steer cancellation ordering
 - `tests/test_steer_terminal_settlement.py` — steer terminal settlement
+- `tests/test_steer_combine.py` — one-at-a-time separation of adjacent steers
+- `tests/test_steer_sequence_pending_until_drain.py` — no drain-time promotion
 - `tests/test_steer_worker_boundaries.py` — steer worker boundaries
 - `tests/test_pinned_restore_stale_bottom_gap.py` — hybrid pinned restore
 - `tests/test_issue3319_pinned_scroll_jump.py` — pinned scroll jump
@@ -354,7 +369,7 @@ Recent commits (steer/scroll work):
 - `6134b24bd` — dedupe pending steers — prevent double-display
 - `fde9f400b` — strip OOB marker header AND footer from user row display
 - `d156344c3` — show steer in composer immediately on enter, not after network round-trip
-- `92ec67e52` — simplify: combine all adjacent steers into one row — no topic analysis
+- `92ec67e52` — historical adjacent-steer combining commit; superseded by the current one-at-a-time contract
 - `c7304b997` — eliminate done-event jump-back, airtight steer lifecycle, marker-aware display_kind
 - `9f7404b9b` — eliminate done-event jump-back and stuck busy composer button
 - `b7a5cb7c7` — eliminate jump-back-to-old-lines on steer processing

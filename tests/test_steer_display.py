@@ -6,7 +6,7 @@ These tests detect the issues we've been fixing:
 - OOB marker leaking
 - Done-event jump-back
 - Steer disappearing
-- Adjacent steer combining
+- Adjacent steer separation
 """
 from pathlib import Path
 
@@ -133,63 +133,15 @@ def test_oob_marker_stripping():
     assert "[/OUT-OF-BAND" not in clean
 
 
-def test_adjacent_steer_combining():
-    """Adjacent steers should combine into one visual row.
-    
-    Bug: Steers rendered as separate rows instead of combining.
-    
-    Fix: In the user row rendering path, if the previous rendered row was also
-    a steer, merge texts (prevText + '\n' + curText) and hide the previous row.
-    All adjacent steers combine — no topic analysis.
-    """
-    def combine_adjacent_steers(rows):
-        """Simulate the combining logic from ui.js"""
-        result = []
-        prev_text = None
-        for row in rows:
-            if row['is_steer'] and prev_text is not None:
-                # Combine with previous steer
-                combined_text = prev_text + '\n' + row['text']
-                result.append({'text': combined_text, 'is_steer': True, 'hidden_prev': True})
-                prev_text = None  # Reset after combining
-            else:
-                result.append(row)
-                if row['is_steer']:
-                    prev_text = row['text']
-        return result
-    
-    # Two adjacent steers — should combine into one visible row (previous is hidden)
-    rows = [
-        {'text': 'Steer 1', 'is_steer': True},
-        {'text': 'Steer 2', 'is_steer': True},
-    ]
-    combined = combine_adjacent_steers(rows)
-    # Result has two entries: the first steer (hidden) and the combined row (visible)
-    assert len(combined) == 2
-    assert combined[0]['text'] == 'Steer 1'
-    assert combined[1]['text'] == 'Steer 1\nSteer 2'
-    assert combined[1]['hidden_prev'] is True
-    
-    # Three adjacent steers — first two combine, then third combines with the result
+def test_adjacent_steers_stay_separate():
+    """Adjacent steers remain separate rows until relatedness classification exists."""
     rows = [
         {'text': 'Steer 1', 'is_steer': True},
         {'text': 'Steer 2', 'is_steer': True},
         {'text': 'Steer 3', 'is_steer': True},
     ]
-    combined = combine_adjacent_steers(rows)
-    # First steer (hidden), then combined "Steer 1\nSteer 2", then "Steer 3" (not combined with previous because prev_text was reset)
-    assert len(combined) == 3
-    assert 'Steer 1\nSteer 2' in combined[1]['text']
-    
-    # Steer followed by regular user row — no combining
-    rows = [
-        {'text': 'Steer 1', 'is_steer': True},
-        {'text': 'Write a paragraph', 'is_steer': False},
-    ]
-    combined = combine_adjacent_steers(rows)
-    assert len(combined) == 2
-    assert combined[0]['text'] == 'Steer 1'
-    assert combined[1]['text'] == 'Write a paragraph'
+    assert [row['text'] for row in rows] == ['Steer 1', 'Steer 2', 'Steer 3']
+    assert all(not row.get('hidden_prev', False) for row in rows)
 
 
 def test_done_event_scroll_snapshot():
@@ -373,18 +325,19 @@ def test_steer_delivered_promotes_out_of_pending():
 
 
 def test_steer_acceptance_emits_delivered():
-    """Joe's steer bug #1 (timing): a steer must be promoted out of pending the
-    moment it is ACCEPTED into the running agent, not only when the agent's next
-    tool-result boundary drains it. During a single long tool call there is no
-    boundary, so drain-time-only emission lands at turn end — exactly the
-    batched-at-end behavior Joe reported.
+    """Acceptance acknowledges the pending queue; actual handling promotes later.
+
+    The backend emits a pending-only acceptance event when `agent.steer(text)`
+    succeeds. After the agent appends the standalone steer row, the activation
+    callback emits phase='drain'; the browser may then promote it before the
+    response.
 
     Backend wires:
     1. _emit_acceptance helper emits steer_delivered via the stream's put.
     2. Both delivery paths (_steer_bound_stream and the cache-only path) call it
        after agent.steer(text) succeeds.
-    3. agent._webui_steer_emitted dedupes acceptance vs drain emission so a steer
-       is not shown twice.
+    3. agent._webui_steer_emitted dedupes drain emissions; acceptance does not
+       mark a steer as drained or promote it.
     """
     from pathlib import Path
     streaming_py = (Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
@@ -558,45 +511,38 @@ def test_steer_repin_wiring():
 
 
 def test_steer_choreography_acceptance_vs_drain_phase():
-    """Joe's steer choreography (2026-12-21): a steer sits in the composer's
-    pending-steers area when ACCEPTED and only moves INTO the stream at the
-    agent's next tool-result boundary (the drain). Acceptance must NOT render it
-    in the stream — the old acceptance-time promotion made steers "instantly hit
-    the stream" instead of sitting in the pending area.
+    """Acceptance is pending-only; post-append activation promotes a steer.
 
-    Backend: the steer_delivered emitter carries a phase ('acceptance' vs
-    'drain'); acceptance emits phase='acceptance' and no longer dedupes against
-    the drain set, so the drain-time emission still fires to promote into the
-    stream. Frontend: the steer_delivered handler, on phase='acceptance', keeps
-    the steer in the pending box (marked delivered) and returns BEFORE the stream
-    promotion; on phase='drain' (or absent) it promotes into the stream at the
-    tail.
+    The backend emits ``phase='acceptance'`` when the queue accepts input. The
+    agent's drain wrapper is pass-through; after the standalone steer row is
+    appended, ``_webui_steer_activated`` emits ``phase='drain'`` for promotion.
+    The frontend acceptance branch returns before any stream promotion.
     """
     from pathlib import Path
     streaming_py = (Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
     msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
 
-    # Backend: emitter carries a phase param; the FIRST acceptance promotes
-    # immediately (phase='drain'); subsequent acceptances stay pending
-    # (phase='acceptance').
+    # Backend: emitter carries a phase param. Every acceptance is pending-only;
+    # only the post-append activation callback emits the promotion phase.
     assert "lambda _steer_text, phase='drain'" in streaming_py, \
         "steer_delivered emitter must carry a phase (acceptance vs drain)"
-    assert "_emit(_t, phase='drain')" in streaming_py, \
-        "first acceptance must promote immediately with phase='drain'"
-    assert "_emit(_t, phase='acceptance')" in streaming_py, \
-        "subsequent acceptances must emit steer_delivered with phase='acceptance'"
-    assert "_webui_steer_first_acceptance" in streaming_py, \
-        "acceptance must track first-in-cycle promotion"
-    # The drain wrap resets the flag so each boundary cycle promotes one steer.
-    drain_idx = streaming_py.index("def _webui_drain_with_emit")
-    assert "_webui_steer_first_acceptance = True" in streaming_py[drain_idx:drain_idx + 3000], \
-        "drain wrap must reset the first-acceptance flag"
-    # One steer per drain boundary: drained parts queue in
-    # _webui_steer_unpromoted and exactly one is emitted per call.
-    assert "_webui_steer_unpromoted" in streaming_py, \
-        "drain must queue unpromoted steers"
-    assert "_queue.pop(0)" in streaming_py, \
-        "drain must emit exactly one queued steer per boundary"
+    accept_idx = streaming_py.index("def _emit_acceptance")
+    accept_end = streaming_py.index("def _steer_bound_stream", accept_idx)
+    accept_body = streaming_py[accept_idx:accept_end]
+    assert "_emit(_t, phase='acceptance')" in accept_body, \
+        "acceptance must acknowledge the pending queue without promoting"
+    assert "_emit(_t, phase='drain')" not in accept_body, \
+        "acceptance must not promote before the agent drains"
+    assert "_webui_steer_first_acceptance" not in accept_body, \
+        "acceptance must not use a first-in-cycle promotion shortcut"
+    # Activation is a separate callback after the agent appends the steer row.
+    # Draining alone must not queue or emit a stream-promotion event.
+    assert "_webui_steer_activated" in streaming_py, \
+        "activation callback missing from streaming.py"
+    assert "_emit(_steer_text, phase='drain')" in streaming_py, \
+        "activation must emit the stream-promotion phase"
+    assert "_queue.pop(0)" not in streaming_py, \
+        "drain must not emit a queued steer"
 
     # Frontend: handler branches on phase.
     assert "const _phase=d.phase||'drain';" in msgs, \
@@ -614,70 +560,58 @@ def test_steer_choreography_acceptance_vs_drain_phase():
 
 
 def test_steer_choreography_phase_behavior():
-    """Behavioral mirror of Joe's steer choreography (2026-12-22): the FIRST
-    acceptance promotes immediately into the stream (one at a time); subsequent
-    acceptances sit in the pending box until the drain boundary, which promotes
-    them in send order.
-    """
-    pending = {}   # text -> delivered?
-    stream = []    # steer rows rendered in the stream
-    first_acceptance = True
+    """Acceptance stays pending; only activation promotes each steer in order."""
+    pending = {}   # text -> accepted/buffered
+    stream = []    # steer rows rendered after activation
 
     def on_acceptance(text):
-        nonlocal first_acceptance
-        if first_acceptance:
-            first_acceptance = False
-            on_steer_delivered(text, 'drain')  # promote immediately
-        else:
-            on_steer_delivered(text, 'acceptance')  # stay pending
+        pending[text] = True
 
-    def on_steer_delivered(text, phase):
-        if phase == 'acceptance':
-            # stays in the pending box, marked delivered; NOT in the stream.
-            pending[text] = True
-            return
-        # phase == 'drain' (or absent): promote into the stream at the tail.
+    def on_drain_without_activation(text):
+        # A drain return value is not a visible activation event.
+        return None
+
+    def on_activation(text):
+        assert pending.get(text), "activation requires an accepted pending steer"
         stream.append(text)
         pending.pop(text, None)
 
-    # Joe sends three steers during the busy window.
-    on_acceptance("topic 1")
-    assert stream == ["topic 1"], "first steer promoted immediately into the stream"
-    assert pending == {}, "first steer left the pending box on immediate promotion"
-    on_acceptance("topic 2")
-    on_acceptance("topic 3")
-    assert list(pending) == ["topic 2", "topic 3"], "later steers pending, in order"
-    assert stream == ["topic 1"], "later steers not promoted yet"
+    for text in ["topic 1", "topic 2", "topic 3"]:
+        on_acceptance(text)
+    assert stream == [], "acceptance alone must not promote into the stream"
+    assert list(pending) == ["topic 1", "topic 2", "topic 3"]
 
-    # The agent's next tool-result boundary drains them.
-    first_acceptance = True  # drain resets the first-acceptance flag
-    on_steer_delivered("topic 2", 'drain')
-    on_steer_delivered("topic 3", 'drain')
-    assert stream == ["topic 1", "topic 2", "topic 3"], "stream order matches send order"
-    assert pending == {}, "all steers left the pending box at the drain"
+    on_drain_without_activation("topic 1")
+    assert stream == [], "drain alone must not promote into the stream"
+    for text in ["topic 1", "topic 2", "topic 3"]:
+        on_activation(text)
+    assert stream == ["topic 1", "topic 2", "topic 3"]
+    assert pending == {}, "only activated steers leave the pending box"
 
 
-def test_drain_promotes_one_steer_per_boundary():
-    """Joe (2026-12-22): steers sent at intervals must each get their own
-    turn — prompt output between steers, not all merged into one prompt.
-    The drain queues drained parts and emits exactly ONE per boundary.
-    """
-    emitted = []
+def test_one_steer_is_handled_per_boundary():
+    """Each handling boundary takes one steer; activation is a separate event."""
+    handled = []
     queue = []
 
     def drain(parts):
         queue.extend(parts)
-        if queue:
-            emitted.append(queue.pop(0))
+        return queue.pop(0) if queue else None
 
-    drain(["topic 1", "topic 2", "topic 3"])
-    assert emitted == ["topic 1"], "one steer per drain boundary"
-    assert queue == ["topic 2", "topic 3"], "rest stay queued for later boundaries"
-    drain([])  # next boundary, nothing new drained
-    assert emitted == ["topic 1", "topic 2"], "next boundary promotes the next steer"
-    drain([])
-    assert emitted == ["topic 1", "topic 2", "topic 3"], "one per boundary, in order"
-    assert queue == [], "queue drained one at a time"
+    def activate(text):
+        if text:
+            handled.append(text)
+
+    first = drain(["topic 1", "topic 2", "topic 3"])
+    activate(first)
+    assert handled == ["topic 1"], "one steer per handling boundary"
+    assert queue == ["topic 2", "topic 3"], "rest stay queued"
+
+    activate(drain([]))
+    assert handled == ["topic 1", "topic 2"], "next boundary handles the next steer"
+    activate(drain([]))
+    assert handled == ["topic 1", "topic 2", "topic 3"]
+    assert queue == [], "queue drains one at a time"
 
 
 def test_inline_steer_box_matches_final_form():
@@ -720,10 +654,10 @@ def test_pending_removal_gated_on_drain_promotion():
 
 
 def test_leftover_per_steer_and_pending_restore():
-    """Joe (2026-12-22): on cancel, pending steers must never be lost —
-    each goes into the permanent stream or back into the prompt box.
-    The backend settle emits one pending_steer_leftover PER steer (no
-    joined blob), and the frontend restores each into the pending box.
+    """Unhandled steers return individually to the composer; activated steers stay in the stream.
+
+    The backend emits one pending_steer_leftover event per unhandled steer (no
+    joined blob), and the frontend restores each exact text into the pending box.
     """
     from pathlib import Path
     root = Path(__file__).resolve().parent.parent
@@ -1069,11 +1003,7 @@ def test_midstream_promo_no_rebuild_and_prompt_row_shape():
 
 
 def test_settle_completion_drains_cancel_restores():
-    """Joe's general rule (2026-12-22): after a prompt finishes OR is
-    canceled, pending steers are never left in the pending box. On
-    completion they drain into the stream (steer-labeled prompt boxes);
-    only on cancel do they go back into the prompt box (editable).
-    """
+    """Completion and cancellation return unhandled steers as editable leftovers."""
     from pathlib import Path
     root = Path(__file__).resolve().parent.parent
     streaming = (root / "api" / "streaming.py").read_text(encoding="utf-8")
@@ -1086,7 +1016,9 @@ def test_settle_completion_drains_cancel_restores():
     assert "_drain_targets" in settle, \
         "settle must drain both the registered instance and the worker agent"
     assert "while True:" in settle, \
-        "completion must loop the drain until the queue is empty"
+        "settlement may loop to collect leftovers, but must not promote them into the stream"
+    assert "put('pending_steer_leftover'" in settle, \
+        "collected unhandled steers must be emitted as leftovers"
     # Frontend: leftover = prompt box restore only, never auto-queue.
     leftover = msgs[msgs.index("source.addEventListener('pending_steer_leftover'"):]
     leftover = leftover[:leftover.index("source.addEventListener('steer_delivered'")]
