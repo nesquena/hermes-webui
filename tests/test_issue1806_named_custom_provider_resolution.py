@@ -2382,7 +2382,7 @@ def test_the_agent_gets_only_the_fallback_routes_the_managed_check_allows(monkey
     calls = _install_fake_managed_scope(monkeypatch, scope_cfg)
     judged = []
 
-    def fake_check(entries):
+    def fake_check(entries, main_route=None):
         in_view = getattr(config._thread_ctx, "provider_read_config", None) is not None
         judged.append(([entry["base_url"] for entry in entries], in_view))
         return [entry for entry in entries if entry["base_url"] != refused["base_url"]]

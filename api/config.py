@@ -5437,26 +5437,29 @@ def _merged_main_model() -> dict:
     return _deep_merge(main, copy.deepcopy(managed))
 
 
-def _main_origin_key_holder(state: _ManagedRouteState, entry: dict, entry_url: object) -> str | None:
+def _main_origin_key_holder(state: _ManagedRouteState, entry: dict, entry_url: object, main_route: object = None) -> str | None:
     """The managed holder of the main key that a keyless ``custom`` fallback entry is judged with.
 
     A ``custom`` entry that names an endpoint and no key of its own, on the
-    scheme, host and port of the main ``model.base_url``, is judged with the
-    main ``model.api_key`` at the entry's endpoint.
+    scheme, host and port of the main route the turn uses, is judged with that
+    route's key at the entry's endpoint. ``main_route`` is the turn's resolved
+    ``(base_url, api_key)``; when the turn passed neither, the Agent reads the
+    main ``model:`` section, and so does this check.
     """
     if not entry_url or not _router_generic_custom(entry.get("provider")):
         return None
-    main = _merged_main_model()
-    key = main.get("api_key")
+    main_url, key = main_route if main_route else (None, None)
+    if not main_url and not key:
+        # The turn left the main route to the Agent, which reads the config.
+        main = _merged_main_model()
+        main_url, key = main.get("base_url"), main.get("api_key") or main.get("api")
     origin = _url_origin(entry_url)
-    if not isinstance(key, str) or not key.strip() or not origin[1]:
+    if not key or not origin[1] or origin != _url_origin(main_url):
         return None
-    if origin != _url_origin(main.get("base_url")):
-        return None
-    return _managed_text_verdict(state, "lit", key.strip(), entry_url)
+    return _managed_pair_verdict(state, key, entry_url)
 
 
-def _fallback_entry_holder(state: _ManagedRouteState, entry: dict) -> str | None:
+def _fallback_entry_holder(state: _ManagedRouteState, entry: dict, main_route: object = None) -> str | None:
     """The managed holder a fallback entry's route would carry off its declared endpoints."""
     entry_url = str(entry.get("base_url") or "").strip() or None
     runtime = _resolve_fallback_entry(entry)
@@ -5481,13 +5484,13 @@ def _fallback_entry_holder(state: _ManagedRouteState, entry: dict) -> str | None
         # The switch sends the entry's own key; the router does not add one.
         bundle["provider"] = None
     else:
-        holder = _main_origin_key_holder(state, entry, entry_url)
+        holder = _main_origin_key_holder(state, entry, entry_url, main_route)
         if holder is not None:
             return holder
     return _managed_bundle_holder(state, bundle, fallback_url=entry_url)
 
 
-def managed_fallback_routes(entries: object) -> list:
+def managed_fallback_routes(entries: object, main_route: object = None) -> list:
     """The fallback entries the managed credential check allows, in their order.
 
     Each entry gets the primary route's verdict before the Agent may switch to
@@ -5496,8 +5499,10 @@ def managed_fallback_routes(entries: object) -> list:
     when it names one, and also judged by the key the Agent's router would
     attach for its provider. A refused entry is left out of the chain rather
     than failing the chat: the Agent already treats every fallback entry as
-    optional and skips one it cannot use. Call it inside the profile's
-    :func:`managed_provider_read_scope`.
+    optional and skips one it cannot use. ``main_route`` is the primary's
+    resolved ``(base_url, api_key)``, for a keyless ``custom`` entry on the
+    primary's host (:func:`_main_origin_key_holder`). Call it inside the
+    profile's :func:`managed_provider_read_scope`.
     """
     chain = [entry for entry in (entries or []) if isinstance(entry, dict)]
     state = _current_managed_route_state()
@@ -5505,7 +5510,7 @@ def managed_fallback_routes(entries: object) -> list:
         return chain
     kept = []
     for entry in chain:
-        holder = _fallback_entry_holder(state, entry)
+        holder = _fallback_entry_holder(state, entry, main_route)
         if holder is None:
             kept.append(entry)
             continue
