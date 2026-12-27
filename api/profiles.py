@@ -2280,6 +2280,64 @@ def profile_env_for_thread_readonly(
 
 
 @contextmanager
+def profile_route_scope_for_thread(
+    profile_name,
+    purpose: str = "route resolution",
+    logger_override: Optional[logging.Logger] = None,
+):
+    """Bind one profile on the CURRENT THREAD for a route resolution; never writes ``os.environ``.
+
+    Sets the request-profile thread-local to *profile_name* (config paths and the
+    config cache follow it), binds that profile's env on the thread-local channel
+    with the process-env fallback blocked (``profile_env_for_thread_readonly`` with
+    ``include_root``: the root profile gets the launcher snapshot plus the root
+    ``.env``) and, when the installed Agent provides one, a secret scope stamped
+    with the profile home. All of it is restored on exit. An empty name binds the
+    root profile. The context-local Hermes-home override is the caller's to hold
+    (``api.memory_profile_scope.profile_home_turn_scope``).
+    """
+    name = str(profile_name or "").strip() or "default"
+    previous_profile = getattr(_tls, "profile", None)
+    set_request_profile(name)
+    try:
+        with profile_env_for_thread_readonly(
+            name, purpose, logger_override, include_root=True
+        ):
+            from api.config import _thread_ctx
+
+            secret_mod = None
+            secret_token = None
+            try:
+                profile_home = str(get_hermes_home_for_profile(name))
+            except Exception:
+                profile_home = ""
+            thread_env = getattr(_thread_ctx, "env", None)
+            # The env binding keeps the previous thread env when the profile cannot
+            # be resolved; only a mapping built for this home becomes its secret scope.
+            if profile_home and isinstance(thread_env, dict) and thread_env.get("HERMES_HOME") == profile_home:
+                mod = _resolve_secret_scope_module()
+                if mod is not None:
+                    try:
+                        secret_token = _set_secret_scope_for_profile(mod, dict(thread_env), profile_home)
+                        secret_mod = mod
+                    except Exception:
+                        pass
+            try:
+                yield
+            finally:
+                if secret_mod is not None:
+                    try:
+                        secret_mod.reset_secret_scope(secret_token)
+                    except Exception:
+                        pass
+    finally:
+        if previous_profile is None:
+            clear_request_profile()
+        else:
+            set_request_profile(previous_profile)
+
+
+@contextmanager
 def profile_env_for_active_request_readonly(
     purpose: str = "provider/model read",
     logger_override: Optional[logging.Logger] = None,
