@@ -1,5 +1,6 @@
 """Voice mode summary: extraction, settle attachment, and prompt variants."""
 
+from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -7,14 +8,22 @@ import pytest
 
 import api.models as models
 from api.models import SESSIONS, Session, new_session
-from api.routes import _local_agent_worker_kwargs
+from api.routes import _local_agent_worker_kwargs, _settings_voice_summary_capability
 from api.streaming import (
     _attach_voice_summary_to_display,
+    _context_messages_for_new_turn,
     _extract_voice_summary_from_result,
     _new_turn_context_from_messages,
     _session_payload_with_full_messages,
     _settle_result_messages,
     _webui_ephemeral_system_prompt,
+)
+from tests.js_source_extract import extract_function
+from tests.voice_mode_summary_fallback_keys import VOICE_MODE_SUMMARY_FALLBACK_KEYS
+from tests.voice_mode_summary_harness import (
+    run_picker_scenario,
+    run_shell_cache_check,
+    run_voice_summary_send,
 )
 
 
@@ -187,19 +196,52 @@ def test_settle_without_the_flag_keeps_fence_like_content():
     assert "speech" not in session.messages[-1]
 
 
-def test_new_turn_context_strips_stale_voice_summary_fence():
-    """A raw voice fence left in a historical assistant row must not reach the
-    next turn's model context — there it would read as the required format and
-    keep being emitted after voice mode was turned off."""
+def test_new_turn_context_strips_stale_voice_summary_fence_for_voice_turn():
+    """A raw voice fence left in state.db by a recorded Short/Detailed turn must
+    not reach the next turn's model context — there it would read as the required
+    format and keep being emitted after voice mode was turned off."""
     history = [
         _user("question"),
         _assistant("Technical answer.\n\n```voice-summary\nSpoken version.\n```"),
     ]
+    session = SimpleNamespace(
+        messages=[
+            _user("question"),
+            {
+                "role": "assistant",
+                "content": "Technical answer.",
+                "speech": "Spoken version.",
+                "speech_kind": "voice_summary",
+            },
+        ],
+        context_messages=history,
+    )
 
-    out = _new_turn_context_from_messages(history, "next question")
+    out = _new_turn_context_from_messages(
+        history, "next question", {"Spoken version."}
+    )
 
     assert out[-1]["content"] == "Technical answer."
     assert history[-1]["content"].endswith("```")
+    assert _context_messages_for_new_turn(session, "next question")[-1]["content"] == "Technical answer."
+
+
+def test_new_turn_context_keeps_fence_shaped_example_when_turn_was_not_voice():
+    """An ordinary reply that happens to end in a voice-summary fence example
+    must survive into the next turn; only turns with recorded voice-summary
+    speech are cleaned."""
+    example = "Here is the shape:\n\n```voice-summary\n<the spoken summary>\n```"
+    history = [_user("question"), _assistant(example)]
+    session = SimpleNamespace(
+        messages=[_user("question"), _assistant(example)],
+        context_messages=history,
+    )
+
+    out = _new_turn_context_from_messages(history, "next question")
+    via_session = _context_messages_for_new_turn(session, "next question")
+
+    assert out[-1]["content"] == example
+    assert via_session[-1]["content"] == example
 
 
 def test_new_turn_context_keeps_regular_fences_and_other_rows():
@@ -326,15 +368,58 @@ def test_voice_turn_watchdog_recovers_without_done_hook():
     assert "if(_voiceModeActive&&_voiceModeState==='speaking') return;" in boot
 
 
-def test_send_arms_voice_turn_watch_and_assets_cache_bust():
+def test_shell_asset_urls_use_version_query_and_are_intercepted(tmp_path):
     root = Path(__file__).resolve().parent.parent
-    messages = (root / "static" / "messages.js").read_text(encoding="utf-8")
     index = (root / "static" / "index.html").read_text(encoding="utf-8")
 
-    assert "_voiceModeNoteTurnStarted" in messages
-    assert "_voiceSummaryModeForSend" in messages
-    assert "boot.js?v=__WEBUI_VERSION__&vc=12" in index
-    assert "messages.js?v=__WEBUI_VERSION__&vc=12" in index
+    class Assets(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.urls = []
+
+        def handle_starttag(self, tag, attrs):
+            data = dict(attrs)
+            if tag == "link" and data.get("rel") == "stylesheet" and data.get("href"):
+                self.urls.append(data["href"])
+            if tag == "script" and data.get("src"):
+                self.urls.append(data["src"])
+
+    parser = Assets()
+    parser.feed(index)
+    by_path = {url.split("?", 1)[0]: url for url in parser.urls}
+    assert "vc=" not in index
+    shell_urls = [
+        "https://example.test/" + by_path[name]
+        for name in ("static/style.css", "static/messages.js", "static/boot.js")
+    ]
+    for name in ("static/style.css", "static/messages.js", "static/boot.js"):
+        assert by_path[name].endswith("?v=__WEBUI_VERSION__")
+    intercepted = run_shell_cache_check(tmp_path, shell_urls)
+    assert all(intercepted[url] for url in shell_urls), intercepted
+
+
+def test_voice_summary_send_request_respects_voice_mode_and_backend_support(tmp_path):
+    root = Path(__file__).resolve().parent.parent
+    messages = (root / "static" / "messages.js").read_text(encoding="utf-8")
+    source = extract_function(messages, "_voiceSummarySendRequested")
+    cases = [
+        ({"active": True, "supported": True, "storage": {"hermes-voice-mode-summary": "short"}}, "short"),
+        ({"active": True, "supported": True, "storage": {"hermes-voice-mode-summary": "detailed"}}, "detailed"),
+        ({"active": True, "supported": True, "storage": {"hermes-voice-mode-summary": "off"}}, None),
+        ({"active": False, "supported": True, "storage": {"hermes-voice-mode-summary": "short"}}, None),
+        ({"active": True, "supported": False, "storage": {"hermes-voice-mode-summary": "short"}}, None),
+    ]
+    for scenario, expected in cases:
+        out = run_voice_summary_send(tmp_path, source, scenario)
+        assert out["result"] == expected, (scenario, out)
+
+
+def test_voice_mode_summary_copy_uses_english_fallback_only():
+    root = Path(__file__).resolve().parent.parent
+    i18n = (root / "static" / "i18n.js").read_text(encoding="utf-8")
+    for key in VOICE_MODE_SUMMARY_FALLBACK_KEYS:
+        assert i18n.count(f"{key}:") == 1, key
+    assert "_locale[key] ?? LOCALES.en[key]" in i18n
 
 
 def test_fallback_voice_summary_when_model_omits_fence():
@@ -369,52 +454,44 @@ def test_fallback_voice_summary_when_model_omits_fence():
     assert "absorbs red light" in final["speech"]
 
 
-def test_voice_mode_picker_long_press_markup_and_gesture():
-    root = Path(__file__).resolve().parent.parent
-    index = (root / "static" / "index.html").read_text(encoding="utf-8")
-    boot = (root / "static" / "boot.js").read_text(encoding="utf-8")
-    css = (root / "static" / "style.css").read_text(encoding="utf-8")
+def test_voice_picker_long_press_pointer_and_keyboard_behavior(tmp_path):
+    out = run_picker_scenario(tmp_path)
 
-    assert 'id="voiceModePicker"' in index
-    assert 'data-value="off"' in index
-    assert 'data-value="short"' in index
-    assert 'data-value="detailed"' in index
-    assert 'aria-haspopup="listbox"' in index
-    assert 'aria-controls="voiceModePicker"' in index
-
-    assert "function _voicePickerDown(event)" in boot
-    assert "setTimeout(function(){" in boot
-    assert "},450);" in boot
-    assert "function _voicePickerOptionAt" in boot
-    assert "function _applyVoiceSummaryMode" in boot
-    assert "api('/api/settings',{method:'POST'" in boot
-    assert "if(_voicePickerSuppressClick)" in boot
-    assert "function _voicePickerCancel" in boot
-    assert "if(value==='off'&&_voiceModeActive) _deactivate();" in boot
-    assert "_voicePickerTouchStart" in boot
-    assert "_voicePickerTouchEnd" in boot
-    assert "if(event.cancelable) event.preventDefault();" in boot
-    assert "voice-mode-picker-option" in css
-    assert "function _voicePickerKeydown(" in boot
-    assert "event.key==='ArrowDown'" in boot
-    assert "event.key==='Escape'" in boot
-    assert "summaryPicker.addEventListener('keydown',_voicePickerKeydown)" in boot
+    assert out["opened"] is True
+    assert out["afterPointer"]["posts"] == [
+        {"url": "/api/settings", "body": {"voice_mode_summary": "detailed"}}
+    ]
+    assert out["afterPointer"]["storage"]["hermes-voice-mode-summary"] == "detailed"
+    assert out["afterPointer"]["select"] == "detailed"
+    assert out["afterPointer"]["hidden"] is True
+    assert out["keyboardOpened"] is True
+    assert out["afterKeyboard"]["posts"][-1] == {
+        "url": "/api/settings",
+        "body": {"voice_mode_summary": "off"},
+    }
+    assert out["afterKeyboard"]["storage"]["hermes-voice-mode-summary"] == "off"
+    assert out["afterKeyboard"]["select"] == "off"
+    assert out["afterKeyboard"]["hidden"] is True
+    assert out["afterKeyboard"]["deactivated"] == 1
+    assert out["afterKeyboard"]["active"] is False
+    assert out["afterKeyboard"]["prevented"] >= 2
 
 
-def test_gateway_backend_clearly_disables_voice_summary():
-    root = Path(__file__).resolve().parent.parent
-    routes = (root / "api" / "routes.py").read_text(encoding="utf-8")
-    boot = (root / "static" / "boot.js").read_text(encoding="utf-8")
-    panels = (root / "static" / "panels.js").read_text(encoding="utf-8")
-    messages = (root / "static" / "messages.js").read_text(encoding="utf-8")
+def test_gateway_backend_clearly_disables_voice_summary(monkeypatch):
+    import api.gateway_chat as gateway_chat
+    import api.routes as routes
 
-    assert "voice_mode_summary_supported" in routes
-    assert 'settings["webui_chat_backend"] = webui_chat_backend_mode(get_config())' in routes
-    assert '"feature": "voice_mode_summary"' in routes
-    assert "gateway_mode_unsupported" in routes
-    assert "window._voiceModeSummarySupported" in boot
-    assert "webui_chat_backend" in panels
-    assert "window._voiceModeSummarySupported===false" in messages
+    monkeypatch.setattr(routes, "get_config", lambda: {})
+    monkeypatch.setattr(gateway_chat, "webui_chat_backend_mode", lambda cfg: "legacy")
+    assert _settings_voice_summary_capability() == ("legacy", True)
+    monkeypatch.setattr(gateway_chat, "webui_chat_backend_mode", lambda cfg: "gateway")
+    assert _settings_voice_summary_capability() == ("gateway", False)
+
+    def boom(cfg):
+        raise RuntimeError("backend config unavailable")
+
+    monkeypatch.setattr(gateway_chat, "webui_chat_backend_mode", boom)
+    assert _settings_voice_summary_capability() == ("unknown", False)
 
 
 def test_voice_turn_baseline_avoids_previous_answer():

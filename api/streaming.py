@@ -12061,7 +12061,27 @@ def _has_task_resume_compaction_marker(messages):
     return False
 
 
-def _strip_stale_voice_summary_fences_from_context(messages):
+def _voice_summary_speeches_for_session(session):
+    """Return speech texts recorded on display rows of real voice-summary turns.
+
+    The WebUI sidecar keeps ``speech``/``speech_kind`` on the assistant display
+    row after settlement. The raw state.db row only keeps the fenced content, so
+    this set is the durable link that tells the context cleaner which trailing
+    fences came from Short/Detailed turns rather than from ordinary examples.
+    """
+    speeches = set()
+    for message in getattr(session, "messages", None) or ():
+        if not isinstance(message, dict):
+            continue
+        if message.get("speech_kind") != "voice_summary":
+            continue
+        speech = message.get("speech")
+        if isinstance(speech, str) and speech.strip():
+            speeches.add(speech.strip())
+    return speeches
+
+
+def _strip_stale_voice_summary_fences_from_context(messages, voice_summaries=()):
     """Drop a trailing ```voice-summary fence from historical assistant rows.
 
     Voice-mode turns strip the fence before the WebUI persists its own copy, but
@@ -12069,23 +12089,29 @@ def _strip_stale_voice_summary_fences_from_context(messages):
     When that history is fed back to the model on a later non-voice turn, the
     model can read the fence as the expected answer format and keep emitting one
     — and with voice mode off nothing strips it again. Normalize only a final
-    voice-summary block; every other message passes through untouched.
+    voice-summary block that matches a speech recorded for a real voice-summary
+    turn; ordinary replies that end with a fence-shaped example stay untouched.
     """
+    known_speeches = {
+        speech.strip()
+        for speech in (voice_summaries or ())
+        if isinstance(speech, str) and speech.strip()
+    }
     out = []
     for message in messages or []:
         if isinstance(message, dict) and message.get("role") == "assistant":
             content = message.get("content")
             parsed = _voice_summary_from_tail(content) if isinstance(content, str) else None
-            if parsed:
+            if parsed and parsed[0].strip() in known_speeches:
                 message = {**message, "content": parsed[1]}
         out.append(message)
     return out
 
 
-def _new_turn_context_from_messages(messages, msg_text):
+def _new_turn_context_from_messages(messages, msg_text, voice_summaries=()):
     """Return provider-facing history for a new user turn from a message list."""
     history = _drop_checkpointed_current_user_from_context(messages, msg_text)
-    history = _strip_stale_voice_summary_fences_from_context(history)
+    history = _strip_stale_voice_summary_fences_from_context(history, voice_summaries)
     if _is_casual_fresh_chat_message(msg_text) and _has_task_resume_compaction_marker(history):
         return []
     return history
@@ -12098,7 +12124,11 @@ def _context_messages_for_new_turn(session, msg_text):
     in context_messages. If the user starts a fresh casual greeting in that old
     session, do not feed that stale active-task summary back to the model.
     """
-    return _new_turn_context_from_messages(_session_context_messages(session), msg_text)
+    return _new_turn_context_from_messages(
+        _session_context_messages(session),
+        msg_text,
+        _voice_summary_speeches_for_session(session),
+    )
 
 
 def _stream_writeback_is_current(session, stream_id):
@@ -17059,6 +17089,7 @@ def _run_agent_streaming(
                 context_messages = _new_turn_context_from_messages(
                     reconciled_snapshot.messages,
                     msg_text,
+                    _voice_summary_speeches_for_session(s),
                 )
                 return (
                     _deduplicate_context_messages(context_messages),

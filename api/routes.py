@@ -18355,6 +18355,17 @@ def _handle_session_get(handler, parsed) -> bool:
         return j(handler, {"session": public_session_projection(sess)})
 
 
+def _settings_voice_summary_capability():
+    """Return (chat_backend, voice_summary_supported), failing closed if unknown."""
+    try:
+        from api.gateway_chat import webui_chat_backend_mode
+
+        backend = webui_chat_backend_mode(get_config())
+        return backend, backend != "gateway"
+    except Exception:
+        return "unknown", False
+
+
 def handle_get(handler, parsed) -> bool:
     """Handle all GET routes. Returns True if handled, False for 404."""
     proxy_result = _handle_extension_sidecar_proxy(handler, parsed, "GET")
@@ -18924,17 +18935,12 @@ def handle_get(handler, parsed) -> bool:
         settings["persisted_speech_keys"] = persisted_speech_settings_keys()
         # Expose the selected browser chat backend so the UI can disable
         # features the Gateway transport does not implement instead of
-        # accepting a setting that would be silently ignored.
-        try:
-            from api.gateway_chat import webui_chat_backend_mode
-
-            settings["webui_chat_backend"] = webui_chat_backend_mode(get_config())
-            settings["voice_mode_summary_supported"] = (
-                settings["webui_chat_backend"] != "gateway"
-            )
-        except Exception:
-            settings["webui_chat_backend"] = "legacy"
-            settings["voice_mode_summary_supported"] = True
+        # accepting a setting that would be silently ignored. Unknown backend
+        # state is never allowed to advertise features it cannot guarantee.
+        (
+            settings["webui_chat_backend"],
+            settings["voice_mode_summary_supported"],
+        ) = _settings_voice_summary_capability()
         # Never expose the stored password hash to clients
         settings.pop("password_hash", None)
         settings.setdefault("max_tokens", None)
