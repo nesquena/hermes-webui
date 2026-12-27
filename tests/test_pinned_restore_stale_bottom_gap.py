@@ -1,40 +1,23 @@
-"""Regression test: pinned snapshot restore must target the POST-rebuild tail.
+"""Regression tests for the hybrid pinned snapshot restore contract.
 
-Live activity-scene rebuilds (`renderLiveAnchorActivityScene`, both compact and
-transparent paths) run this sequence on every streamed scene update while a
-turn is active:
+Live activity-scene rebuilds (`renderLiveAnchorActivityScene`, compact and
+transparent paths) capture a snapshot before rebuilding rows and restore it
+afterward. The historical single `maxTop - snapshot.bottom` restore was stale
+when content grew: it could land short of the tail and race the follow writer,
+producing the September 6 up-then-snap bounce.
 
-  1. `scrollSnapshot=_captureMessageScrollSnapshot()` — measures `bottom`
-     (scrollHeight - scrollTop - clientHeight) BEFORE the rebuild.
-  2. Rebuild the worklog/anchor rows (content grows).
-  3. `_restoreMessageScrollSnapshotSameFrame(scrollSnapshot)` →
-     `_restorePinnedMessageScrollSnapshot` restores the PINNED reader to
-     `maxTop - snapshot.bottom` — the PRE-rebuild bottom gap.
-  4. `scrollIfPinned()` → `_setMessageScrollToBottom()` snaps to the true
-     post-rebuild bottom.
+The current contract has two paths. Cold restores target the monotonic
+`effMaxTop` tail floor exactly. Mid-stream restores preserve smooth GREW motion
+when a chase is active, while clamped/shrink and large-expansion cases restore
+a tail-relative position. The tail floor is `max(live tail, snapshot tail,
+remembered floor)`, so collapsed virtualized measurements cannot teleport a
+reader to the top. Reader input and explicit unpin intent outrank an older
+snapshot. These tests cover both paths; they do not describe every pinned
+restore as one unconditional snap to `maxTop`.
 
-Step 3's target is stale: content grew during the rebuild, so it lands the
-viewport short of the tail by exactly the growth delta. When the browser
-paints between steps 3 and 4 (they are separate scrollTop writes ~1-3ms apart,
-so paint interleaving is common under streaming load), the reader SEES the
-viewport jump up then snap back down — the mid-stream bump/bounce reported
-Sep 6 2026 (CDP probe: paired `_restorePinnedMessageScrollSnapshot` +
-`_setMessageScrollToBottom` writes on every ~300ms scene rebuild, with the
-restore landing up to ~40px above the final tail).
-
-Fix contract: a pinned reader's restore target is the post-rebuild tail —
-`effMaxTop`, the monotonic tail floor `max(live tail, snapshot tail, remembered
-floor)` — so a stale `bottom` can never push the target short or negative, and a
-collapsed post-rebuild scrollHeight read can never teleport the reader to the
-top. This makes the restore idempotent with the follow writer instead of racing
-it.
-The tail-relative contract is preserved: never an absolute `snapshot.top`
-restore, never above the old tail for an unpinned reader (unpinned snapshots
-are still refused here).
-
-Executed node-VM tests (behavioral) + source guards on all three pinned
-restore sites (`_restorePinnedMessageScrollSnapshot`,
-`_restoreMessageScrollSnapshot`, `_restoreMessageScrollSnapshotSameFrame`).
+Executed node-VM tests (behavioral) + source guards on the pinned restore sites
+(`_restorePinnedMessageScrollSnapshot`, `_restoreMessageScrollSnapshot`, and
+`_restoreMessageScrollSnapshotSameFrame`).
 """
 import json
 import pathlib
@@ -132,9 +115,9 @@ def _run_pinned_restore_streaming(snapshot_bottom, snapshot_scroll_height, live_
 @_node_tests
 def test_grew_branch_preserves_prevtop_for_chase_glide():
     """Mid-stream GREW (content grew, reader not clamped, preBottom=80
-    within the 120px window): the restore must preserve prevTop
-    (snapshot.top) and let the chase glide — snapping to effMaxTop
-    covers the 60-110px gap in one write, defeating the smooth glide."""
+    within the 120px window): with an active chase, restore must preserve the
+    live position (prevTop in this harness) and let the chase glide — snapping
+    to effMaxTop covers the 60-110px gap in one write, defeating the smooth glide."""
     # Flush reader: prevTop = snapMaxTop(9410) - preBottom(80) = 9330.
     # effMaxTop = max(live 10560-1040=9520, snap 10450-1040=9410) = 9520.
     # Growth (9520-9410=110px) is within the 200px expansion guard → GREW.
@@ -195,13 +178,12 @@ def test_unpinned_snapshot_still_refused():
     assert m["writes"] == []
 
 
-# ── Source guards: every pinned restore site targets the post-rebuild tail ──
+# ── Source guards: pinned delegation and tail-floor safeguards ──
 
 def test_all_pinned_restore_sites_target_post_rebuild_tail():
-    """Every pinned tail-relative restore must target maxTop (the post-rebuild
-    tail), and the regular restore path must keep delegating pinned snapshots
-    to the pinned helper (single formula owner) — otherwise one rebuild path
-    reintroduces the stale-gap bounce."""
+    """Pinned snapshots must keep delegating to the pinned helper, and the
+    helper must retain its effMaxTop cold-path guard. The mid-stream GREW path
+    intentionally preserves the live position instead of snapping to the tail."""
     for fn in ("_restorePinnedMessageScrollSnapshot",
                "_restoreMessageScrollSnapshotSameFrame"):
         body = _extract_fn(UI_JS, fn)

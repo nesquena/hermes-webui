@@ -85,10 +85,30 @@ The contract that closes that race:
    abandons the stale snapshot instead of writing it — real input outranks the
    captured tail position.
 
-The companion recovery rule: while pinned, a rebuild restore targets the
-POST-rebuild tail exactly (the pre-rebuild gap is stale once content grew), so
-the restore is idempotent with the follow writer instead of racing it across
-paint frames.
+The surrounding restore path first rejects snapshots whose input generation is
+stale. The pinned restore helper then has an explicit hybrid contract:
+
+1. **Reader intent wins.** An explicit unpin or a recent upward reader scroll
+   preserves the current position and leaves the reader unpinned; an older
+   pinned snapshot must not overwrite that intent.
+2. **Establish a safe tail floor.** `effMaxTop` is the maximum of the
+   post-rebuild `maxTop`, the snapshot's recorded tail, and the session-scoped
+   remembered tail floor. This prevents a collapsed virtualized `scrollHeight`
+   read from teleporting the reader to the top or oscillating with layout
+   measurement.
+3. **MID-STREAM** (an active chase or a live turn): preserve smooth motion for
+   the normal GREW case. With an active chase, retain the live position; without
+   one, retain the captured `top`, bounded by `effMaxTop`, and let the chase
+   glide. Do not snap every rebuild to `effMaxTop`, which defeats the glide.
+   For a CLAMPED/SHRINK or large render-window expansion, restore a
+   tail-relative position instead: near-tail readers (`preBottom <= 120`) go to
+   `effMaxTop`, while readers farther behind use `effMaxTop - preBottom`.
+4. **COLD** (no active chase and no live turn): target `effMaxTop` exactly via
+   `_smoothFollowBottom`, with the `scrollTop` fallback. This avoids restoring
+   a stale pre-rebuild bottom gap and the completion bounce.
+5. **Post-layout correction:** `_reapplyBottomRelativeScrollAfterLayout`
+   corrects only a reader still more than 200px below the bottom-relative
+   target. It must not pull an already-gliding reader upward.
 
 ## Why the transcript scroller suppresses elastic overscroll
 
