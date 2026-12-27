@@ -28734,7 +28734,9 @@ def _handle_live_models(handler, parsed):
                             headers={"Authorization": f"Bearer {_api_key}"},
                         )
                         
-                        with urllib.request.urlopen(_req, timeout=CUSTOM_MODELS_ENDPOINT_TIMEOUT_SECONDS) as _resp:
+                        from api.config import _urlopen_no_redirect
+
+                        with _urlopen_no_redirect(_req, timeout=CUSTOM_MODELS_ENDPOINT_TIMEOUT_SECONDS) as _resp:
                             _body = json.loads(_resp.read())
                         
                         # Parse response: {"data": [{"id": "model1", ...}, ...]}
@@ -28819,11 +28821,13 @@ def _handle_live_models(handler, parsed):
                             if _active_provider == provider:
                                 _key = _model_cfg.get("api_key")
                     if _key:
+                        from api.config import _urlopen_no_redirect
+
                         _req = urllib.request.Request(
                             f"{_ep}/models",
                             headers={"Authorization": f"Bearer {_key}"},
                         )
-                        with urllib.request.urlopen(_req, timeout=8) as _resp:
+                        with _urlopen_no_redirect(_req, timeout=8) as _resp:
                             _body = json.loads(_resp.read())
                         ids = [m.get("id", "") for m in _body.get("data", []) if m.get("id")]
                         logger.debug("Live-fetched %d models from %s /v1/models", len(ids), provider)
