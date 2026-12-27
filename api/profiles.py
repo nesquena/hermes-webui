@@ -1496,7 +1496,16 @@ def get_profile_runtime_env(home: Path) -> dict[str, str]:
     return env
 
 
-def _profile_config_terminal_env(home: Path, dotenv: dict[str, str]) -> dict[str, str]:
+def _agent_terminal_env_mappings() -> dict[str, str]:
+    """Every ``terminal:`` setting the installed Agent reads, not only those WebUI mirrors."""
+    try:
+        from hermes_cli.terminal_env import TERMINAL_CONFIG_ENV_MAP
+    except Exception:
+        return _TERMINAL_ENV_MAPPINGS
+    return {**_TERMINAL_ENV_MAPPINGS, **TERMINAL_CONFIG_ENV_MAP}
+
+
+def _profile_config_terminal_env(home: Path, dotenv: dict[str, str], mappings=_TERMINAL_ENV_MAPPINGS) -> dict[str, str]:
     """``TERMINAL_*`` values from the profile's config.yaml alone."""
     env: dict[str, str] = {}
 
@@ -1512,110 +1521,93 @@ def _profile_config_terminal_env(home: Path, dotenv: dict[str, str]) -> dict[str
         cfg = {}
     terminal_cfg = cfg.get('terminal', {})
     if isinstance(terminal_cfg, dict):
-        for key, env_key in _TERMINAL_ENV_MAPPINGS.items():
+        for key, env_key in mappings.items():
             value = terminal_cfg.get(key)
             if value is not None and not _has_env_ref(value):
                 env[env_key] = _stringify_env_value(value)
     return env
 
 
-def _agent_dotenv_values(home: Path) -> dict[str, str]:
-    """The profile's ``.env`` and then the administrator's, as the Agent loads them during a turn.
+def _agent_dotenv_layers(home: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """The profile's ``.env`` and the administrator's, as the Agent resolves them.
 
-    Its reader handles ``export``, comments and ``${VAR}``, which _read_profile_dotenv leaves as is.
+    A ``${VAR}`` reference resolves from the files, then from the launcher's environment. Live
+    ``os.environ`` is not used: while another chat runs it holds that chat's values.
     """
-    from dotenv import dotenv_values
-    from hermes_cli.managed_scope import get_managed_dir
+    try:
+        from hermes_cli.env_loader import resolve_home_dotenv_layers
+    except ImportError:
+        return _read_profile_dotenv(home), {}
+    return resolve_home_dotenv_layers(home, lookup_env=operator_env())
 
-    managed = get_managed_dir()
-    values: dict[str, str] = {}
-    for path in (home / '.env', managed and Path(managed) / '.env'):
-        if path and path.exists():
-            values.update((k, v) for k, v in dotenv_values(path).items() if v)
-    return values
+
+def _agent_source_values(home: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """What the configured secret sources supplied at startup: the values that fill gaps in the
+    ``.env``, then those a source sets over it. Nothing is fetched here."""
+    try:
+        from hermes_cli import env_loader
+
+        values = env_loader.get_secret_source_values(home)
+        # An older Agent doesn't say which ones win; a source only supplies what it applied.
+        record = getattr(env_loader, 'get_secret_source_record', None)
+        over = record(home)[1] if record else frozenset(values)
+    except Exception:
+        return {}, {}
+    return {k: v for k, v in values.items() if k not in over}, {k: v for k, v in values.items() if k in over}
 
 
 def turn_terminal_env(home: Path, server: dict[str, str], built: dict[str, str]) -> dict[str, str]:
     """The ``TERMINAL_*`` values a chat of the profile at *home* gets when it runs alone.
 
     *server* holds the server's own values, *built* the Agent's policy for the profile.
-    The default profile's config.yaml wins over its ``.env`` (the Agent reapplies it
-    during the turn). In a named profile ``.env`` wins, as the Agent reads it.
+    For the profile the server runs as, config.yaml wins over ``.env`` and the administrator's
+    config.yaml over both (the Agent reapplies them during the turn). In any other profile
+    ``.env`` wins, as the Agent reads it.
     """
     home = Path(home).expanduser()
-    dotenv = _read_profile_dotenv(home)
-    config = _profile_config_terminal_env(home, dotenv)
-    if _is_root_profile_home(home):
-        # A setting whose ${VAR} reference is unresolved keeps the server's value.
-        # The administrator's terminal settings come last, as the Agent merges
-        # them over the default profile's config.yaml.
-        layers = (server, {k: v for k, v in built.items() if '${' not in v}, config, _managed_terminal_env())
+    # The Agent's policy carries the settings only the Agent knows (docker_network, ...).
+    # A setting whose ${VAR} reference is unresolved keeps the server's value.
+    built = {k: v for k, v in built.items() if '${' not in v}
+    if home.resolve() == _server_profile_home().resolve():
+        # The Agent's policy already holds these, merged key by key.
+        layers = (server, built)
     else:
-        layers = (server, config, dotenv, _agent_dotenv_values(home))
+        dotenv = _read_profile_dotenv(home)
+        config = _profile_config_terminal_env(home, dotenv)
+        layers = (server, built, config, {k: v for k, v in dotenv.items() if '${' not in v}, *_agent_dotenv_layers(home))
     values: dict[str, str] = {}
     for layer in layers:
         values.update((k, str(v)) for k, v in layer.items() if k.startswith('TERMINAL_') and v)
     return values
 
 
-def _managed_terminal_env() -> dict[str, str]:
-    """``TERMINAL_*`` values from the administrator's managed config.yaml ``terminal:`` section.
+def _server_profile_home() -> Path:
+    """The home of the profile the server runs as: the startup one, or the last process-wide switch.
 
-    Empty when the Agent has no managed scope or the file is absent or unreadable (the
-    Agent's reader fails open the same way). A value that is a ``${VAR}`` reference is
-    left out, like an unresolved reference in the profile's own config.yaml.
+    Not get_active_hermes_home(), which on a request thread names the request's profile.
     """
-    from api.config import _has_env_ref
-
-    try:
-        from hermes_cli.managed_scope import load_managed_config
-
-        terminal_cfg = (load_managed_config() or {}).get('terminal')
-    except Exception:
-        return {}
-    env: dict[str, str] = {}
-    if isinstance(terminal_cfg, dict):
-        for key, env_key in _TERMINAL_ENV_MAPPINGS.items():
-            value = terminal_cfg.get(key)
-            if value is not None and not _has_env_ref(value):
-                env[env_key] = _stringify_env_value(value)
-    return env
+    if _is_isolated_profile_mode():
+        return Path(_INITIAL_HERMES_HOME).expanduser()
+    return Path(_resolve_profile_home_for_name(_active_profile)).expanduser()
 
 
 def server_terminal_env() -> dict[str, str]:
     """The server's own ``TERMINAL_*`` values: what a chat starts from before its profile's settings.
 
-    The launcher's values (:func:`operator_env`), then the ``.env`` and then the config.yaml
-    ``terminal:`` settings of the profile the server runs as (the one ``switch_profile`` last
-    made process-wide), read from its files now. That is the order the server's environment
-    gets them at startup: the profile's ``.env`` is loaded, then the Agent's import writes the
-    config.yaml settings over it. Live ``os.environ`` is not read: while another chat runs it
-    holds that chat's values.
+    In the order the server's environment gets them at startup: the launcher's values
+    (:func:`operator_env`); the ``.env`` of the profile the server runs as, with its secret sources;
+    the administrator's ``.env``; then that profile's config.yaml ``terminal:`` settings. The
+    Agent's policy adds the administrator's. The files are read now. Live ``os.environ`` is not
+    read: while another chat runs it holds that chat's values.
     """
-    home = Path(get_active_hermes_home()).expanduser()
-    dotenv = _read_profile_dotenv(home)
-    values = {k: v for k, v in operator_env().items() if k.startswith('TERMINAL_') and v}
-    for layer in (_server_dotenv_values(home, dotenv), _profile_config_terminal_env(home, dotenv)):
+    home = _server_profile_home()
+    own, managed = _agent_dotenv_layers(home)
+    source_fill, source_over = _agent_source_values(home)
+    config = _profile_config_terminal_env(home, _read_profile_dotenv(home), _agent_terminal_env_mappings())
+    values: dict[str, str] = {}
+    for layer in (operator_env(), source_fill, own, source_over, managed, config):
         values.update((k, v) for k, v in layer.items() if k.startswith('TERMINAL_') and v)
     return values
-
-
-def _server_dotenv_values(home: Path, raw: dict[str, str]) -> dict[str, str]:
-    """The server profile's ``.env`` as the Agent reads it (``export``, comments, quotes).
-
-    A default-profile chat's Agent rereads that file this way during the turn, so a raw
-    value with a trailing comment must not reach it first. *raw* is the fallback when
-    python-dotenv is unavailable.
-    """
-    try:
-        from dotenv import dotenv_values
-    except ImportError:
-        return raw
-    path = home / '.env'
-    if not path.exists():
-        return {}
-    # No ${VAR} interpolation: it would read live os.environ, which holds another chat's values.
-    return {k: v for k, v in dotenv_values(path, interpolate=False).items() if v}
 
 
 def _read_profile_dotenv(home: Path) -> dict[str, str]:
