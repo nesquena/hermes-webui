@@ -1200,8 +1200,8 @@ class TestFrontendWiring:
         idx = self.msgs.find("addEventListener('pending_steer_leftover'")
         assert idx >= 0, "messages.js must add a listener for pending_steer_leftover"
         block = self.msgs[idx:idx + 1300]
-        assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId})" in block, (
-            "pending_steer_leftover handler must restore the steer into the prompt box, respecting the tombstone"
+        assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true})" in block, (
+            "pending_steer_leftover handler must restore an explicitly pending steer, respecting the tombstone"
         )
         assert "queueSessionMessage" not in block, (
             "leftover steers must NOT auto-queue as next-turn messages"

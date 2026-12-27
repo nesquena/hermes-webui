@@ -738,7 +738,7 @@ def test_leftover_per_steer_and_pending_restore():
     # Frontend restores each leftover into the pending box.
     leftover_idx = msgs.index("source.addEventListener('pending_steer_leftover'")
     handler = msgs[leftover_idx:leftover_idx + 1500]
-    assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId})" in handler, \
+    assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true})" in handler, \
         "leftover handler must restore the steer into the pending box"
 
 
@@ -910,7 +910,7 @@ def test_processing_log_is_steer_test_only_and_not_at_tail():
         "block must be inserted before the last child so the tail stays on permanent content"
 
 
-def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line():
+def test_settle_gap_restore_and_drain_promotion_and_immediate_steer_line():
     from pathlib import Path
     msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
     done = msgs[msgs.index("source.addEventListener('done'"):]
@@ -993,11 +993,11 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
         "accepted steer must clear the live input"
     assert "Joe's steer bug #1 (queued path)" in cmds, \
         "queued steer must also clear the live input"
-    # Joe's steer bug #2: done handler must re-render the pending box
-    # AFTER marking entries permanent.
-    done_idx=msgs.find("if(typeof _steerPendingList==='function'){")
+    # Joe's pending bug: done re-renders the pending box after actual drain
+    # promotions, but never marks still-pending entries permanent.
+    done_idx=msgs.find("if(typeof _steerPendingList==='function'&&Array.isArray(window._steerPending)){")
     assert done_idx>=0 and msgs.find("_renderPendingSteerArea", done_idx)>=0, \
-        "done must re-render the pending box after marking permanent (steer bug #2)"
+        "done must re-render the pending box after actual drain promotions"
     assert "textLen:(typeof assistantText==='string'?assistantText.length:0)" in msgs, \
         "steer boundary must record assistantText length at promotion (issue #9520)"
     assert "if(boxes[k].segCount===0){" in msgs, \
@@ -1005,9 +1005,11 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
     css = (Path(__file__).resolve().parent.parent / "static" / "style.css").read_text(encoding="utf-8")
     assert ".messages{flex:1;overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;min-height:0;position:relative;z-index:0;-webkit-overflow-scrolling:touch;touch-action:pan-y;overscroll-behavior-y:none;overflow-anchor:none;}" in css, \
         "message pane must disable browser overflow anchoring (it re-anchors scrollTop on late layout)"
-    # Bug 2: settle must promote ALL pending entries unconditionally.
-    assert "_steerPendingList().forEach(s=>{ if(s && s.sessionId===activeSid) s.permanent=true; })" in done, \
-        "settle must promote every pending steer for this session"
+    # Settle must not blanket-promote every pending steer.
+    assert "_steerPendingList().forEach(s=>{ if(s && s.sessionId===activeSid) s.permanent=true; })" not in done, \
+        "done must not promote unprocessed pending steers"
+    assert "window._steerPending=_steerPendingList().filter(s=>!s.permanent);" in done, \
+        "settle may drop only entries already promoted by the drain path"
     # Bug 3: one Processing Steer line immediately on promotion.
     sp = msgs[msgs.index("const _startSteerProcessing"):]
     assert "Emit ONE line immediately on promotion" in sp and "_steerTick();" in sp, \
@@ -1088,7 +1090,7 @@ def test_settle_completion_drains_cancel_restores():
     # Frontend: leftover = prompt box restore only, never auto-queue.
     leftover = msgs[msgs.index("source.addEventListener('pending_steer_leftover'"):]
     leftover = leftover[:leftover.index("source.addEventListener('steer_delivered'")]
-    assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId})" in leftover, \
+    assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true})" in leftover, \
         "cancel leftovers must restore into the prompt box"
     assert "queueSessionMessage" not in leftover, \
         "cancel leftovers must not auto-queue as next-turn messages"

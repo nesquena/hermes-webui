@@ -33,20 +33,20 @@ const visible=()=>recoveryShown&&!recovery.removed;
     subprocess.run(['node', '-e', helpers + fn + pred + harness + scenario], check=True, timeout=15)
 
 
-def test_leftover_before_uncertain_response_is_not_restored():
+def test_leftover_before_uncertain_response_returns_to_composer():
     _run(r'''(async()=>{
 const p=_trySteer('guidance',true);
 await new Promise(r=>setImmediate(r));
 assert.equal(_steerReconcileLeftover('s','guidance'),true);
 releaseApi();
-assert.equal(await p,true);
-assert.equal(inp.value,'');assert.equal(visible(),false);
-assert.deepEqual(cleared,['guidance']);
+assert.equal(await p,false);
+assert.equal(inp.value,'guidance');assert.equal(visible(),false);
+assert.deepEqual(cleared,[]);
 })().catch(e=>{console.error(e);process.exit(1)});''')
 
 
 @pytest.mark.parametrize('edited', [False, True])
-def test_uncertain_response_before_leftover_undoes_restore(edited):
+def test_uncertain_response_before_leftover_keeps_composer_text(edited):
     _run(r'''(async()=>{
 const p=_trySteer('guidance',true);releaseApi();
 assert.equal(await p,false);
@@ -55,7 +55,7 @@ if(%s) inp.value='newer draft';
 assert.equal(_steerReconcileLeftover('s','guidance'),true);
 assert.equal(visible(),false);
 assert.equal(inp.value,%s);
-})().catch(e=>{console.error(e);process.exit(1)});''' % ('true' if edited else 'false', "'newer draft'" if edited else "''"))
+})().catch(e=>{console.error(e);process.exit(1)});''' % ('true' if edited else 'false', "'newer draft'" if edited else "'guidance'"))
 
 
 def test_unrelated_leftover_keeps_uncertain_restore():
@@ -80,6 +80,6 @@ def test_joined_multi_steer_leftover_reconciles_each_steer():
 const p=_trySteer('guidance',true);releaseApi();
 assert.equal(await p,false);
 assert.equal(_steerReconcileLeftover('s','first\nguidance'),true);
-assert.equal(inp.value,'');assert.equal(visible(),false);
+assert.equal(inp.value,'guidance');assert.equal(visible(),false);
 assert.equal(_steerLeftoverContains('first\nguidance','guid'),false);
 })().catch(e=>{console.error(e);process.exit(1)});''')

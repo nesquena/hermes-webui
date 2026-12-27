@@ -7984,26 +7984,17 @@ function _snapToTailIfPinned(snapshot){
           // collapsing a tall worklog above an unpinned reader moves their answer
           // before the snapshot is taken. Capturing before the first render retains
           // the position the reader was viewing.
-          // Promote drain-flagged steers BEFORE the settle render so their
-          // persisted rows render visible (not hidden by the isPending
-          // guard) and the inline boxes are not wiped without a restore.
-          // The backend settle drains every pending steer, so promote ALL
-          // remaining pending entries unconditionally — the drain-flag gate
-          // can miss one whose emission raced the done event, and a
-          // non-permanent entry hides its stream row at settle.
+          // Promote only actual drain-flagged steers BEFORE the settle render.
+          // `done` is not proof of processing: never mark every pending entry
+          // permanent. Leftovers restored by pending_steer_leftover remain
+          // editable and deletable in the composer.
           if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator(); }catch(_){} }
-          try{
-            if(typeof _steerPendingList==='function'){
-              _steerPendingList().forEach(s=>{ if(s && s.sessionId===activeSid) s.permanent=true; });
-              // Drop promoted entries so they do not pile up across turns.
-              if(Array.isArray(window._steerPending)) window._steerPending=_steerPendingList().filter(s=>!s.permanent);
-              // Re-render the pending box AFTER marking permanent — the
-              // _reappendSteerIndicator() render above ran before the
-              // marking, so the box still showed the entry as pending
-              // after the prompt ended (Joe's steer bug #2).
-              if(typeof _renderPendingSteerArea==='function'){ try{ _renderPendingSteerArea(); }catch(_){} }
-            }
-          }catch(_){}
+          // Drop only entries already promoted by the drain path. Still-pending
+          // entries must stay in the pending list rather than being discarded.
+          if(typeof _steerPendingList==='function'&&Array.isArray(window._steerPending)){
+            window._steerPending=_steerPendingList().filter(s=>!s.permanent);
+            if(typeof _renderPendingSteerArea==='function'){ try{ _renderPendingSteerArea(); }catch(_){} }
+          }
           // _doneLiveScrollSnapshot was captured BEFORE the inline-box
           // removal above (retained through this settled render).
           syncTopbar();renderMessages({preserveScroll:true});
@@ -8111,9 +8102,8 @@ function _snapToTailIfPinned(snapshot){
     });
 
     source.addEventListener('pending_steer_leftover',e=>{
-      // Cancel only: a pending steer at cancel time goes back into the
-      // prompt box (editable) — never auto-queued as a next-turn message,
-      // so the user decides: erase it, or hit Enter to keep it.
+      // Terminal leftover: restore as editable pending input on completion,
+      // cancellation, or error. Never auto-queue or auto-resend it.
       try{
         const d=JSON.parse(e.data||'{}');
         const sid=d.session_id||activeSid;
@@ -8125,7 +8115,7 @@ function _snapToTailIfPinned(snapshot){
           // not resurrect on Stop — fromAcceptance keeps the tombstone check.
           // Pass the payload's own session/stream so the entry lands in the
           // originating chat, not the visible one.
-          if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId});
+          if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true});
         }catch(_){}
         if(typeof _steerReconcileLeftover==='function') _steerReconcileLeftover(sid,txt);
       }catch(_){}

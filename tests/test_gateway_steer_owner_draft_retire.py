@@ -87,7 +87,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 S.session={session_id:'A',active_stream_id:'runA',messages:[]};S.activeStreamId='runA';S.busy=true;
 function submitSteer(){inp.value='';return _trySteer('guidance',false);}
 function finalChecks(){
-  assert.deepEqual(queues.A,['guidance'],'exactly one delivery queued');
+  assert.deepEqual(queues.A||[],[],'leftovers stay pending; never auto-queue them');
   assert.equal(_steerUncertainBySid.size,0,'settled record removed');
 }
 '''.replace('LEFTOVER_FN', leftover)
@@ -96,7 +96,7 @@ function finalChecks(){
                    check=True, timeout=20)
 
 
-def test_new_chat_before_uncertain_reply_does_not_leave_restorable_guidance():
+def test_new_chat_before_uncertain_reply_preserves_restorable_guidance():
     _run(r'''
 const p=submitSteer();await tick();
 await newSession();assert.equal(S.session.session_id,'B1');
@@ -104,9 +104,9 @@ inp.value='b draft';
 releaseSteer();assert.equal(await p,false);
 assert.equal(drafts.A.text,'guidance','offscreen owner draft persisted');
 emitLeftover('guidance');await tick();await tick();
-assert.equal(drafts.A.text,'','offscreen owner draft retired');
+assert.equal(drafts.A.text,'guidance','offscreen owner draft preserved');
 assert.equal(inp.value,'b draft','B composer untouched');
-await returnToA();assert.equal(inp.value,'','no restored guidance on return to A');
+await returnToA();assert.equal(inp.value,'guidance','guidance restored on return to A');
 finalChecks();
 ''')
 
@@ -119,8 +119,8 @@ _saveComposerDraft('A',inp.value,[]);await sleep(450);
 assert.equal(drafts.A.text,'guidance');
 await newSession();inp.value='b draft';_saveComposerDraft(S.session.session_id,inp.value,[]);await sleep(450);
 emitLeftover('guidance');await tick();await tick();
-assert.equal(drafts.A.text,'');assert.equal(drafts.B1.text,'b draft');assert.equal(inp.value,'b draft');
-await returnToA();assert.equal(inp.value,'');
+assert.equal(drafts.A.text,'guidance');assert.equal(drafts.B1.text,'b draft');assert.equal(inp.value,'b draft');
+await returnToA();assert.equal(inp.value,'guidance');
 finalChecks();
 ''')
 
@@ -130,20 +130,20 @@ def test_leftover_before_reply_keeps_newer_durable_draft():
 const p=submitSteer();await tick();
 inp.value='newer';_saveComposerDraft('A',inp.value,[]);await sleep(450);
 emitLeftover('guidance');
-releaseSteer();assert.equal(await p,true);await tick();await tick();
+releaseSteer();assert.equal(await p,false);await tick();await tick();
 assert.equal(inp.value,'newer');assert.equal(drafts.A.text,'newer','newer saved draft preserved');
 finalChecks();
 ''')
 
 
-def test_leftover_before_reply_without_newer_draft_clears_owner_draft():
+def test_leftover_before_reply_without_newer_draft_preserves_owner_draft():
     _run(r'''
 drafts.A={text:'guid',files:[]};  // debounced prefix saved before submit
 S.session.composer_draft={...drafts.A};
 const p=submitSteer();await tick();
 emitLeftover('guidance');
-releaseSteer();assert.equal(await p,true);await tick();await tick();
-assert.equal(inp.value,'');assert.equal(drafts.A.text,'');
+releaseSteer();assert.equal(await p,false);await tick();await tick();await sleep(450);
+assert.equal(inp.value,'guidance');assert.equal(drafts.A.text,'guidance');
 finalChecks();
 ''')
 
@@ -195,7 +195,7 @@ def test_draft_compare_and_clear_route():
     assert not r.get('mismatch') and r['draft']['text'] == ''
 
 
-def test_return_to_owner_during_delayed_compare_and_clear_does_not_restore():
+def test_return_to_owner_after_leftover_restores_guidance():
     _run(r'''
 const p=submitSteer();await tick();
 await newSession();releaseSteer();assert.equal(await p,false);
@@ -204,9 +204,9 @@ let releaseCas;casGate=new Promise(r=>releaseCas=r);
 emitLeftover('guidance');await tick();
 S.session={session_id:'A',active_stream_id:null,composer_draft:{...drafts.A}};
 _restoreComposerDraft(drafts.A,'A');
-assert.equal(inp.value,'','retiring draft not restored while compare-and-clear is pending');
+assert.equal(inp.value,'guidance','leftover draft remains restorable');
 releaseCas();await tick();await tick();await tick();
-assert.equal(drafts.A.text,'');assert.equal(inp.value,'');
+assert.equal(drafts.A.text,'guidance');assert.equal(inp.value,'guidance');
 assert.equal(_steerRetiringBySid.size,0);
 finalChecks();
 ''')
@@ -249,7 +249,7 @@ assert.equal(drafts.B9.text,'b draft');
 ATT = "const att={name:'a.txt',size:1,type:'text/plain'},newer={name:'new.txt',size:2,type:'text/plain'};"
 
 
-def test_attachment_only_retiring_draft_restores_empty_without_recursion():
+def test_attachment_only_leftover_preserves_owner_draft():
     _run(ATT + r'''
 S.pendingFiles=[att];
 const p=_trySteer('',false);await tick();
@@ -259,9 +259,9 @@ let releaseCas;casGate=new Promise(r=>releaseCas=r);
 emitLeftover('[files]');await tick();
 S.session={session_id:'A',active_stream_id:null,composer_draft:{...drafts.A}};inp.value='x';
 assert.doesNotThrow(()=>_restoreComposerDraft(drafts.A,'A'));
-assert.equal(inp.value,'','retiring attachment-only draft shown empty');
+assert.equal(inp.value,'','attachment-only text remains empty');
 releaseCas();await tick();await tick();await tick();
-assert.deepEqual(drafts.A,{text:'',files:[]});assert.equal(_steerRetiringBySid.size,0);
+assert.equal(drafts.A.text,'');assert.equal(drafts.A.files.length,1,'attachment draft preserved');assert.equal(_steerRetiringBySid.size,0);
 ''')
 
 
@@ -286,13 +286,13 @@ _restoreComposerDraft(drafts.A,'A');assert.equal(inp.value,'guidance','still res
 ''')
 
 
-def test_same_text_retyped_on_owner_after_retire_starts_survives():
+def test_same_text_retyped_after_leftover_survives():
     _run(r'''
 const p=submitSteer();releaseSteer();assert.equal(await p,false);
 assert.equal(inp.value,'guidance');
 let releaseCas;casGate=new Promise(r=>releaseCas=r);
 emitLeftover('guidance');await tick();
-assert.equal(inp.value,'','owned visible draft retired');
+assert.equal(inp.value,'guidance','owned visible draft preserved');
 inp.value='guidance';_saveComposerDraft('A',inp.value,[]);   // user deliberately re-types it
 _restoreComposerDraft({text:'guidance',files:[]},'A');
 assert.equal(inp.value,'guidance','re-typed draft is newer, not retiring');
@@ -302,16 +302,15 @@ await sleep(450);assert.equal(drafts.A.text,'guidance','re-typed debounced save 
 ''')
 
 
-def test_debounced_save_of_retired_text_does_not_write_it_back():
+def test_debounced_save_of_restored_text_is_preserved():
     _run(r'''
 const p=submitSteer();releaseSteer();assert.equal(await p,false);
 assert.equal(inp.value,'guidance');
 _saveComposerDraft('A',inp.value,[]);   // debounced save of the restored text, not yet sent
 emitLeftover('guidance');await tick();await tick();await tick();
-assert.equal(drafts.A&&drafts.A.text||'','');
 await sleep(450);
-assert.equal(drafts.A&&drafts.A.text||'','','pending save did not resurrect retired guidance');
-await returnToA();assert.equal(inp.value,'');
+assert.equal(drafts.A&&drafts.A.text||'','guidance','pending save preserves restored guidance');
+await returnToA();assert.equal(inp.value,'guidance');
 ''')
 
 
@@ -336,7 +335,7 @@ emitLeftover('alpha\nbeta');await tick();await tick();
 assert.equal(inp.value,'alpha\nbeta','separate accepted steers are not proof for the uncertain one');
 // Positive control: the uncertain steer joined after the accepted ones still reconciles.
 emitLeftover('alpha\nbeta\nalpha\nbeta');await tick();await tick();
-assert.equal(inp.value,'');assert.equal(_steerUncertainBySid.size,0);
+assert.equal(inp.value,'alpha\nbeta','proven leftover remains editable');assert.equal(_steerUncertainBySid.size,0);
 ''')
 
 
@@ -363,7 +362,7 @@ assert.equal(inp.value,'a\nb');
 steerReplies.push({accepted:true,fallback:null,stream_id:'runA'});
 inp.value='a\nb';assert.equal(await _trySteer('a',false),true);
 emitLeftover('a\nb\na');await tick();await tick();await tick();
-assert.equal(inp.value,'','delivered uncertain steer retired');assert.equal(_steerUncertainBySid.size,0);
+assert.equal(inp.value,'a\nb','proven leftover remains editable');assert.equal(_steerUncertainBySid.size,0);
 """)
 
 
@@ -376,11 +375,12 @@ assert.equal(inp.value,'guidance');
 assert.equal(await _trySteer('second',false),false);
 assert.equal(inp.value,'guidance');assert.equal(_steerUncertainBySid.get('A').size,2);
 emitLeftover('guidance');await tick();await tick();await tick();
-assert.equal(inp.value,'','first steer recovery retired');
+assert.equal(inp.value,'guidance','first steer recovery preserved');
 assert.equal(_steerUncertainBySid.get('A').size,1,'second steer still tracked');
 emitLeftover('second');await tick();await tick();
 assert.equal(_steerUncertainBySid.size,0);
-assert.deepEqual(queues.A,['guidance','second']);
+assert.equal(inp.value,'guidance','newer visible draft remains untouched');
+assert.deepEqual(queues.A||[],[]);
 """)
 
 
@@ -413,7 +413,7 @@ assert.equal(inp.value,'accepted intro','unproven uncertain steer keeps its reco
 assert.equal(_steerUncertainBySid.get('A').size,1);
 // Positive control: the uncertain body joined after the accepted aggregate is proven.
 emitLeftover('accepted intro\nguidance\naccepted outro\naccepted intro');await tick();await tick();await tick();
-assert.equal(inp.value,'','joined uncertain steer retired');assert.equal(_steerUncertainBySid.size,0);
+assert.equal(inp.value,'accepted intro','proven leftover remains editable');assert.equal(_steerUncertainBySid.size,0);
 """)
 
 
@@ -425,8 +425,8 @@ const p=submitSteer();releaseSteer();assert.equal(await p,false);
 assert.equal(inp.value,'guidance');
 const big=Array(6000).fill('x').join('\n')+'\nguidance';
 emitLeftover(big);await tick();await tick();await tick();
-assert.equal(queues.A.length,1,'leftover queued once');assert.equal(queues.A[0],big);
-assert.equal(inp.value,'','recovery retired');assert.equal(_steerUncertainBySid.size,0,'record settled');
+assert.equal((queues.A||[]).length,0,'leftover is not auto-queued');
+assert.equal(inp.value,'guidance','recovery text preserved');assert.equal(_steerUncertainBySid.size,0,'record settled');
 """)
 
 
@@ -443,7 +443,7 @@ inp.value='';assert.equal(await _trySteer('guidance',false),false);
 assert.equal(steerCalls,1);assert.equal(steerOpts.retries,0);
 assert.equal(inp.value,'guidance');assert.equal(_steerUncertainBySid.get('A').size,1,'uncertain record kept');
 emitLeftover('guidance');await tick();await tick();await tick();
-assert.equal(inp.value,'','delivered steer retired');assert.equal(_steerUncertainBySid.size,0);
+assert.equal(inp.value,'guidance','lost-reply steer remains editable');assert.equal(_steerUncertainBySid.size,0);
 """)
 
 
@@ -464,22 +464,22 @@ assert.equal(_steerAcceptedBySid.has('A'),false,'late accept not recorded for th
 // Next run: an uncertain 'guidance' steer, then a leftover of just 'guidance'.
 inp.value='';const p=_trySteer('guidance',false);releaseSteer();assert.equal(await p,false);
 emitLeftover('guidance');await tick();await tick();await tick();
-assert.equal(inp.value,'','the new uncertain steer is proven, not the old accepted one');
+assert.equal(inp.value,'guidance','new uncertain steer remains editable, not the old accepted one');
 assert.equal(_steerUncertainBySid.size,0);
 """)
 
 
-def test_refresh_during_retire_with_pending_local_save_does_not_recurse():
+def test_refresh_during_leftover_preserves_pending_local_save():
     _run(r'''
 const p=submitSteer();releaseSteer();assert.equal(await p,false);
 assert.equal(inp.value,'guidance');
 _saveComposerDraft('A',inp.value,[]);   // pending debounced save keeps a local fallback
 let releaseCas;casGate=new Promise(r=>releaseCas=r);
 emitLeftover('guidance');await tick();
-assert.ok(_composerDraftLocalFallbackBySid.has('A'),'local fallback still held while clearing');
+assert.ok(_composerDraftLocalFallbackBySid.has('A'),'local fallback still held');
 inp.value='guidance';
 assert.doesNotThrow(()=>_restoreComposerDraft({text:'guidance',files:[]},'A'));
-assert.equal(inp.value,'','retiring local fallback shown empty');
-releaseCas();await tick();await tick();await tick();
-assert.equal(drafts.A&&drafts.A.text||'','');
+assert.equal(inp.value,'guidance','restored local fallback remains visible');
+releaseCas();await tick();await tick();await tick();await sleep(450);
+assert.equal(drafts.A&&drafts.A.text||'','guidance');
 ''')

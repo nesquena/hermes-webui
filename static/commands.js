@@ -2011,7 +2011,18 @@ function _showSteerIndicator(text,opts){
   // session, don't push again. Composite key: sessionId + text — a
   // same-text steer in another session is a different steer.
   const existing=_steerPendingList().find(s=>!s.permanent&&s.sessionId===sid&&String(s.text||'').trim().toLowerCase()===key);
-  if(existing) return;
+  if(existing){
+    if(opts&&opts.leftover){
+      // A terminal leftover is still pending input, even if an older drain flag
+      // or optimistic row exists. Never let that stale flag promote it.
+      existing.leftover=true;
+      existing.permanent=false;
+      const _k=(existing.sessionId||'')+'|'+String(existing.text||'').trim().toLowerCase();
+      if(window._steerDrainPromoted) window._steerDrainPromoted.delete(_k);
+      if(typeof _renderPendingSteerArea==='function') _renderPendingSteerArea();
+    }
+    return;
+  }
   // P1 fix (#4980771701): Store the owning session and stream with each entry.
   // Dual primary key sessionId:steerId — steerId is a simple per-session
   // integer starting at 1, so no global uniqueness is needed.
@@ -2028,6 +2039,7 @@ function _showSteerIndicator(text,opts){
     permanent:false,
     sessionId:(opts&&opts.sessionId)||_currentSessionId(),
     streamId:(opts&&opts.streamId)||_currentStreamId(),
+    leftover:!!(opts&&opts.leftover),
   };
   _steerPendingList().push(entry);
   if(typeof _setupSteerResponseWatch==='function') _setupSteerResponseWatch();
@@ -2239,6 +2251,16 @@ function _steerInlineBoxPresent(s){
 // yanked out of the composer without a stream row to land in.
 function _reappendSteerIndicator(){
   const pending=_steerPendingList();
+  // A leftover is pending input, not a committed stream row. Remove any stale
+  // drain flag before the processing/promotion logic looks at it.
+  if(window._steerDrainPromoted){
+    for(const s of pending){
+      if(s&&s.leftover){
+        const _k=(s.sessionId||'')+'|'+String(s.text||'').trim().toLowerCase();
+        window._steerDrainPromoted.delete(_k);
+      }
+    }
+  }
   const curSession=_currentSessionId();
   const segs=_steerSegCount();
   let promoted=false;
@@ -2256,6 +2278,7 @@ function _reappendSteerIndicator(){
   }
   pending.forEach(s=>{
     if(s.sessionId&&s.sessionId!==curSession) return;
+    if(s.leftover) return;
     // Joe (2026-12-22): pending removal must wait for DRAIN promotion, not
     // just a persisted-row match. The backend persists steers immediately,
     // so _steerIsRendered() matches while the steer is still pending — its
@@ -2310,6 +2333,13 @@ function _reappendSteerIndicator(){
       requestAnimationFrame(()=>{ if(typeof window.__reappendProcessingSteerLines==='function') window.__reappendProcessingSteerLines(); if(typeof window._renderProcessingLog==='function') window._renderProcessingLog(); });
     });
   }
+}
+
+function _steerDismissRecovery(sid) {
+  if (typeof _steerOwnerIsCurrent === 'function' && !_steerOwnerIsCurrent(sid)) return;
+  const inner = typeof document !== 'undefined' ? document.getElementById('msgInner') : null;
+  const old = inner && inner.querySelector('.steer-recovery');
+  if (old) old.remove();
 }
 
 function _showSteerRecovery(msg, explicitSteer, fallback) {
@@ -2626,18 +2656,27 @@ function _steerRetireOwnedDraft(sid, owned){
 }
 
 // Called by the pending_steer_leftover handler. A leftover matching an in-flight
-// or uncertain steer means it was delivered. Before the response: mark it so the
-// response settles. After the response: retire the restored draft and settle.
+// or uncertain steer means it was NOT processed. Keep its text/draft in the
+// composer and dismiss only the recovery chip, never the editable input.
 function _steerReconcileLeftover(sid, text){
   const entries=[...(_steerUncertainBySid.get(sid)||[])];
   const accepted=_steerAcceptedBySid.get(sid)||[];
   const proven=entries.filter(entry=>_steerLeftoverContains(text,entry.text,
     accepted.concat(entries.filter(o=>o!==entry).map(o=>o.text))));
   for(const entry of proven){
-    entry.delivered=true;
-    if(!entry.settled)continue;
+    // Leftover means unprocessed, not delivered. Keep the owned draft in the
+    // composer and never retire it merely because the transport record ends.
+    entry.leftover=true;
+    entry.delivered=false;
     _steerUncertainDrop(sid,entry);
-    _steerRetireOwnedDraft(sid,entry.owned);
+  }
+  if(proven.length){
+    if(typeof _steerDismissRecovery==='function') _steerDismissRecovery(sid);
+    else if(typeof document!=='undefined'&&typeof _steerOwnerIsCurrent==='function'&&_steerOwnerIsCurrent(sid)){
+      const bar=document.getElementById('msgInner');
+      const rec=bar&&bar.querySelector('.steer-recovery');
+      if(rec)rec.remove();
+    }
   }
   return proven.length>0;
 }
@@ -2747,7 +2786,7 @@ async function _trySteer(msg, explicitSteer){
     showToast(t('cmd_steer_no_msg'));
     return false;
   }
-  const inflight={text:steerText,delivered:false,settled:false,ended:false,owned:null,rev:_steerDraftRevision(ownerSid)};
+  const inflight={text:steerText,delivered:false,leftover:false,settled:false,ended:false,owned:null,rev:_steerDraftRevision(ownerSid)};
   if(!_steerUncertainBySid.has(ownerSid))_steerUncertainBySid.set(ownerSid,new Set());
   _steerUncertainBySid.get(ownerSid).add(inflight);
   try{
@@ -2764,9 +2803,9 @@ async function _trySteer(msg, explicitSteer){
     // steer: keep it as an uncertain record so a later leftover can settle it.
     result={accepted:false, fallback:'network_error', uncertain:!(e&&e.status)};
   }
-  const uncertain=!!(result&&(result.fallback==='gateway_steer_uncertain'||result.uncertain===true));
+  const uncertain=!!inflight.leftover||!!(result&&(result.fallback==='gateway_steer_uncertain'||result.uncertain===true));
   if(!uncertain)_steerUncertainDrop(ownerSid,inflight);
-  if(uncertain&&inflight.delivered){
+  if(uncertain&&inflight.delivered&&!inflight.leftover){
     // The Gateway already handed this text back as a queued leftover: it was
     // delivered. Nothing was restored; clear the saved draft only if it is still
     // the submitted text, so a draft typed during the await survives.
@@ -2781,7 +2820,7 @@ async function _trySteer(msg, explicitSteer){
     }
     return true;
   }
-  if(result&&result.accepted){
+  if(result&&result.accepted&&!inflight.leftover){
     // The captured files+text were delivered to ownerSid — clear that session's
     // draft (it may not be the live session anymore if the user switched during
     // the upload/API await, which is fine: we're clearing the OWNER's draft).
@@ -2831,7 +2870,7 @@ async function _trySteer(msg, explicitSteer){
     if(typeof _renderPendingSteerArea==='function') _renderPendingSteerArea();
     return true;
   }
-  if(result&&result.fallback==='gateway_steer_queued'&&typeof queueSessionMessage==='function'){
+  if(result&&result.fallback==='gateway_steer_queued'&&!inflight.leftover&&typeof queueSessionMessage==='function'){
     _steerUploadCache=null;
     queueSessionMessage(ownerSid,{
       text:originalMsg,
@@ -2881,7 +2920,8 @@ async function _trySteer(msg, explicitSteer){
     if(inp&&inp.value&&inp.value!==restoreText)restored=false;
     if(inp&&restored){
       inp.value=restoreText;
-      if(typeof _noteComposerDraftPayload==='function')_noteComposerDraftPayload(ownerSid,restoreText,pendingFilesSnapshot);
+      if(typeof _saveComposerDraft==='function') _saveComposerDraft(ownerSid,restoreText,pendingFilesSnapshot);
+      else if(typeof _noteComposerDraftPayload==='function') _noteComposerDraftPayload(ownerSid,restoreText,pendingFilesSnapshot);
       if(typeof autoResize==='function')autoResize();
     }
     // P1 fix (#2): the files were claimed at submit; on failure restore them so
@@ -2901,7 +2941,7 @@ async function _trySteer(msg, explicitSteer){
     inflight.settled=true;
     // A leftover or run end may have arrived during the draft persist above.
     if((inflight.delivered||inflight.ended)&&_steerUncertainDrop(ownerSid,inflight)){
-      if(inflight.delivered)_steerRetireOwnedDraft(ownerSid,inflight.owned);
+      if(inflight.delivered&&!inflight.leftover)_steerRetireOwnedDraft(ownerSid,inflight.owned);
     }
   }
   // A definitive rejection must not leave the optimistic row pending. Keep
@@ -2911,7 +2951,7 @@ async function _trySteer(msg, explicitSteer){
   }
   const clearedDeadRun=deadRunFallback&&_steerClearCurrentOwnerDeadRun(ownerSid,ownerStreamId);
   if(!deadRunFallback||applyCurrentFailure)showToast(t(_steerFailureMessageKey(fallbackCode)), 3500);
-  if(_steerOwnerIsCurrent(ownerSid)&&(!deadRunFallback||clearedDeadRun)) _showSteerRecovery(originalMsg, explicitSteer, fallbackCode);
+  if(_steerOwnerIsCurrent(ownerSid)&&!inflight.leftover&&(!deadRunFallback||clearedDeadRun)) _showSteerRecovery(originalMsg, explicitSteer, fallbackCode);
   return false;
 }
 

@@ -176,9 +176,12 @@ is available.
      inline box present). It marks `s.permanent = true` and removes the entry
      from the pending box.
    - On `done`, `_reappendSteerIndicator()` runs BEFORE the settle render so
-     drain-flagged steers are promoted before the `isPending` hide guard can
-     wipe them. On cancel/error, pending steers are restored to the prompt box
-     (one `pending_steer_leftover` event per steer).
+     actual drain-flagged steers are promoted before the `isPending` hide guard
+     can wipe them. It must not mark every remaining pending entry permanent.
+   - A `pending_steer_leftover` event restores the exact text with
+     `leftover:true`: it stays editable and deletable in the composer and is
+     never auto-queued. On cancel/error, the backend emits one event per
+     unprocessed steer.
 
 6. **STREAM DISPLAY**
    - User row renders with clean text (OOB markers stripped)
@@ -233,11 +236,10 @@ The render window stays **bounded** (default ~50) on `done` — completion
 does NOT expand it to the full session (issue #8989; older messages load
 only via the "Load earlier messages" button when the user scrolls up).
 
-1. Promote drain-flagged steers BEFORE the settle render (`_reappendSteerIndicator`),
-   then mark every remaining pending entry `permanent=true` — the backend
-   settle drains every pending steer, so the settle promotes ALL remaining
-   entries unconditionally (the drain-flag gate can miss one whose emission
-   raced the `done` event, and a non-permanent entry hides its stream row).
+1. Promote only actual drain-flagged steers BEFORE the settle render
+   (`_reappendSteerIndicator`). A leftover restored by `pending_steer_leftover`
+   remains pending and deletable; `done` must never mark every remaining entry
+   `permanent=true`.
 2. Capture `_doneLiveScrollSnapshot` from the live DOM before inline-steer-box
    removal, keep-open arming, and the first settled render. Retain that snapshot
    through the collapse; do not recapture from the intermediate expanded-worklog
@@ -266,9 +268,10 @@ previous user prompt, while pinned followers finish at the current tail.
 6. **No done-jump** — retain the live snapshot through settlement/collapse;
    pinned readers use the synchronous tail snap, and unpinned readers keep their
    position.
-7. **Steers never vanish** — promotion is drain-gated (`window._steerDrainPromoted`,
-   plus inline-box presence via `_steerInlineBoxPresent`); at settle the done
-   handler promotes ALL remaining pending entries unconditionally.
+7. **Steers never vanish — and never change sequence** — promotion is
+   drain-gated (`window._steerDrainPromoted`, plus inline-box presence via
+   `_steerInlineBoxPresent`); a leftover restored before `done` stays pending
+   and deletable and is never blanket-promoted at settle.
 8. **Render window** — backend caps message list (~50). Steers outside the window stay in composer until confirmed rendered.
 
 ## Common Mistakes to Avoid
@@ -309,9 +312,9 @@ apply one fraction/gap formula to both pin states.
 
 **Fix:** Promotion is drain-gated: `_reappendSteerIndicator` promotes only
 entries flagged by the drain (`window._steerDrainPromoted`) and confirmed
-present (`_steerIsRendered` or `_steerInlineBoxPresent`). At settle, the
-done handler promotes ALL remaining pending entries unconditionally — the
-backend settle drains every pending steer.
+present (`_steerIsRendered` or `_steerInlineBoxPresent`). A
+`pending_steer_leftover` restored before `done` remains editable and is excluded
+from settle promotion; never mark all pending entries permanent.
 
 ### 6. Adjacent Steers Not Combining
 
@@ -323,6 +326,8 @@ backend settle drains every pending steer.
 
 Tests live in:
 - `tests/test_real_steer.py` — steer delivery, persistence, display_kind
+- `tests/test_gateway_steer_uncertain_leftover.py` — leftover preserves editable composer text and drafts
+- `tests/test_gateway_steer_owner_draft_retire.py` — session ownership and leftover draft lifecycle
 - `tests/test_steer_active_run_identity.py` — steer delivery to the active run
 - `tests/test_steer_cancel_ordering.py` — steer cancellation ordering
 - `tests/test_steer_terminal_settlement.py` — steer terminal settlement
