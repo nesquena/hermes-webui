@@ -954,9 +954,11 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
     assert ui.count("if(_preBottom<=120){")+ui.count("if(preBottom<=120){")>=2, \
         "both pinned branches must snap to maxTop when near the tail (no gap up-write)"
     assert ui.count("(preBottom<=120)?effMaxTop")==2, \
-        "shrink/expansion branches snap to effMaxTop; GREW preserves prevTop for the chase glide"
-    assert "el.scrollTop=Math.min(prevTop,effMaxTop);" in ui, \
-        "GREW branch must preserve prevTop so the chase glides (no snap, no gap up-write)"
+        "shrink/expansion branches snap to effMaxTop; GREW preserves the chase position"
+    assert "const restoreTop=chaseActive?el.scrollTop:prevTop;" in ui, \
+        "active chase must preserve the live position; non-active mid-stream restores prevTop"
+    assert "el.scrollTop=Math.min(restoreTop,effMaxTop);" in ui, \
+        "GREW branch must clamp the selected restore position to effMaxTop"
     assert "_messageRenderWindowSize=Math.max(typeof _currentMessageRenderWindowSize==='function'?_currentMessageRenderWindowSize():50, _messageRenderableMessageCount());" not in msgs, \
         "done/recovery must keep the render window bounded (issue #8989)"
     assert "if(typeof _resetAssistantSegment==='function'){ try{ _resetAssistantSegment(); }catch(_){} }" in msgs, \

@@ -225,7 +225,9 @@ def test_preserve_scroll_restores_unpinned_viewport_after_dom_rebuild():
     assert "if(!row&&(anchorKey||hasSessionIdx)) return false;" in UI_JS
     assert "_restoreMessageViewportAnchor(snapshot.anchor,0)" in restore
     assert "if(!restoredViaAnchor){" in restore
-    assert "el.scrollTop=Math.max(0,Math.min(Number(snapshot.top)||0,maxTop))" in restore
+    # The fallback is guarded: pinned readers snap to maxTop; unpinned readers
+    # retain the absolute snapshot top clamped to the current scroll range.
+    assert "el.scrollTop=(snapshot&&snapshot.pinned===true)?maxTop:Math.max(0,Math.min(Number(snapshot.top)||0,maxTop));" in restore
     assert "_programmaticScroll=true" in restore
 
 
@@ -242,29 +244,17 @@ def test_pinned_preserve_scroll_uses_bottom_distance_before_viewport_anchor():
     same_frame = _function_body(UI_JS, "function _restoreMessageScrollSnapshotSameFrame")
 
     assert "snapshot.pinned!==true||snapshot.userUnpinned===true" in helper
-    # Hybrid restore contract (option C): a pinned follower restores its
-    # BOTTOM-RELATIVE gap (maxTop - preBottom) against the NEW maxTop in the
-    # mid-stream branch — the tail-relative invariant, not the viewport anchor.
-    # The old explicit shrink detection (`if(el.scrollHeight < prevHeight)`) was
-    # merged into this single mid-stream write: on a SHRINK — content above the
-    # viewport settling, e.g. a tall tool row compacting — scrollHeight drops and
-    # the browser clamps scrollTop down, stranding the pinned reader below the new
-    # tail; this write re-anchors them to newMaxTop-preBottom in the same frame. On
-    # a GROW it puts a pinned flush reader back at the tail the innerHTML wipe
-    # clamped away, and the chase eases it toward the new tail between rebuilds.
+    # Hybrid restore contract: mid-stream distinguishes shrink/expansion from
+    # ordinary GREW motion. Near-tail clamped/shrink or large expansion restores
+    # effMaxTop; farther-behind readers preserve the bottom-relative gap.
     assert "const preBottom=Number(snapshot.bottom)||0;" in helper
-    # Mid-stream is a two-branch write (staccato fix + monotonic tail floor):
-    # CLAMPED (prevTop past the new effMaxTop — the innerHTML wipe collapsed
-    # scrollHeight and the browser clamped the reader up): restore the
-    # bottom-relative gap effMaxTop-preBottom against the tail floor. GREW (the
-    # normal streaming case): leave scrollTop where it is and let the velocity
-    # chase glide — hard-writing the gap on every chunk moves a flush reader in
-    # discrete chunk-height steps (the residual staccato). effMaxTop is the
-    # monotonic tail floor (max of current, snapshot, and remembered tail) so a
-    # collapsed virtualized scrollHeight cannot teleport the reader to the top.
     assert "if(prevTop>effMaxTop){" in helper
-    assert "el.scrollTop=Math.max(0,Math.min(effMaxTop-preBottom,effMaxTop));" in helper
-    assert "el.scrollTop=Math.min(prevTop,effMaxTop);" in helper
+    assert "else if(effMaxTop-preBottom>prevTop+200){" in helper
+    assert helper.count("el.scrollTop=(preBottom<=120)?effMaxTop:Math.max(0,Math.min(effMaxTop-preBottom,effMaxTop));")==2
+    # Ordinary GREW motion preserves the live chase position. Without an active
+    # chase, the mid-stream fallback retains the snapshot's previous position.
+    assert "const restoreTop=chaseActive?el.scrollTop:prevTop;" in helper
+    assert "el.scrollTop=Math.min(restoreTop,effMaxTop);" in helper
     assert "const effMaxTop=Math.max(maxTop,snapMaxTop,tailFloor);" in helper
     # Pin state kept + near-bottom counter seeded so the first near-bottom scroll
     # event doesn't downgrade the pin.
