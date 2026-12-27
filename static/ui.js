@@ -26787,7 +26787,23 @@ function appendLiveToolCard(tc){
     if(existing){
       const replacement=buildToolCard(tc);
       replacement.dataset.liveTid=tid;
-      existing.replaceWith(replacement);
+      const oldCard=existing.querySelector&&existing.querySelector('.tool-card');
+      const wasOpen=!!(oldCard&&oldCard.classList&&oldCard.classList.contains('open'));
+      // Keep the row node attached while its status/result changes. Detaching
+      // and re-appending the row creates the blank/redraw around Reading/Read
+      // (and the other single-row Running/Ran/Updated transitions).
+      existing.innerHTML=replacement.innerHTML;
+      if(existing.dataset&&replacement.dataset) Object.assign(existing.dataset,replacement.dataset);
+      existing._tcData=replacement._tcData;
+      if(replacement.attributes&&existing.getAttributeNames){
+        for(const attr of Array.from(replacement.attributes)) existing.setAttribute(attr.name,attr.value);
+        for(const name of existing.getAttributeNames()){
+          if(!replacement.hasAttribute(name)) existing.removeAttribute(name);
+        }
+      }
+      if(existing.dataset) existing.dataset.liveTid=tid;
+      const newCard=existing.querySelector&&existing.querySelector('.tool-card');
+      if(wasOpen&&newCard&&newCard.classList) newCard.classList.add('open');
       _syncToolCallGroupSummary(group);
       _moveLiveRunStatusToTurnEnd();
       if(typeof scrollIfPinned==='function') scrollIfPinned();

@@ -90,6 +90,10 @@ For each message {m, rawIdx}:
 Scroll management (pinned/follow/chase)
 ```
 
+### Live tool-card status updates
+
+In the live Worklog path, `appendLiveToolCard` keys completion by `data-live-tid` and must keep the existing `.tool-card-row` attached while it updates the card. Replacing that row with `replaceWith` detaches and reinserts the layout unit, producing a blank/redraw around `Reading a file` → `Read {n} files` and the other single-row `Running`/`Ran`/`Updated` transitions. Update the row's contents, dataset, attributes, and `_tcData` in place, preserve its open state, and return early when `_syncToolRowsContainer` already has the desired direct layout. The branch-level regression is `tests/test_live_tool_card_status_redraw.py`.
+
 ## The Steer Lifecycle
 
 ### State Machine

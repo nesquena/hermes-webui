@@ -79,4 +79,6 @@ def test_tool_callback_events_keep_existing_frontend_event_contract():
     assert "upsertLiveToolCall(d,'start')" in messages
     assert "upsertLiveToolCall(d,'complete')" in messages
     assert "data-live-tid" in ui
-    assert "existing.replaceWith(replacement)" in ui
+    assert "existing.innerHTML=replacement.innerHTML" in ui, (
+        "tool completion must keep the existing live Worklog row attached while updating its status and result"
+    )
