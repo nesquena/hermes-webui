@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from collections import OrderedDict
 
+import pytest
+
 from api import models
 from api.models import Session
 
@@ -82,7 +84,7 @@ def test_refresh_updates_profile_to_named_sidecar_owner(tmp_path, monkeypatch):
     assert refreshed[0]["profile"] == "work"
 
 
-def test_outdated_index_without_format_marker_rebuilds_complete_row_owner_once(
+def test_upgrade_persists_complete_row_owner_once(
     tmp_path, monkeypatch
 ):
     session_dir = tmp_path / "sessions"
@@ -129,31 +131,20 @@ def test_outdated_index_without_format_marker_rebuilds_complete_row_owner_once(
         encoding="utf-8",
     )
 
-    rebuild_calls = 0
-    real_write = models._write_session_index
-
-    def _counting_write(updates=None, **kwargs):
-        nonlocal rebuild_calls
-        if updates is None:
-            rebuild_calls += 1
-        return real_write(updates=updates, **kwargs)
-
-    monkeypatch.setattr(models, "_write_session_index", _counting_write)
-
     first = models.all_sessions(include_lineage_metadata=False)
     by_id = {row["session_id"]: row for row in first}
     assert by_id["late-profile"]["profile"] == "work"
-    assert rebuild_calls == 1
+    assert json.loads(index_file.read_bytes())[0]["profile"] == "work"
 
-    # Second poll uses the current format marker and does not rebuild again.
+    reads = _track_transcript_parses(monkeypatch)
     second = models.all_sessions(include_lineage_metadata=False)
     by_id_second = {row["session_id"]: row for row in second}
     assert by_id_second["late-profile"]["profile"] == "work"
-    assert rebuild_calls == 1
+    assert not reads
 
 
 def test_refresh_eligible_late_profile_sidecar_keeps_real_owner(tmp_path, monkeypatch):
-    """A prefix with message_count but no profile must full-load so refresh keeps 'work'."""
+    """Refresh resolves a late owner without saving duplicate partial repairs."""
     session_dir = tmp_path / "sessions"
     session_dir.mkdir()
     index_file = session_dir / "_index.json"
@@ -182,10 +173,6 @@ def test_refresh_eligible_late_profile_sidecar_keeps_real_owner(tmp_path, monkey
         encoding="utf-8",
     )
     original_bytes = sidecar_path.read_bytes()
-
-    loaded = Session.load_metadata_only("late-refresh")
-    assert loaded is not None
-    assert loaded._metadata_profile_present is False
 
     # Refresh-eligible row (missing last_message_at, e.g. after a pending turn).
     refresh_row = {
@@ -248,3 +235,89 @@ def test_pending_row_keeps_late_profile_on_legacy_cache_hit(tmp_path, monkeypatc
     assert refreshed["title"] == "Work session"
     assert refreshed["profile"] == "work"
     assert path.read_bytes() == original_bytes
+
+    sidecar["profile"] = None
+    sidecar["title"] = "Restored root session"
+    path.write_text(json.dumps(sidecar), encoding="utf-8")
+    [changed] = models.all_sessions(include_lineage_metadata=False)
+    assert changed["title"] == sidecar["title"]
+    assert changed["profile"] == "default"
+
+
+def _track_transcript_parses(monkeypatch):
+    reads = []
+    loads = json.loads
+
+    def track(*args, **kwargs):
+        data = loads(*args, **kwargs)
+        if isinstance(data, dict) and data.get("messages"):
+            reads.append(data.get("session_id"))
+        return data
+
+    monkeypatch.setattr(json, "loads", track)
+    return reads
+
+
+@pytest.mark.parametrize("layout", ["root", "cached-legacy", "cached-root", "late"])
+def test_listing_does_not_reparse_unchanged_transcripts(tmp_path, monkeypatch, layout):
+    index_file = tmp_path / "_index.json"
+    monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", index_file)
+    monkeypatch.setattr(models, "SESSIONS", {})
+    monkeypatch.setattr(models, "_LEGACY_SIDECAR_FACTS", OrderedDict())
+
+    row = dict(session_id=layout, title="Session", created_at=1.0, updated_at=2.0,
+               message_count=2, last_message_at=2.0)
+    data = dict(row)
+    if layout == "root":
+        data["profile"] = None
+    elif layout.startswith("cached-"):
+        del data["message_count"]
+    data["messages"] = [{"role": "user", "content": "hi", "timestamp": 1.0},
+                        {"role": "assistant", "content": "hello", "timestamp": 2.0}]
+    if layout != "root":
+        data["profile"] = None if layout == "cached-root" else "work"
+        row["has_pending_user_message"] = True
+    row["profile"] = data["profile"]
+    (tmp_path / f"{layout}.json").write_text(json.dumps(data), encoding="utf-8")
+    index_file.write_text(json.dumps([row]), encoding="utf-8")
+    if layout.startswith("cached-"):
+        assert models._load_session_for_listing(layout).profile == row["profile"]
+    elif layout == "late":
+        models.all_sessions(include_lineage_metadata=False)
+
+    reads = _track_transcript_parses(monkeypatch)
+    for _ in range(2):
+        [listed] = models.all_sessions(include_lineage_metadata=False)
+        assert listed["profile"] == (row["profile"] or "default")
+    assert reads == []
+
+
+def test_upgrade_retries_unverified_cached_owner(tmp_path, monkeypatch):
+    index_file = tmp_path / "_index.json"
+    monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", index_file)
+    monkeypatch.setattr(models, "SESSIONS", {})
+    monkeypatch.setattr(models, "_LEGACY_SIDECAR_FACTS", OrderedDict())
+
+    sid = "restored"
+    path = tmp_path / f"{sid}.json"
+    data = dict(session_id=sid, title="Restored", created_at=1.0, updated_at=2.0)
+    row = dict(data, message_count=2, last_message_at=2.0, profile=None)
+    index_file.write_text(json.dumps([row]), encoding="utf-8")
+    data["messages"] = [
+        {"role": "user", "content": "hi", "timestamp": 1.0},
+        {"role": "assistant", "content": "hello", "timestamp": 2.0},
+    ]
+    data["profile"] = 42
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert models._load_session_for_listing(sid) is not None
+    models.all_sessions(include_lineage_metadata=False)
+    assert json.loads(index_file.read_bytes())[0]["profile"] is None
+
+    # An outside writer finishes restoring the owner after the first poll.
+    data["profile"] = "work"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    [restored] = models.all_sessions(include_lineage_metadata=False)
+    assert restored["profile"] == "work"
+    assert json.loads(index_file.read_bytes())[0]["profile"] == "work"

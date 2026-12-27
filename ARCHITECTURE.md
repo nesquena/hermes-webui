@@ -1207,7 +1207,7 @@ in `api/` that is not an allowlisted writer or loader internal.
 | TD3 | High     | No test coverage                                     | PARTIAL Sprint 1 | 19 HTTP integration tests added; unit tests pending Phase A split |
 | TD4 | Medium   | All code in one file (HTML/CSS/JS/Python mingled)    | FIXED Sprint 5   | JS extracted to static/app.js in Sprint 5 (Sprint 9: app.js deleted, replaced by 6 modules). Phase A complete. |
 | TD5 | Medium   | No request validation (KeyError -> 500 + traceback)  | FIXED Sprint 4   | All endpoints hardened: /api/list, /api/file, /api/crons/* all return clean 400/404 |
-| TD6 | Low      | all_sessions() full directory scan every call        | FIXED Sprint 5   | Ordinary polls read `_index.json` and refresh selected rows. See Phase C for the upgrade rebuild. |
+| TD6 | Low      | all_sessions() full directory scan every call        | FIXED Sprint 5   | Ordinary polls read `_index.json` and refresh selected rows. See Phase C for the owner upgrade. |
 | TD7 | Low      | No structured logging                                | FIXED Sprint 1   | log_request() override emits JSON per request |
 
 ---
@@ -1283,7 +1283,7 @@ All three problems fixed in Sprint 5:
 1. SESSIONS cache: OrderedDict with LRU cap of 100, oldest evicted automatically.
 2. LOCK: all SESSIONS dict reads/writes wrapped with LOCK (from Sprint 1).
 3. Session saves and deletes update `sessions/_index.json`. `all_sessions()`
-   checks `sessions/_index.format` to decide whether an upgrade needs a rebuild.
+   checks `sessions/_index.format` to decide whether to check old null owners.
 
 ### Phase D: Input Validation and Error Handling -- COMPLETE
 
@@ -2167,18 +2167,18 @@ Sprint 5 introduced `SESSION_INDEX_FILE` (`SESSION_DIR / '_index.json'`),
 a JSON array of compact session rows. Full scans skip names starting with
 `_` so the index itself never becomes a session.
 
-The current `_write_session_index()` writes version `2` to the sibling
-`_index.format` file after a full rebuild. Incremental updates leave the marker
-unchanged. If the marker is missing or outdated **and** a row explicitly contains
-`"profile": null`, `all_sessions()` synchronously rebuilds and rereads the
-index before returning the list. This corrects complete rows that would
-otherwise skip refresh. Once the marker is current, a null owner alone
-does not trigger another rebuild.
+Full rebuilds record version `2` in the sibling `_index.format` file.
+For an older or missing marker, `all_sessions()` checks only rows with
+explicit `"profile": null` against their sidecars. Under the index writer
+lock it persists corrected owners before recording the version. Invalid
+ownership data defers completion until a later poll can verify it. Ordinary
+incremental writes leave the marker unchanged.
 
-For rows selected for refresh, the sidecar determines `profile`, including an
-explicit null for the root profile. If a metadata-only stub reports that its
-prefix omitted `profile`, refresh uses the read-only `_load_session_for_listing()`
-to find an owner stored after `messages`. This also applies to legacy cache hits.
+On refresh the sidecar determines `profile`, including an explicit null for
+the root profile. Legacy facts include the owner. When the prefix omits
+`profile` and those facts are unavailable, a read-only owner lookup handles
+fields after `messages`. The bounded listing cache keys owners by file
+signature so edits invalidate the result.
 
 #### New Workspace Infrastructure
 
