@@ -1712,8 +1712,8 @@ def load_profile_config(
     replaced, so an out-of-band edit is never served stale.
 
     ``raw=True`` returns the parsed document UN-expanded, for a caller that must
-    expand a merged view itself under the same binding (``api.config``'s managed
-    provider read scope); the parse and its error handling stay in this helper.
+    see the values as the profile wrote them (``api.config``'s managed
+    credential check); the parse and its error handling stay in this helper.
     ``config_path`` pins the file to an explicit isolated config source instead
     of ``<home>/config.yaml``.
     """
