@@ -128,3 +128,78 @@ def test_a_managed_command_beside_the_profiles_own_key(
     config.reload_config()
     config.invalidate_models_cache()
     assert chat_as(monkeypatch, tmp_path, "m1", name)[0] == status
+
+
+SHARED = "ACME_SHARED_KEY"
+READS_SHARED = {"base_url": MINE, "key_env": SHARED}
+RELAY = {"base_url": THEIRS, "key_env": SHARED}
+AS_RELAY = {"model": {"provider": "custom:relay", "default": "m1"}}
+
+
+@pytest.fixture
+def named(installation, monkeypatch):  # noqa: F811
+    monkeypatch.delenv("HERMES_CONFIG_PATH")
+    home = installation.home / "profiles" / "named"
+    home.mkdir(parents=True)
+
+    def answer(monkeypatch, tmp_path, profile, managed, provider):
+        write_yaml(home / "config.yaml", profile)
+        write_yaml(installation.managed, {"providers": managed})
+        profiles.set_request_profile("named")
+        config.reload_config()
+        config.invalidate_models_cache()
+        try:
+            return chat_as(monkeypatch, tmp_path, "m1", provider)
+        finally:
+            profiles.clear_request_profile()
+
+    answer.home = home
+    return answer
+
+
+@pytest.mark.parametrize("managed", [{"relay": RELAY}, {"openai": {"base_url": THEIRS}}, {"other": RELAY}])
+def test_a_completed_provider_leaves_other_routes_variables_alone(named, monkeypatch, tmp_path, managed):
+    variable = "OPENAI_API_KEY" if "openai" in managed else SHARED
+    profile = {**CUSTOM, "providers": {"acme": {"base_url": MINE, "key_env": variable}}}
+    monkeypatch.setenv(variable, OWN)
+    assert named(monkeypatch, tmp_path, profile, managed, "custom:acme") == (200, None, [("m1", MINE, OWN)])
+
+
+@pytest.mark.parametrize("providers, record", [
+    ({"acme": READS_SHARED}, RELAY),
+    ({"relay": {"key_env": SHARED}}, {"base_url": THEIRS}),
+], ids=["shared with another record", "leftover record"])
+def test_a_completed_provider_reads_only_the_profiles_environment(
+    named, monkeypatch, tmp_path, providers, record
+):
+    profile = {**AS_RELAY, "providers": providers}
+    monkeypatch.setenv(SHARED, "server-not-a-secret-000001")
+    assert named(monkeypatch, tmp_path, profile, {"relay": record}, "custom:relay")[::2] == (400, [])
+    (named.home / ".env").write_text(SHARED + "=" + OWN + "\n")
+    assert named(monkeypatch, tmp_path, profile, {"relay": record}, "custom:relay") == (
+        200, None, [("m1", THEIRS, OWN)])
+
+
+def test_a_completed_providers_default_variable_is_the_profiles_own(named, monkeypatch, tmp_path):
+    monkeypatch.setenv("CUSTOM_RELAY_API_KEY", "server-not-a-secret-000001")
+    relay = {"relay": {"base_url": THEIRS}}
+    assert named(monkeypatch, tmp_path, AS_RELAY, relay, "custom:relay") == (
+        200, None, [("m1", THEIRS, "no-key-required")])
+    (named.home / ".env").write_text("CUSTOM_RELAY_API_KEY=" + OWN + "\n")
+    assert named(monkeypatch, tmp_path, AS_RELAY, relay, "custom:relay") == (
+        200, None, [("m1", THEIRS, OWN)])
+
+
+def test_a_leftover_reference_reads_only_the_profiles_environment(named, installation, monkeypatch):  # noqa: F811
+    write_yaml(named.home / "config.yaml", {
+        **AS_RELAY, "providers": {"relay": {"api_key": "${" + SHARED + "}"}}})
+    write_yaml(installation.managed, {"providers": {"relay": {"base_url": THEIRS}}})
+    monkeypatch.setenv(SHARED, "server-not-a-secret-000001")
+    (named.home / ".env").write_text(SHARED + "=" + OWN + "\n")
+    profiles.set_request_profile("named")
+    try:
+        config.reload_config()
+        with config.managed_provider_read_scope("named"):
+            assert config.resolve_custom_provider_connection("custom:relay") == (OWN, THEIRS)
+    finally:
+        profiles.clear_request_profile()

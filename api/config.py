@@ -470,10 +470,6 @@ def _thread_local_env_value(name: str, default: str = "") -> str:
     if not env_name:
         return default or ""
 
-    managed_env = getattr(_thread_ctx, "managed_fill_env", None)
-    if managed_env and env_name in managed_env:
-        return managed_env[env_name] or default or ""
-
     thread_env = getattr(_thread_ctx, "env", {})
     if isinstance(thread_env, dict) and env_name in thread_env:
         thread_value = thread_env.get(env_name)
@@ -2273,16 +2269,28 @@ def _legacy_custom_api_key_env_name(provider_id: object) -> str:
     return f"{raw}_API_KEY"
 
 
+def _record_env_value(provider: object, name: str) -> str:
+    """``name`` as a record of ``provider`` reads it.
+
+    A provider the managed file completes reads the profile's own environment;
+    every other provider reads what it does without a managed file.
+    """
+    filled = getattr(_thread_ctx, "managed_fill_names", None)
+    if filled and provider and _provider_names(provider) & filled:
+        return str(_thread_ctx.managed_fill_env.get(name) or "").strip()
+    return _thread_local_env_value(name).strip()
+
+
 def _lookup_custom_api_key_env(provider_id: object) -> str | None:
     """Look up sanitized custom-provider env first, then legacy broken shape."""
     env_name = _api_key_env_name(provider_id)
-    api_key = _thread_local_env_value(env_name).strip()
+    api_key = _record_env_value(provider_id, env_name)
     if api_key:
         return api_key
 
     legacy_env_name = _legacy_custom_api_key_env_name(provider_id)
     if legacy_env_name and legacy_env_name != env_name:
-        legacy_key = _thread_local_env_value(legacy_env_name).strip()
+        legacy_key = _record_env_value(provider_id, legacy_env_name)
         if legacy_key:
             if legacy_env_name not in _LEGACY_CUSTOM_API_KEY_ENV_WARNED:
                 _LEGACY_CUSTOM_API_KEY_ENV_WARNED.add(legacy_env_name)
@@ -3411,7 +3419,7 @@ def _managed_provider_view(home, managed):
         yield
         return
 
-    from api.profiles import expand_profile_config, profile_env_binding
+    from api.profiles import expand_profile_config, load_profile_config, profile_env_binding
     from hermes_cli.config import _deep_merge
 
     # The profile's own settings are read exactly as they are without a managed
@@ -3431,32 +3439,26 @@ def _managed_provider_view(home, managed):
     # The managed read can be shared with a nested scope, so the view never
     # holds its objects.
     env = profile_env_binding(home)
-    names = {name for key, record in fills.items() for name in _record_env_names(key, record)}
     fills = expand_profile_config(home, copy.deepcopy(fills), env=env)
     active = _active_provider_names(base)
     chosen = {name: record for name, record in fills.items() if _provider_names(name, record) & active}
     fields = ("provider_read_config", "provider_route_config", "managed_fill_env", "managed_fill_names")
     previous = {field: getattr(_thread_ctx, field, None) for field in fields}
     try:
+        # A leftover record the managed one completes reads its variables like it.
+        if leftovers := fills.keys() & own.keys():
+            read = load_profile_config(home, env=env, config_path=_get_config_path()).get("providers")
+            own = {**own, **{name: read[name] for name in leftovers if isinstance(read, dict) and name in read}}
         _thread_ctx.provider_read_config = {**base, "providers": _deep_merge(copy.deepcopy(own), fills)}
         _thread_ctx.provider_route_config = {**base, "providers": _deep_merge(copy.deepcopy(own), chosen)}
-        # A variable a managed record reads its key from is the profile's own
-        # value or nothing: never the server's, which can be another profile's.
-        _thread_ctx.managed_fill_env = {name: str(env.get(name) or "") for name in names}
+        # A completed provider reads its key from the profile's own environment
+        # only (_record_env_value): the server's can hold another profile's key.
+        _thread_ctx.managed_fill_env = env
         _thread_ctx.managed_fill_names = {name for key, record in fills.items() for name in _provider_names(key, record)}
         yield
     finally:
         for field, value in previous.items():
             setattr(_thread_ctx, field, value)
-
-
-def _record_env_names(key: object, record: dict) -> set:
-    """The environment variables a provider record can read its key from."""
-    names = {str(record.get(field) or "").strip() for field in ("key_env", "api_key_env")}
-    names.update(re.findall(r"\$\{([^}]+)\}", str(record.get("api_key") or "")))
-    for provider in {str(key), _custom_provider_slug_key(key), "custom:" + _custom_provider_slug_key(key)}:
-        names |= {_api_key_env_name(provider), _legacy_custom_api_key_env_name(provider)}
-    return names - {""}
 
 
 def _provider_names(name, record=None) -> set:
@@ -4244,13 +4246,13 @@ def _resolve_custom_record_key(
     if raw_api_key is not None:
         key_text = str(raw_api_key).strip()
         if key_text.startswith("${") and key_text.endswith("}") and len(key_text) > 3:
-            api_key = _thread_local_env_value(key_text[2:-1]).strip() or None
+            api_key = _record_env_value(provider_hint, key_text[2:-1]) or None
         elif key_text:
             api_key = key_text
     if not api_key:
         key_env = str(raw_key_env or "").strip()
         if key_env:
-            api_key = _thread_local_env_value(key_env).strip() or None
+            api_key = _record_env_value(provider_hint, key_env) or None
     if not api_key and provider_hint:
         api_key = _lookup_custom_api_key_env(provider_hint)
     return api_key
