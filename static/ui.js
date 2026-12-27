@@ -19823,6 +19823,40 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
     // Gap: no real scene rows painted yet — keep the placeholder floor and the
     // prose bubble on screen; they yield on the next render once rows arrive.
     if(!rows.length) return;
+    // A running incremental prose node can still have a parser tail (the smd
+    // parser deliberately holds the last character for a possible delimiter).
+    // Hiding the authoritative legacy bubble now would show truncated text.
+    // Keep that bubble visible and suppress only the incomplete scene node;
+    // release both on the next render after the parser has caught up.
+    const pendingProseNodes=Array.from(blocks.querySelectorAll('[data-anchor-scene-prose="1"]')||[]);
+    const pendingLegacy=Array.from(blocks.querySelectorAll('[data-live-assistant="1"][data-anchor-prose-hide-pending="1"]')||[]);
+    const hasVisibleLegacy=pendingLegacy.some(el=>!el.hidden&&(typeof el.getAttribute!=='function'||el.getAttribute('aria-hidden')!=='true'));
+    const proseNodeHasPendingTail=(node)=>{
+      const body=node.querySelector&&node.querySelector('.msg-body');
+      const parser=body&&body.__smdParser;
+      return parser&&String(parser.pending||'').length>0;
+    };
+    const releaseProseFoldNode=(node)=>{
+      if(node.dataset.anchorProseFoldPending!=='1') return;
+      node.hidden=false;
+      node.removeAttribute('aria-hidden');
+      delete node.dataset.anchorProseFoldPending;
+    };
+    const pendingParserNodes=pendingProseNodes.filter(proseNodeHasPendingTail);
+    // Release caught-up rows even when another row is still pending.
+    pendingProseNodes.forEach(node=>{
+      if(!proseNodeHasPendingTail(node)) releaseProseFoldNode(node);
+    });
+    if(pendingParserNodes.length&&hasVisibleLegacy){
+      pendingParserNodes.forEach(node=>{
+        if(node.dataset.anchorProseFoldPending==='1') return;
+        node.dataset.anchorProseFoldPending='1';
+        node.hidden=true;
+        node.setAttribute('aria-hidden','true');
+      });
+      return;
+    }
+    pendingProseNodes.forEach(releaseProseFoldNode);
     // Real scene rows painted — drop the blank-shell placeholder floor that was
     // held while the scene had no rows yet.
     if(turn.dataset.anchorBlankPlaceholder==='1'){

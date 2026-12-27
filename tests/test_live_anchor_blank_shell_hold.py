@@ -169,11 +169,39 @@ console.log(JSON.stringify({
 """
 
 
+_PENDING_STUBS = """
+const sceneBody={__smdParser:{pending:'d'}};
+const makeSceneNode=(body)=>({hidden:false,dataset:{},classList:{add(){}},setAttribute(){},removeAttribute(){},
+  querySelector(sel){return sel==='.msg-body'?body:null;}});
+const completedSceneNode=makeSceneNode({});
+const sceneProseNode=makeSceneNode(sceneBody);
+const originalBlocksQuery=blocks.querySelectorAll;
+blocks.querySelectorAll=function(sel){
+  if(sel.indexOf('data-anchor-scene-prose')>=0) return [completedSceneNode,sceneProseNode];
+  return originalBlocksQuery.call(this,sel);
+};
+"""
+
+_PENDING_BODY = """
+rowsValue=[{role:'prose',text:'Before command',status:'running',local_id:'live-prose:1'}];
+const rendered=renderLiveAnchorActivityScene('stream-1',{activity_rows:rowsValue},{sessionId:'sid-1'});
+while(callbacks.length) callbacks.shift()();
+const pendingResult={rendered,legacyHidden:!!proseBubble.hidden,sceneHidden:!!sceneProseNode.hidden,completedHidden:!!completedSceneNode.hidden,
+  placeholder:turn.dataset.anchorBlankPlaceholder||'',minHeight:turn.style.minHeight||''};
+sceneBody.__smdParser=null;
+const renderedAgain=renderLiveAnchorActivityScene('stream-1',{activity_rows:rowsValue},{sessionId:'sid-1'});
+while(callbacks.length) callbacks.shift()();
+console.log(JSON.stringify({pendingResult,releaseResult:{renderedAgain,legacyHidden:!!proseBubble.hidden,
+  sceneHidden:!!sceneProseNode.hidden,completedHidden:!!completedSceneNode.hidden,placeholder:turn.dataset.anchorBlankPlaceholder||'',minHeight:turn.style.minHeight||''}}));
+"""
+
+
 def _blank_shell_harness(*, mode: str) -> str:
     js = UI_JS_PATH.read_text(encoding="utf-8")
     fn = _extract_js_function(js, "renderLiveAnchorActivityScene")
-    body = {"gap": _GAP_BODY, "fill": _FILL_BODY, "twophase": _TWOPHASE_BODY, "thinking": _THINKING_BODY}[mode]
-    return fn + _STUBS + body
+    body = {"gap": _GAP_BODY, "fill": _FILL_BODY, "twophase": _TWOPHASE_BODY, "thinking": _THINKING_BODY, "pending": _PENDING_BODY}[mode]
+    stubs = _STUBS + (_PENDING_STUBS if mode == "pending" else "")
+    return fn + stubs + body
 
 
 def test_gap_scene_keeps_previous_rows_and_holds_footprint():
@@ -215,6 +243,31 @@ def test_gap_then_fill_holds_then_releases():
         "ph2": "", "mh2": "",
         "oldRemoved": True,
         "proseHidden": True,
+    }
+
+
+def test_running_prose_waits_for_parser_tail_before_folding_legacy_bubble():
+    """A running incremental row can still have a pending parser tail. Keep the
+    authoritative legacy bubble visible and hold the fold until that tail clears;
+    otherwise the visible text loses its final character at the tool handoff."""
+    result = json.loads(_run_node(_blank_shell_harness(mode="pending")))
+    assert result == {
+        "pendingResult": {
+            "rendered": True,
+            "legacyHidden": False,
+            "sceneHidden": True,
+            "completedHidden": False,
+            "placeholder": "1",
+            "minHeight": "500px",
+        },
+        "releaseResult": {
+            "renderedAgain": True,
+            "legacyHidden": True,
+            "sceneHidden": False,
+            "completedHidden": False,
+            "placeholder": "",
+            "minHeight": "",
+        },
     }
 
 
