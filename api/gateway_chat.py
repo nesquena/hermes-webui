@@ -3607,10 +3607,11 @@ def _run_gateway_chat_streaming(
                             data = {**data, "text": _safe_delta}
                         elif event_name in ("tool", "tool_complete"):
                             # #9226: a tool frame opens a new activity group, so
-                            # the reasoning that produced it ends here. Release
-                            # the held tail BEFORE the tool frame, or the live
-                            # stream shows the reasoning truncated and the missing
-                            # characters land after the tool row.
+                            # both streams that produced it end here. Release the
+                            # visible-token tail and the reasoning tail BEFORE the
+                            # tool frame, or held text lands after the tool row in
+                            # live SSE and journal replay.
+                            flush_stream_delta_tail(_delta_redactor, put_gateway_event)
                             release_reasoning_tail()
                         put_gateway_event(event_name, data)
 

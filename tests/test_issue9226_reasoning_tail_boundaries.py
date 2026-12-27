@@ -385,6 +385,27 @@ SPLIT_HEAD = "the key is sk-"
 SPLIT_BODY = "ABCDEF1234567890abcdef"
 
 
+def test_session_rpc_tool_boundary_flushes_token_tail_before_tool(outer_worker):
+    """The session-RPC emit wrapper must close visible prose before a tool row."""
+    session, run, emitted = outer_worker
+    run(
+        [_frame("message.delta", text=SPLIT_HEAD), _frame("tool.start")],
+        fail=False,
+    )
+    names = [name for name, _ in emitted]
+    assert "tool" in names, f"the session-RPC tool frame must surface: {emitted!r}"
+    idx = names.index("tool")
+    before_tool = "".join(
+        data.get("text", "")
+        for name, data in emitted[:idx]
+        if name == "token" and isinstance(data, dict)
+    )
+    assert SPLIT_HEAD in before_tool, (
+        "the held token tail must be flushed BEFORE the session-RPC tool row, "
+        f"got {before_tool!r}"
+    )
+
+
 class _FakeSseResponse:
     def __init__(self, lines):
         self._lines = list(lines)
