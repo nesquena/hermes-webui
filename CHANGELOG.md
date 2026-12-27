@@ -37,6 +37,8 @@
 
 ### Fixed
 
+- The WebUI's `/models` probes of configured endpoints no longer follow HTTP redirects. If a provider's endpoint redirects (for example http to https), set its `base_url` to the final URL, or list its models under `models:`. Model lists that come from the Agent are unaffected. [#9727 @nesquena-hermes]
+
 - **Terminal Agent cache:** Refresh cached Agents after SSH port or Docker, Singularity, Modal and Daytona image-setting changes. Existing terminal environments keep their separate lifecycle. (#9386, thanks @webtecnica; related to #5937.)
 
 - **Docker managed Node dependency:** the WebUI image now includes `libatomic1`, needed by the Agent-managed Node binary to load `libatomic.so.1`. Thanks @Notaloop763. (#9710)
