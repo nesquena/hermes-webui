@@ -601,12 +601,16 @@ class _ProcessEnvOverlay:
         environ = self._env()
         # Read them all first: names that differ only in case are one variable on Windows.
         previous = {key: environ.get(key) for key in overrides}
-        for key, value in overrides.items():
+        # Removals first: they must not take away a value set under another spelling.
+        for key, value in sorted(overrides.items(), key=lambda item: item[1] is not None):
             self._write(environ, key, value)
             entries = self._active.get(key)
             if not entries:
                 self._baselines[key] = previous[key]
                 entries = self._active[key] = []
+            else:
+                # The Agent also writes os.environ itself while a turn runs: keep what it wrote.
+                entries[-1] = (entries[-1][0], previous[key])
             entries.append((owner, value))
             self._owner_keys.setdefault(owner, []).append(key)
 

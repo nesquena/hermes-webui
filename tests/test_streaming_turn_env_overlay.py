@@ -630,6 +630,29 @@ def test_apply_reads_every_previous_value_before_writing():
     assert dict(env) == {"WEBUI_TEST_KEY": "server"}
 
 
+def test_apply_removes_before_it_sets():
+    """On Windows, removing one spelling of a name must not drop the other's value."""
+    env = os._Environ({}, lambda key: key.upper(), str, str, str)
+    overlay = _overlay(env)
+    overlay.apply("worker", {"WebUI_Test_Key": "work", "WEBUI_TEST_KEY": None})
+    assert env["WEBUI_TEST_KEY"] == "work"
+    overlay.release("worker")
+    assert dict(env) == {}
+
+
+def test_a_value_written_during_a_turn_survives_a_nested_scope():
+    """The Agent reloads the profile's .env into os.environ while a turn runs."""
+    env = {KEY_A: "server"}
+    overlay = _overlay(env)
+    overlay.apply("turn", {KEY_A: "180 # seconds"})
+    env[KEY_A] = "180"
+    overlay.apply("worker", {KEY_A: "180 # seconds"})
+    overlay.release("worker")
+    assert env[KEY_A] == "180"
+    overlay.release("turn")
+    assert env == {KEY_A: "server"}
+
+
 def test_rebase_keeps_a_value_changed_while_overrides_are_active():
     env = {KEY_A: "old"}
     overlay = _overlay(env)
