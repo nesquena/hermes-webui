@@ -36,6 +36,9 @@ def installation(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(profiles, "_DEFAULT_HERMES_HOME", home)
     monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME", str(home))
+    # The root profile's launch environment counts as its own values; the test
+    # runner's own environment (e.g. a variable set to "True") must not.
+    monkeypatch.setattr("api.paths.STARTUP_ENV", {})
     monkeypatch.setattr(config, "_models_cache_path", tmp_path / "models_cache.json")
     monkeypatch.setattr(config, "_LIVE_REBUILD_BUDGET_SECONDS", 0)
     monkeypatch.setattr(routes, "j", lambda h, data, status=200: (status, data))
