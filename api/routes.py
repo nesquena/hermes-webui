@@ -14918,6 +14918,7 @@ from api.streaming import (
     generate_session_title_for_session,
     _compact_for_echo_compare,
     _CompactEchoIndex,
+    TurnTerminalPolicyUnavailable,
 )
 from api.gateway_chat import (
     GatewayExternalSessionReadOnly,
@@ -33302,6 +33303,15 @@ def _handle_chat_sync(handler, body):
             _sync_turn_scope_reason = _sync_turn_scope.enter_context(
                 profile_home_turn_scope(_sync_profile_home)
             )
+            # The terminal tool reads this chat's own profile settings, not
+            # whichever chat mirrored its settings into os.environ last. Bound
+            # after the home scope, released before it (ExitStack order).
+            from api.streaming import _install_turn_terminal_scope, _reset_turn_terminal_scope
+
+            _sync_turn_scope.callback(
+                _reset_turn_terminal_scope,
+                *_install_turn_terminal_scope(_sync_profile_home, workspace),
+            )
             agent, _ = construct_profile_scoped_agent(
                 AIAgent,
                 dict(
@@ -33431,6 +33441,10 @@ def _handle_chat_sync(handler, body):
                 agent.run_conversation, _sync_run_kwargs, "title_user_message", msg,
             )
             result = agent.run_conversation(**_sync_run_kwargs)
+    except TurnTerminalPolicyUnavailable as exc:
+        # The profile's config.yaml or .env exists but cannot be read: the turn
+        # did not run. Give the caller the message instead of a bare 500.
+        return j(handler, {"error": str(exc), "code": "terminal_settings_unreadable"}, status=409)
     finally:
         # #8517 all-r1 finding 4: the turn is over; release the session's profile home.
         _sync_turn_scope.close()

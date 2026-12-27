@@ -528,6 +528,89 @@ def _cancel_event_payload(
 # (api/profiles.py:715).
 _ENV_LOCK = threading.Lock()
 
+class TurnTerminalPolicyUnavailable(RuntimeError):
+    """The chat's profile has terminal settings that cannot be read."""
+
+
+def _agent_terminal_scope_module():
+    """The Agent's per-context terminal policy module, or ``None`` on an Agent without it."""
+    try:
+        from terminal_backends import terminal_scope as mod
+    except Exception:
+        return None
+    needed = (
+        'prepare_profile_terminal_scope',
+        'set_terminal_scope',
+        'reset_terminal_scope',
+        'TerminalPolicyRefusal',
+    )
+    return mod if all(hasattr(mod, name) for name in needed) else None
+
+
+def _install_turn_terminal_scope(profile_home, workspace):
+    """Bind this chat turn's terminal settings to the current context.
+
+    The terminal tool and ``execute_code`` read ``TERMINAL_*`` through the
+    Agent's terminal policy. With no policy bound they read ``os.environ``,
+    which holds the settings of whichever chat started last. The values bound
+    here are the ones the chat gets from the environment when it runs alone
+    (:func:`api.profiles.turn_terminal_env`, starting from the server's own
+    ``TERMINAL_*`` values, :func:`api.profiles.server_terminal_env`), with the
+    session's workspace last. The Agent's tool threads inherit the context.
+
+    Returns ``(module, token)`` for :func:`_reset_turn_terminal_scope`, or
+    ``(None, None)`` on an Agent without per-context terminal policies, or when
+    the policy cannot be built or bound for another reason (the environment is
+    used as before, with a warning). Raises ``TurnTerminalPolicyUnavailable``
+    when the profile's ``.env`` or ``config.yaml`` exists but cannot be read.
+    """
+    mod = _agent_terminal_scope_module()
+    if mod is None or not profile_home:
+        return None, None
+    from api.profiles import server_terminal_env, turn_terminal_env
+
+    try:
+        server_env = server_terminal_env()
+    except Exception:
+        logger.warning("Could not read the server's terminal settings; using the environment", exc_info=True)
+        return None, None
+    try:
+        prepared = mod.prepare_profile_terminal_scope(profile_home, env_overlay=dict(server_env))
+    except Exception:
+        # Not a refusal (those come back as a value): an Agent this code does not
+        # fit. Keep the behaviour from before per-turn terminal policies.
+        logger.warning("Could not build the terminal policy for %s; using the environment", profile_home, exc_info=True)
+        return None, None
+    if isinstance(prepared, mod.TerminalPolicyRefusal):
+        raise TurnTerminalPolicyUnavailable(
+            "The terminal settings of this chat's profile could not be read "
+            f"({getattr(prepared, 'reason', 'unknown reason')}). "
+            "Fix the profile's config.yaml or .env, then send the message again."
+        )
+    try:
+        prepared = turn_terminal_env(Path(profile_home), server_env, prepared)
+    except Exception:
+        logger.warning("Could not read the terminal settings for %s; using the environment", profile_home, exc_info=True)
+        return None, None
+    if workspace:
+        prepared['TERMINAL_CWD'] = str(workspace)
+    try:
+        return mod, mod.set_terminal_scope(prepared, profile_home=profile_home)
+    except Exception:
+        logger.warning("Could not bind the terminal policy for %s; using the environment", profile_home, exc_info=True)
+        return None, None
+
+
+def _reset_turn_terminal_scope(mod, token) -> None:
+    """Undo :func:`_install_turn_terminal_scope`."""
+    if mod is None or token is None:
+        return
+    try:
+        mod.reset_terminal_scope(token)
+    except Exception:
+        logger.debug("Failed to reset the turn's terminal policy", exc_info=True)
+
+
 _STREAM_WRITEBACK_DIAG_DEFAULT_THRESHOLD_MS = 250.0
 
 _STREAMING_CRON_PROFILE_HOME: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -15173,6 +15256,8 @@ def _run_agent_streaming(
     _streaming_cron_profile_home_token = None
     _turn_pending_source = 'webui'
     _streaming_hermes_home_override_ctx = (None, None, False)
+    # (module, token) of this turn's terminal policy; reset in the outer finally.
+    _turn_terminal_scope = (None, None)
     # #8517 all-r2 finding 2: memory runs only on a turn that verifiably holds its
     # session's profile home; set right after the turn-level override below.
     _turn_memory_reason = 'the turn-level profile home was not established'
@@ -15508,6 +15593,10 @@ def _run_agent_streaming(
                 # If either module is static/missing/raises, the legacy path
                 # above has already snapshotted and patched under this lock.
         # Lock released — agent runs without holding it
+        # The terminal tool reads this turn's own settings, not whichever chat
+        # mirrored its settings into os.environ last. Installed after the home
+        # override above; reset before it in the outer finally.
+        _turn_terminal_scope = _install_turn_terminal_scope(_profile_home, s.workspace)
         # ── MCP Server Discovery (lazy import, idempotent) ──
         # MUST run AFTER the HERMES_HOME mutation above — `discover_mcp_tools()`
         # reads `~/.hermes/config.yaml` via `get_hermes_home()`, which uses
@@ -19663,6 +19752,8 @@ def _run_agent_streaming(
         if _acquired_streaming_skill_home_patch_lock:
             _SKILL_HOME_MODULE_PATCH_LOCK.release()
             _acquired_streaming_skill_home_patch_lock = False
+        _reset_turn_terminal_scope(*_turn_terminal_scope)
+        _turn_terminal_scope = (None, None)
         _reset_streaming_hermes_home_override(*_streaming_hermes_home_override_ctx)
         # xsession wakeup misroute root fix (Option 1): restore the per-turn
         # session-identity context-locals (reset-token semantics). MUST run on
