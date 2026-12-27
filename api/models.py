@@ -666,7 +666,7 @@ def _session_index_format_is_current(session_index_file: Path | None = None) -> 
     marker = _session_index_format_marker_path(session_index_file)
     try:
         return marker.read_text(encoding='utf-8').strip() == _SESSION_INDEX_FORMAT_VERSION
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return False
 
 
