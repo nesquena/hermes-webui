@@ -4771,7 +4771,15 @@ def _managed_secret_values(value: object) -> list[tuple[str, bool]]:
 
 
 def _managed_route_key(url: object) -> str:
-    """An endpoint for comparison: scheme and host fold case, the path does not."""
+    """An endpoint for comparison: scheme and host fold case, the path does not.
+
+    A trailing ``/v1`` is not compared: the Agent adds or removes it for some
+    providers and models, and it stays the same endpoint.
+    """
+    return _managed_route_text(url).removesuffix("/v1").rstrip("/")
+
+
+def _managed_route_text(url: object) -> str:
     if not isinstance(url, str):
         return ""
     text = url.strip().rstrip("/")
