@@ -733,6 +733,46 @@ def test_upsert_live_tool_call_complete_matches_by_name_burst_without_tid():
     assert result.returncode == 0, result.stderr
 
 
+def test_upsert_distinct_explicit_tids_do_not_merge_same_signature():
+    """Explicit tool-call ids are authoritative. Two starts with different tids
+    but identical name/args must remain separate live rows; signature fallback is
+    for events without a stable id, not for merging two identified calls."""
+    assert NODE, "node not on PATH"
+    helper_defs = "\n".join([
+        _function_decl(MESSAGES_JS, "_stableStringify"),
+        _function_decl(MESSAGES_JS, "_hashString"),
+        _function_decl(MESSAGES_JS, "_toolCallSignature"),
+        _function_decl(MESSAGES_JS, "_liveToolTid"),
+        _function_decl(MESSAGES_JS, "_coerceLiveToolCallSignature"),
+        _function_decl(MESSAGES_JS, "_coerceLiveToolCallSeq"),
+        _function_decl(MESSAGES_JS, "_currentLiveToolAnchor"),
+        _function_decl(MESSAGES_JS, "_findPendingLiveToolCallIndex"),
+        _function_decl(MESSAGES_JS, "upsertLiveToolCall"),
+    ])
+    script = (
+        "const assert = require('assert');\n"
+        f"{helper_defs}\n"
+        "const uploaded=[]; let activeSid='sid'; const INFLIGHT={};\n"
+        "const S={toolCalls:[],messages:[]};\n"
+        "let assistantRow={getAttribute:()=> '7'};\n"
+        "let _assistantSegmentSeq=7; let _currentLiveSegmentSeq=7;\n"
+        "let _currentActivityBurstId=1; const assistantBody=null;\n"
+        "global.persistInflightState=()=>{}; global.S=S; global.INFLIGHT=INFLIGHT;\n"
+        "global.activeSid=activeSid; global.uploaded=uploaded;\n"
+        "global.assistantRow=assistantRow; global.assistantBody=assistantBody;\n"
+        "global._assistantSegmentSeq=_assistantSegmentSeq;\n"
+        "global._currentLiveSegmentSeq=_currentLiveSegmentSeq;\n"
+        "global._currentActivityBurstId=_currentActivityBurstId;\n"
+        "const first=upsertLiveToolCall({name:'read_file',args:{path:'/tmp/a'},tid:'T1'},'start');\n"
+        "const second=upsertLiveToolCall({name:'read_file',args:{path:'/tmp/a'},tid:'T2'},'start');\n"
+        "assert.strictEqual(INFLIGHT[activeSid].toolCalls.length,2);\n"
+        "assert.notStrictEqual(first,second);\n"
+        "assert.strictEqual(first.tid,'T1'); assert.strictEqual(second.tid,'T2');\n"
+    )
+    result = subprocess.run([NODE, "-e", script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
 def test_upsert_flags_orphan_complete_but_not_normal_start_complete():
     """`_createdByComplete` must be set ONLY when a tool_complete creates a fresh
     record with no matching tool_start (orphan completion). The SSE handler uses

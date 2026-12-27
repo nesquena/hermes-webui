@@ -6549,6 +6549,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         const candidateTid=String(candidate.tid||candidate.id||candidate.tool_call_id||candidate.tool_use_id||candidate.call_id||'');
         if(candidateTid&&candidateTid===wantedTid) return i;
       }
+      // An explicit id is authoritative: never merge a different identified
+      // call through the name/args signature fallback below.
+      return -1;
     }
     if(wantedSig){
       for(let i=toolCalls.length-1;i>=0;i--){
@@ -6627,7 +6630,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         allowDone:isComplete,
       });
     }
-    if(index<0){
+    if(index<0 && !explicitTid){
       index=_findPendingLiveToolCallIndex(inflight.toolCalls,{
         signature,
         name,
