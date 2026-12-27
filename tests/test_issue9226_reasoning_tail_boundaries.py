@@ -500,9 +500,9 @@ def test_real_stop_persists_the_complete_reasoning(outer_worker):
         for name, data in emitted[:cancel_index]
         if name == "reasoning" and isinstance(data, dict)
     )
-    assert before_cancel == "Let me thin", (
-        "reading Stop's snapshot must not release the live tail early, got "
-        f"{before_cancel!r}"
+    assert before_cancel == REASONING, (
+        "the whole reasoning delta must stream before Stop (its tail is not a "
+        f"marker opening at a word start), got {before_cancel!r}"
     )
     assert "reasoning" not in names[cancel_index + 1 :], (
         "Stop must keep the existing guard against late reasoning events, got "

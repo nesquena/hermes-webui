@@ -1345,6 +1345,14 @@ def _redact_text(text: str, *, _enabled: bool | None = None) -> str:
 # because they run to kilobytes.
 _STREAM_DELTA_WINDOW = 1024
 _STREAM_DELTA_PEM_WINDOW = 16384
+# How much of the ALREADY-EMITTED text to keep for the cross-frame check.
+# The longest literal marker is 22 characters ("authorization: bearer "), so
+# any marker split across a frame edge has its head inside this window.
+_STREAM_EMITTED_TAIL_LEN = 64
+# Replacement for a segment whose own mask comes up empty but whose head left
+# in an earlier frame. The joined text is a secret, this segment is its body:
+# there is no safe partial to show, so the whole segment is masked.
+_STREAM_SPLIT_SECRET_TEXT = "***"
 # A mask product sitting exactly at the buffer end means the secret it masks
 # is still growing. The local fallback (no Agent installed) keeps six leading
 # and four trailing characters visible — ``abcdef...wxyz`` — so the mask ends
@@ -1459,6 +1467,9 @@ class StreamDeltaRedactor:
         from api.config import load_settings
         self._enabled = bool(load_settings().get("api_redact_enabled", True))
         self._tail = ""
+        # Already-emitted text, kept so the next segment can be checked for a
+        # secret whose head crossed the frame edge (see _close_cross_frame_secret).
+        self._emitted_tail = ""
 
     @property
     def enabled(self) -> bool:
@@ -1480,6 +1491,12 @@ class StreamDeltaRedactor:
         if run is None:
             return ""
         lower_run = run.group(0).lower()
+        if not self._char_starts_a_token(text, run.start()):
+            # The whole run is held, so the run's start is what must open a
+            # token. A KEY-shaped run inside a word ("xxDB_PASS") is prose:
+            # holding it would split the word, and a secret split there is
+            # still caught by the cross-frame check.
+            return ""
         for keyword in _STREAM_ENV_KEYWORDS:
             upper = len(keyword) - 1
             for size in range(min(upper, len(lower_run)), 0, -1):
@@ -1496,10 +1513,27 @@ class StreamDeltaRedactor:
         at the very END of the text and the rest arrives with the next delta.
 
         So the held tail is exactly the longest suffix of *text* that is a
-        proper prefix of some marker. Ordinary text has no such suffix, so
-        nothing is held back and the delta is emitted verbatim — which is what
-        keeps a non-secret message from being split in the middle across two
-        frames.
+        proper prefix of some marker AND starts where a marker can start — at a
+        word boundary. Ordinary text has no such suffix, so nothing is held
+        back and the delta is emitted verbatim, which is what keeps a
+        non-secret message from being split across two frames.
+
+        Both restrictions are load-bearing for frame atomicity:
+
+        * The suffix must start where a token starts — after whitespace,
+          punctuation, or the stream start. ``sk-`` and ``mem0_`` open with
+          common letters/prefixes, so holding a mid-word match would split
+          most English words (``"dog"`` ending in ``g``, ``"time"`` ending in
+          ``me``) at every delta boundary. A marker that reaches the browser
+          begins a token, so the boundary rule keeps every real marker while
+          leaving prose whole. A marker embedded mid-word is an identifier in
+          the one-shot pass too (``_CRED_RE`` is anchored with
+          ``(?<![A-Za-z0-9_-])``), so nothing is held for it.
+        * The head of the held suffix is remembered after release, so a marker
+          whose opening characters crossed a frame edge without being held is
+          still caught: the next segment is masked when the joined text is a
+          secret and the segment alone is not
+          (:meth:`_close_cross_frame_secret`).
 
         The comparison is CASE-INSENSITIVE: the marker table stores the
         canonical lower-case spelling, while a provider can capitalise the
@@ -1511,14 +1545,10 @@ class StreamDeltaRedactor:
         Env key names are matched separately (:meth:`_stream_env_key_prefix_tail`)
         because their trigger is a regex over the whole keyword, not a literal.
 
-        A ONE-character suffix is held too, even though it splits ordinary
-        words ending in a marker's first letter ("this", "check"). The split
-        is frame-level only — the client concatenates token frames into one
-        prose row, and process-row matching is prefix-based, so nothing visible
-        changes. The alternative is a silent leak: a marker whose first
-        character arrives alone ("s" then "k-…") would already be released,
-        and the key's body would reach the browser with no marker left for
-        _redact_text to recognise. Security wins over frame atomicity.
+        This is the deliberate trade: a delta ending in a marker prefix at a
+        word start is held (and released by the next delta or the flush), so a
+        split secret cannot leak its opening characters. Content integrity and
+        frame boundaries are preserved for ordinary prose.
         """
         if not text:
             return ""
@@ -1528,14 +1558,42 @@ class StreamDeltaRedactor:
             canonical = marker.lower()
             upper = len(canonical) - 1
             for size in range(min(upper, len(text)), 0, -1):
-                if canonical.startswith(lower[-size:]):
+                if not canonical.startswith(lower[-size:]):
+                    continue
+                if self._prefix_starts_at_word_boundary(text, size):
                     if size > len(best):
                         best = text[-size:]
-                    break
+                # A longer suffix already failed the boundary test, and every
+                # shorter suffix of the same text starts later in the word, so
+                # none of them can be a marker opening either.
+                break
         env_tail = self._stream_env_key_prefix_tail(text)
         if len(env_tail) > len(best):
             best = env_tail
         return best
+
+    def _prefix_starts_at_word_boundary(self, text: str, size: int) -> bool:
+        """Whether the last *size* characters of *text* open a token."""
+        return self._char_starts_a_token(text, len(text) - size)
+
+    def _char_starts_a_token(self, text: str, start: int) -> bool:
+        """Whether position *start* in *text* can begin a token.
+
+        A secret that a provider splits across deltas begins where a token
+        begins — after whitespace, punctuation, or the start of the stream. A
+        marker-shaped run in the MIDDLE of a word (``"dog"`` ending in ``g``,
+        ``"time"`` ending in ``me``) is prose, and holding it would split the
+        word across two frames.
+        """
+        if start > 0:
+            previous = text[start - 1]
+        else:
+            # The run starts at the buffer edge: the previous character, if
+            # any, left in an earlier frame.
+            previous = self._emitted_tail[-1:] if self._emitted_tail else ""
+        if not previous:
+            return True
+        return not (previous.isalnum() or previous == "_")
 
     def _mask_runs_to_buffer_end(self, buf: str, start: int) -> bool:
         """True when the secret opening at *start* continues to the buffer end.
@@ -1628,22 +1686,66 @@ class StreamDeltaRedactor:
         if cut <= 0:
             self._tail = buf
             return ""
+        raw_emitted = buf[:cut]
         try:
-            emitted = _redact_text(buf[:cut], _enabled=True)
+            emitted = _redact_text(raw_emitted, _enabled=True)
         except Exception:
             # The policy changed after the start scan. Keep the complete buffer
             # for the next healthy feed instead of surfacing a mid-stream error.
             self._tail = buf
             return ""
+        emitted = self._close_cross_frame_secret(raw_emitted, emitted)
         self._tail = buf[cut:]
+        self._remember_emitted(emitted)
         return emitted
+
+    def _close_cross_frame_secret(self, raw: str, masked: str) -> str:
+        """Mask a secret whose head already left in an earlier frame.
+
+        The tail window holds a marker prefix at a token start, so a split
+        secret is normally held until its marker completes. Two cases slip
+        past it: the marker's opening characters sat mid-word (not held, by
+        the boundary rule), or the segment reaches the window edge. Neither
+        piece is a secret on its own, so ``_redact_text`` leaves both verbatim
+        and the browser would reassemble the whole key.
+
+        Re-scan the remembered emitted head together with this segment. When
+        the joined text is maskable where the segment alone is not, the frame
+        edge cut a secret in two and this segment is its body: emit no partial
+        of it.
+        """
+        if not raw or not masked or not self._emitted_tail:
+            return masked
+        if masked != raw:
+            # This segment already carried a mask of its own; nothing to add.
+            return masked
+        joined = self._emitted_tail + raw
+        try:
+            masked_joined = _redact_text(joined, _enabled=True)
+        except Exception:
+            # Safety cannot be established across the frame edge: fail closed.
+            return _STREAM_SPLIT_SECRET_TEXT
+        if masked_joined == joined:
+            return masked
+        return _STREAM_SPLIT_SECRET_TEXT
+
+    def _remember_emitted(self, emitted: str) -> None:
+        """Keep the last few emitted characters for the cross-frame check."""
+        if not emitted or not self._enabled:
+            return
+        self._emitted_tail = (self._emitted_tail + emitted)[-_STREAM_EMITTED_TAIL_LEN:]
 
     def flush(self) -> str:
         """Release the held tail when the stream settles (done/apperror/end)."""
         tail, self._tail = self._tail, ""
         if not self._enabled or not tail:
             return tail
-        return _redact_stream_tail(tail)
+        released = _redact_stream_tail(tail)
+        # The released tail can still be the body of a secret whose head left
+        # in an earlier frame; the same cross-frame check applies here.
+        released = self._close_cross_frame_secret(tail, released)
+        self._remember_emitted(released)
+        return released
 
     def snapshot_tail(self) -> str:
         """Return the redacted held tail without releasing it.

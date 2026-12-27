@@ -691,19 +691,24 @@ def test_gateway_reasoning_redaction_opt_out_streams_verbatim(monkeypatch):
     )
 
 
-# ── Ordinary text must not be LOST; the frame edge may split ──────────────
+# ── Ordinary text keeps its frame boundaries; markers at word starts hold ──
 #
 # The tail window exists to protect a marker whose PREFIX arrived before the
-# rest of it — including a marker whose FIRST character arrived alone. That
-# means a delta ending in a marker's opening letter ("...check", "...this")
-# is held for one frame and released by the next delta or the flush.
+# rest of it. It must hold that prefix without splitting ordinary prose, so a
+# suffix is held only when it BOTH is a proper prefix of a marker AND starts
+# where a token starts (after whitespace, punctuation, or the stream start).
 #
-# This is the deliberate trade: the front end concatenates token frames into
-# a single prose row and matches content rows by PREFIX, so a split is
-# invisible on screen — while releasing the character would leak the first
-# character of a split secret ("s" then "k-…" puts the key body in the clear
-# with no marker left for _redact_text to recognise). Content integrity is
-# the contract; frame wholeness is not.
+# Both halves matter:
+#   * "…check", "…dog" end in a marker's opening letter mid-word. They are
+#     prose; holding them split most English words at every delta boundary,
+#     which is the ordering regression the browser gate caught.
+#   * "key s" ends in a marker's opening letter AT A WORD START. That is how a
+#     split secret arrives ("s" then "k-…"), so it is held and the key never
+#     reaches the browser.
+#
+# A marker embedded mid-word ("xxs" then "k-…") is not held by the window; the
+# cross-frame check (_close_cross_frame_secret) masks the following segment
+# when the joined text proves to be a secret.
 
 
 def test_ordinary_text_is_never_lost_even_when_the_frame_splits():
@@ -746,26 +751,69 @@ def test_marker_prefix_at_the_end_is_held_until_the_next_delta():
     assert secret not in first + rest, "the split secret leaked in the clear"
 
 
-def test_one_character_suffix_is_held_so_a_split_marker_cannot_leak():
-    """A trailing marker first-letter IS held — security over frame atomicity.
+def test_mid_word_trailing_letter_does_not_split_the_frame():
+    """A word ending in a marker's opening letter is emitted whole.
 
-    The previous contract never held a single character, because holding
-    "k" splits every ordinary word ending in one. That reasoning ignored the
-    leak: a marker whose first character arrives in its own delta ("s" then
-    "k-…") was already released, and the key body reached the browser with
-    no marker for _redact_text to recognise. The split is frame-level only
-    — the client concatenates frames and matches rows by prefix — so the
-    cost is invisible while the leak was not.
+    Holding that letter split most English words at every delta boundary
+    ("do" | "g", "thi" | "s"), and the client renders those frames as one
+    prose row — so the only observable effect was a broken frame sequence.
+    The letter cannot start a marker mid-word, so it is prose and goes out
+    with its word.
     """
-    for word in ("a quick check", "ok", "look"):
+    for word in ("a quick check", "ok", "look", "the lazy dog", "Let me think"):
         red = _redactor()
         first = red.feed(word)
-        assert first + red.flush() == word, (
-            f"content must survive the split: {first!r}"
+        assert first == word, (
+            f"an ordinary delta must not be split across frames: {first!r}"
         )
-        assert first != word, (
-            f"the trailing marker letter must be held, got {first!r}"
-        )
+        assert red.flush() == "", "nothing is held, so the flush is empty"
+
+
+def test_word_start_single_letter_is_held_so_a_split_marker_cannot_leak():
+    """A marker's opening letter AT A WORD START is still held.
+
+    That is how a split secret arrives — a provider can end a delta right
+    after the marker's first character ("… s" then "k-abc…"). Holding it at
+    the word start keeps the key out of the browser; the following delta
+    completes the marker and ``_redact_text`` masks the value.
+    """
+    secret = _FAKE_SK
+    red = _redactor()
+    first = red.feed("key " + secret[0])
+    assert first == "key ", (
+        f"the marker's opening letter at a word start must be held, got {first!r}"
+    )
+    rest = red.feed(secret[1:]) + red.flush()
+    assert secret not in first + rest, "the split secret leaked in the clear"
+
+
+def test_streaming_path_keeps_ordinary_text_frame_for_frame(
+    fallback_only, monkeypatch, cleanup_test_sessions
+):
+    """The real local-Agent exit must emit one token frame per delta.
+
+    The browser appends token frames into one prose row, so splitting a delta
+    across two frames changes the observable frame sequence without changing
+    the text — the ordering regression the browser gate caught. Only a marker
+    prefix at a word start may be held; ordinary prose must keep its own frame
+    boundaries end to end through the production worker.
+    """
+    deltas = [
+        "The quick brown fox ",
+        "jumps over the lazy dog ",
+        "and then goes back home.",
+    ]
+    events = _drive_token_stream(monkeypatch, deltas)
+    frames = [
+        payload["text"]
+        for name, payload in ((item[0], item[1]) for item in events)
+        if name == "token"
+    ]
+
+    assert frames == deltas, (
+        f"token frames must match the deltas one for one, got {frames!r}"
+    )
+    assert "".join(frames) == "".join(deltas)
 
 
 # ── Paragraph boundaries: the held tail belongs to its own paragraph ──────
@@ -909,11 +957,10 @@ def test_interim_boundary_text_is_redacted_before_it_is_sent():
 def test_gateway_relay_without_a_redactor_still_emits_plain_tokens():
     """A caller that passes no redactor still runs and relays ordinary text.
 
-    A clean EOF ends the CONNECTION, not the run: the tail that could still
-    grow into a secret stays in the redactor for the reconnect, and the owning
-    stream releases it on done / stream_end. Drive the relay with an explicit
-    redactor so the same handoff is observable: the head is emitted, the
-    marker-opening tail is still held, and one flush returns it whole.
+    Ordinary prose must reach the browser frame-for-frame: ``"plain "`` then
+    ``"words"`` relays as exactly those two frames, because neither ends in a
+    marker prefix that starts a token. A clean EOF ends the CONNECTION, not
+    the run, so nothing is held for a reconnect here.
     """
     import json
     import threading
@@ -944,12 +991,11 @@ def test_gateway_relay_without_a_redactor_still_emits_plain_tokens():
         delta_redactor=red,
     )
 
-    assert "".join(emitted) == "plain word", (
-        f"the relay must emit ordinary tokens without releasing a marker "
-        f"prefix at EOF, got {emitted!r}"
+    assert emitted == ["plain ", "words"], (
+        f"ordinary tokens must relay one frame per delta, got {emitted!r}"
     )
-    assert red.flush() == "s", (
-        "the marker-opening tail must survive the EOF for the reconnect"
+    assert red.flush() == "", (
+        "no marker prefix started a token, so nothing is held at EOF"
     )
 
 

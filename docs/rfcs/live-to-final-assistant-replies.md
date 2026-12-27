@@ -303,6 +303,23 @@ boundaries. Reasoning tails flush at real tool and terminal boundaries;
 `reasoning.available` continues the same prose and must not flush between
 consecutive reasoning frames.
 
+The tail window holds a suffix only when it is BOTH a proper prefix of a marker
+AND starts where a token starts — after whitespace, punctuation, or the stream
+start. Ordinary prose therefore keeps its own frame boundaries: a delta ending
+in a marker's opening letter mid-word (`"…lazy dog"`, `"Let me think"`) is
+emitted whole, because the browser appends token frames into one prose row and
+a split delta changes the observable frame sequence without changing the text.
+A marker's opening letter at a word start (`"key s"` before `"k-abc…"`) is still
+held, which is how a split secret arrives, so the key never reaches the
+browser. This matches `_CRED_RE`, whose credential shapes are anchored with
+`(?<![A-Za-z0-9_-])`: a marker embedded mid-word is an identifier, not a key,
+in the one-shot pass and at every frame edge.
+
+The emitted tail is also remembered (bounded) so the next segment can be
+re-scanned together with it; if the joined text is a secret where the segment
+alone is not, the segment is masked rather than released. That is defence in
+depth for a marker whose head crossed a frame edge without being held.
+
 If the runtime redaction policy cannot be read or applied, the redactor holds
 text instead of assuming no plugin-registered secret can start there. A later
 healthy delta rescans the complete held buffer. If the policy is still
