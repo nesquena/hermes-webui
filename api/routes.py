@@ -14918,7 +14918,6 @@ from api.streaming import (
     generate_session_title_for_session,
     _compact_for_echo_compare,
     _CompactEchoIndex,
-    TurnTerminalPolicyUnavailable,
 )
 from api.gateway_chat import (
     GatewayExternalSessionReadOnly,
@@ -33178,6 +33177,10 @@ def _handle_chat_sync(handler, body):
         os.environ["HERMES_SESSION_KEY"] = s.session_id
     # #8517 all-r1 finding 4: the session's profile home is held from agent
     # construction through the end of run_conversation (closed in ``finally``).
+    # Imported with the terminal scope helpers below, from the module object in
+    # use now, so the error they raise is the class caught here.
+    from api.streaming import TurnTerminalPolicyUnavailable
+
     _sync_turn_scope = contextlib.ExitStack()
     try:
         AIAgent = require_ai_agent_class()

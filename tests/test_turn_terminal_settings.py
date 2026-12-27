@@ -927,11 +927,20 @@ def test_real_sync_chat_runs_with_its_profiles_backend(monkeypatch, tmp_path):
     assert ts.get_terminal_scope() is None
 
 
-def test_real_sync_chat_with_unreadable_settings_returns_the_message(monkeypatch, tmp_path):
+@pytest.mark.parametrize("module_reloaded", [False, True], ids=["same-module", "module-reloaded"])
+def test_real_sync_chat_with_unreadable_settings_returns_the_message(monkeypatch, tmp_path, module_reloaded):
     ts = pytest.importorskip("terminal_backends.terminal_scope")
     if not hasattr(ts, "prepare_profile_terminal_scope"):
         pytest.skip("the installed Agent has no per-context terminal policies")
     import api.routes as routes
+
+    if module_reloaded:
+        # A reload of api.streaming after api.routes was imported (as one test of
+        # the SSE deadline does) gives the module a new error class.
+        monkeypatch.setattr(
+            streaming, "TurnTerminalPolicyUnavailable",
+            type("TurnTerminalPolicyUnavailable", (RuntimeError,), {}),
+        )
 
     home = tmp_path / "work-home"
     home.mkdir()
