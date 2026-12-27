@@ -2189,10 +2189,10 @@ def profile_env_for_thread_readonly(
     ``_thread_local_env_value``) and must NOT mutate process-wide
     ``os.environ``. ``profile_env_for_background_worker`` mirrors the
     profile env into ``os.environ`` because agent bodies still have
-    Hermes readers that call ``os.getenv()`` directly; its ``_ENV_LOCK``
-    covers setup/restore only, not the body, so two interleaved scopes
-    (e.g. an HTTP handler thread and a concurrent streaming worker)
-    restore over each other's mirrored env. A pure read needs no such
+    Hermes readers that call ``os.getenv()`` directly. ``os.environ`` is
+    shared by every thread, so while scopes overlap (e.g. an HTTP handler
+    thread and a concurrent streaming worker) it shows the most recently
+    applied one's values. A pure read needs no such
     mirror: binding ``_thread_ctx`` alone is sufficient, and the state is
     per-thread, so concurrent requests on other threads never interfere.
 
@@ -2530,9 +2530,10 @@ def _reload_dotenv(home: Path):
 def _reload_process_env(home: Path, *, switch: bool = False) -> None:
     """Reload the server's own environment from *home* while turns may be running.
 
-    With *switch* the server also starts running as that profile. The change is
-    recorded as lasting, so a turn or worker that started earlier doesn't bring
-    the previous values back when it ends.
+    With *switch* the server also starts running as that profile. When *home* is
+    the profile the server itself runs as (always the case with *switch*), the
+    change is recorded as lasting, so a turn or worker that started earlier
+    doesn't bring the previous values back when it ends.
     """
     from api.streaming import _ENV_LOCK, _TURN_ENV_OVERLAY
 

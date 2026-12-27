@@ -618,6 +618,18 @@ def test_none_override_removes_the_variable_while_active():
     assert env == {KEY_A: "base", KEY_B: "b"}
 
 
+def test_apply_reads_every_previous_value_before_writing():
+    """On Windows, names that differ only in case are the same variable."""
+    env = os._Environ(
+        {"WEBUI_TEST_KEY": "server"}, lambda key: key.upper(), str, str, str,
+    )
+    overlay = _overlay(env)
+    overlay.apply("worker", {"WEBUI_TEST_KEY": None, "WebUI_Test_Key": "work"})
+    assert env["WEBUI_TEST_KEY"] == "work"
+    overlay.release("worker")
+    assert dict(env) == {"WEBUI_TEST_KEY": "server"}
+
+
 def test_rebase_keeps_a_value_changed_while_overrides_are_active():
     env = {KEY_A: "old"}
     overlay = _overlay(env)

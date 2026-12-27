@@ -241,6 +241,25 @@ class TestKeylessOnboarding:
             f"contain LM_API_KEY. Contents:\n{env_text}"
         )
 
+    def test_setup_reloads_the_env_through_the_turn_overlay(self, monkeypatch, tmp_path):
+        """The reload goes through ``_reload_process_env``, so a chat that was
+        already running doesn't bring the old values back when it ends."""
+        _install_fake_hermes_cli(monkeypatch)
+        _isolate_onboarding_writes(monkeypatch, tmp_path)
+        homes = []
+        monkeypatch.setattr(
+            profiles, "_reload_process_env", lambda home, **_kw: homes.append(Path(home))
+        )
+
+        from api import onboarding as ob
+        ob.apply_onboarding_setup({
+            "provider": "lmstudio",
+            "model": "qwen3-27b",
+            "base_url": "http://example.local:1234/v1",
+            "api_key": "",
+        })
+        assert homes == [tmp_path]
+
 
 class TestKeylessChatReady:
     """``provider_ready`` and ``chat_ready`` are True for key_optional providers."""

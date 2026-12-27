@@ -307,6 +307,22 @@ def test_apply_self_hosted_provider_setup_persists_ollama_base_url_and_active_mo
     assert calls == ["invalidate"]
 
 
+def test_apply_self_hosted_provider_setup_reloads_through_the_turn_overlay(isolated_self_hosted_env, monkeypatch):
+    """The reload goes through ``_reload_process_env``, so a chat that was already
+    running doesn't bring the old values back when it ends."""
+    tmp_path, _fake_config_path = isolated_self_hosted_env
+    homes = []
+    monkeypatch.setattr(profiles, "_reload_process_env", lambda home, **_kw: homes.append(Path(home)))
+    monkeypatch.setattr(onboarding, "invalidate_models_cache", lambda: None)
+    body = onboarding.apply_self_hosted_provider_setup({
+        "provider": "ollama",
+        "model": "qwen3:8b",
+        "base_url": "http://127.0.0.1:11434/v1",
+    })
+    assert body["ok"] is True
+    assert homes == [tmp_path]
+
+
 def test_apply_self_hosted_provider_setup_persists_lmstudio_base_url_and_active_model(isolated_self_hosted_env, monkeypatch):
     _tmp_path, fake_config_path = isolated_self_hosted_env
     calls = []
