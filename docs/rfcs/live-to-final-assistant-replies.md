@@ -303,17 +303,36 @@ boundaries. Reasoning tails flush at real tool and terminal boundaries;
 `reasoning.available` continues the same prose and must not flush between
 consecutive reasoning frames.
 
-The tail window holds a suffix only when it is BOTH a proper prefix of a marker
-AND starts where a token starts — after whitespace, punctuation, or the stream
-start. Ordinary prose therefore keeps its own frame boundaries: a delta ending
-in a marker's opening letter mid-word (`"…lazy dog"`, `"Let me think"`) is
-emitted whole, because the browser appends token frames into one prose row and
-a split delta changes the observable frame sequence without changing the text.
-A marker's opening letter at a word start (`"key s"` before `"k-abc…"`) is still
-held, which is how a split secret arrives, so the key never reaches the
-browser. This matches `_CRED_RE`, whose credential shapes are anchored with
-`(?<![A-Za-z0-9_-])`: a marker embedded mid-word is an identifier, not a key,
-in the one-shot pass and at every frame edge.
+The tail window normally holds a suffix only when it is BOTH a proper prefix
+of a marker AND starts where a token starts — after whitespace, punctuation,
+or the stream start. Ordinary prose therefore keeps its own frame boundaries:
+a delta ending in a marker's opening letter mid-word (`"…lazy dog"`,
+`"Let me think"`) is emitted whole, because the browser appends token frames
+into one prose row and a split delta changes the observable frame sequence
+without changing the text. A marker's opening letter at a word start
+(`"key s"` before `"k-abc…"`) is still held, which is how a split secret
+arrives, so the key never reaches the browser. This matches `_CRED_RE`, whose
+credential shapes are anchored with `(?<![A-Za-z0-9_-])`.
+
+Two marker families are deliberately exempt from that boundary rule because
+their one-shot fallback patterns have no left anchor: embedded AWS access keys
+(`AKIA…`) and `Authorization: Bearer …` / `Authorization: Bot …` headers. A
+split inside either family must be held even mid-word; holding it only at a
+word boundary would release the marker head before the complete shape exists.
+
+Runtime policy patterns contribute literal prefixes too. The Agent compiler
+wraps each accepted prefix in a non-capturing group, so the stream extracts
+those leading literals and scans both complete occurrences and their proper
+prefixes. This keeps a secret pinned when a delta boundary falls anywhere
+inside its opening literal, including when `_PREFIX_SUBSTRINGS` is empty.
+Policy prefixes retain the matcher's word-boundary rule so ordinary prose is
+not split mid-word.
+
+An unterminated PEM block is also a live secret, not a false-positive marker.
+Once its `BEGIN` header arrives, its body remains pinned past the ordinary PEM
+window until `END` arrives or the stream settles; the fallback redactor's
+decision to leave a BEGIN-without-END block unchanged must not release the
+marker-free body.
 
 The env key-name hold is NOT boundary-restricted: the one-shot assignment
 pattern has no left anchor, so a name preceded by a lowercase letter

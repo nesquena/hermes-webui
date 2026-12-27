@@ -2548,3 +2548,157 @@ def test_local_agent_stop_cannot_snapshot_between_feed_and_snapshot_input_update
         "local Stop interleaving must persist the COMPLETE reasoning, got "
         f"{partials[-1]!r}"
     )
+
+
+# ── 17. Greptile P1 round: unterminated PEM, mid-word split markers, policy ──
+#
+# Three P1 findings on the review head:
+#   1. An unterminated PEM block (BEGIN arrived, END has not) whose body outruns
+#      _STREAM_DELTA_PEM_WINDOW: _mask_runs_to_buffer_end sees masked == segment
+#      (the fallback redactor deliberately keeps a BEGIN-without-END block
+#      unchanged) and classifies it as a false positive, so the cut unpins and
+#      every later marker-free body delta streams raw.
+#   2. A marker split inside a word (…AK | IAQ7…, i.e. the AKIA marker cut
+#      mid-word): the prefix tail is released because
+#      _prefix_starts_at_word_boundary fails, yet the one-shot
+#      pass masks the joined text mid-word (_EMBEDDED_AWS_ACCESS_KEY_RE and
+#      _AUTH_HDR_RE have no left anchor), so the partial marker and body leak
+#      before the cross-frame check can see a complete shape.
+#   3. A policy secret split 95/1 with _PREFIX_SUBSTRINGS empty: _stream_secret_starts
+#      only records a complete policy match, and _STREAM_MARKER_PREFIXES holds no
+#      literal for the plugin prefix, so the head is released, _emitted_tail drops
+#      it, and _close_cross_frame_secret never sees the whole secret.
+
+
+def test_unterminated_pem_body_is_held_past_the_pem_window(fallback_only):
+    """PEM BEGIN with no END yet: body beyond the PEM window must stay pinned.
+
+    The fallback redactor keeps a BEGIN-without-END block unchanged, so a
+    masked==segment verdict at the window edge is NOT a false positive — the
+    base64 body is a live secret whose END may arrive with a later delta.
+    Releasing it streams the marker-free body in the clear.
+    """
+    body = ("Q7MR2A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v2W3x4Y5z6" * 400)
+    pem = "-----BEGIN PRIVATE KEY-----\n" + body  # END never arrives in-stream
+    assert len(pem) > helpers._STREAM_DELTA_PEM_WINDOW
+
+    red = _redactor()
+    emitted = [red.feed(pem[i : i + 512]) for i in range(0, len(pem), 512)]
+    mid = "".join(emitted)
+
+    assert "-----BEGIN" not in mid, "the PEM header must not stream before its END"
+    assert body[-120:] not in mid, (
+        "the marker-free PEM body leaked once the buffer passed the PEM window"
+    )
+
+
+def test_mid_word_split_aws_key_never_releases_the_marker_head(fallback_only):
+    """A split AWS key whose marker sits mid-word must not leak either half.
+
+    The one-shot pass masks an embedded AKIA key (_EMBEDDED_AWS_ACCESS_KEY_RE
+    has no left anchor), so the split can legally begin mid-word; the tail
+    window must therefore hold the marker prefix mid-word too instead of
+    releasing "AK" and the following body before the cross-frame check sees a
+    complete shape.
+    """
+    secret = _FAKE_AKIA  # "AKIA" + 16 body chars
+    out = _stream(["xx" + secret[:2], secret[2:12], secret[12:] + " tail"])
+
+    assert secret not in out, "the split AWS key must not reassemble in the clear"
+    assert secret[:12] not in out, (
+        f"the marker head and body prefix leaked mid-word: {out!r}"
+    )
+
+
+@pytest.mark.parametrize("scheme", ["Bearer", "Bot"])
+def test_mid_word_split_authorization_header_prefix_is_held(fallback_only, scheme):
+    """A split Authorization header whose marker sits mid-word holds the prefix.
+
+    _AUTH_HDR_RE matches without a left anchor, so a provider may split the
+    Bearer/Bot header inside a word (``xxxAuthorization: Be`` | ``arer …``);
+    the first frame must release only the prose before the marker, never the
+    partial header.
+    """
+    value = _PLAIN_TOKEN_VALUE
+    red = _redactor()
+    first = red.feed("xxxAuthorization: " + scheme[:2])
+
+    assert first == "xxx", (
+        f"the split header prefix must be held, got {first!r}"
+    )
+    rest = red.feed(scheme[2:] + " " + value + " done") + red.flush()
+    out = first + rest
+    assert value not in out, "the header value must not reassemble in the clear"
+    assert value[-40:] not in out
+    assert "Authorization: " + scheme[:2] not in first, (
+        f"the partial header streamed raw in the first frame: {first!r}"
+    )
+
+
+def test_policy_secret_split_with_empty_substrings_stays_held(monkeypatch):
+    """A policy secret split 95/1 with substrings=() must not lose its start.
+
+    With _PREFIX_SUBSTRINGS empty and a matcher that only recognises the
+    complete secret, _stream_secret_starts records nothing until the whole
+    token arrives; the released head then falls out of the 64-char emitted
+    window, so the tail reassembles in the clear. The policy's literal prefix
+    must pin the cut from the first frame.
+    """
+    token = "nvapi" + "-" + ("Ab3xY9" * 16)[:89]  # 95 chars; needs the full {89} body
+    pattern = r"nvapi-[A-Za-z0-9]{89}"
+    state = _fake_plugin_policy(token, prefix_re=re.compile(pattern), substrings=())
+    monkeypatch.setattr(helpers, "_current_redaction_policy", lambda: state)
+
+    out = _stream([token[:94], token[94:] + " done"])
+
+    assert token not in out, "the split policy secret reassembled in the clear"
+    assert token[30:] not in out, (
+        "the policy secret's tail escaped once the head left the emitted window"
+    )
+    assert " done" in out, "the prose after the secret must still stream"
+
+
+@pytest.mark.parametrize("split", range(1, 7))
+def test_policy_secret_split_inside_compiled_literal_prefix(monkeypatch, split):
+    """Every split inside the Agent-compiled policy literal must stay pinned.
+
+    ``_PREFIX_RE`` wraps each accepted prefix in a non-capturing group. When
+    ``_PREFIX_SUBSTRINGS`` is empty, scanning only complete extracted literals
+    releases a head split inside ``nvapi-``; the following body chunks then
+    fall out of the bounded cross-frame window before the whole token matches.
+    """
+    token = "nvapi" + "-" + ("Ab3xY9" * 16)[:89]
+    pattern = (
+        r"(?<![A-Za-z0-9_-])"
+        r"((?:nvapi-[A-Za-z0-9]{89})|(?:sk-[A-Za-z0-9]{32}))"
+    )
+    state = _fake_plugin_policy(token, prefix_re=re.compile(pattern), substrings=())
+    monkeypatch.setattr(helpers, "_current_redaction_policy", lambda: state)
+
+    out = _stream([token[:split], token[split:50], token[50:] + " done"])
+
+    assert token not in out, "the split policy secret reassembled in the clear"
+    assert token[:50] not in out, (
+        "the compiled policy pattern released its head and first body chunk in the clear"
+    )
+    assert token[30:50] not in out, (
+        "the compiled policy pattern lost its start after the first two characters"
+    )
+    assert " done" in out, "the prose after the secret must still stream"
+
+
+def test_mid_word_split_redaction_keeps_ordinary_prose_whole(fallback_only):
+    """Control: the mid-word hold must not split ordinary words.
+
+    Only the marker families the one-shot pass masks WITHOUT a left anchor
+    (embedded AKIA, embedded Authorization header) may be held mid-word; words
+    ending in other markers' opening letters ("check"→ck, "dog"→g, "break"→ak
+    is NOT a marker prefix here) keep their frames.
+    """
+    for word in ("a quick check", "ok", "look", "the lazy dog", "Let me think"):
+        red = _redactor()
+        first = red.feed(word)
+        assert first == word, (
+            f"an ordinary delta must not be split across frames: {first!r}"
+        )
+        assert red.flush() == "", "nothing is held, so the flush is empty"

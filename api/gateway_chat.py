@@ -1251,7 +1251,6 @@ def _relay_gateway_run_events(
             # the browser and the replay journal reconstruct the whole key.
             # The reasoning flush therefore runs only for a REAL tool frame,
             # after translation proves which kind of frame this is.
-            flush_stream_delta_tail(delta_redactor, emit)
             translated = _gateway_tool_progress_event(payload)
             if translated:
                 event_name, event_payload = translated
@@ -1273,6 +1272,12 @@ def _relay_gateway_run_events(
                     # A real tool frame opens a new activity group, so the
                     # reasoning that produced it ends here: release the held
                     # reasoning tail BEFORE the tool frame.
+                    # #9226 (Greptile): the TOKEN tail belongs to the same
+                    # closed paragraph — release it before the tool row too,
+                    # preserving text order. Reasoning frames (above) never
+                    # reach this branch, so the split window stays open across
+                    # them.
+                    flush_stream_delta_tail(delta_redactor, emit)
                     flush_reasoning_tail()
                     _note_live_gateway_event(stream_id, event_name, event_payload)
                     emit(event_name, event_payload)

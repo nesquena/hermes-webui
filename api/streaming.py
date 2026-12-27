@@ -16058,8 +16058,12 @@ def _run_agent_streaming(
             def on_tool(*cb_args, **cb_kwargs):
                 nonlocal _reasoning_segments, _current_reasoning_idx, _tool_boundary_advanced
                 # #8901: the delta redactor's held tail belongs to the prose that
-                # produced it — release it before this tool frame opens a new group.
-                flush_stream_delta_tail(_delta_redactor, put)
+                # produced it — release it before a REAL tool frame opens a new
+                # group. #9226 (Greptile): the flush must wait until translation
+                # proves this is a real tool frame — reasoning.available /
+                # _thinking frames CONTINUE the same text stream, so flushing
+                # here would release a held ``sk-`` in the clear and the key body
+                # on the next token delta would have no marker left to key on.
                 event_type = None
                 name = None
                 preview = None
@@ -16122,6 +16126,9 @@ def _run_agent_streaming(
                 # A real tool frame closes the reasoning stream. Release its held
                 # tail before the tool row; reasoning.available frames returned above
                 # deliberately keep the same cross-delta redactor window.
+                # #9226: the TOKEN tail closes the same paragraph — release it
+                # here too (before the reasoning tail), preserving text order.
+                flush_stream_delta_tail(_delta_redactor, put)
                 _flush_reasoning_buffer()
 
                 # (#3587) Advance reasoning index at tool-call boundaries.

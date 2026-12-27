@@ -1376,6 +1376,210 @@ _STREAM_MARKER_PREFIXES = tuple(
 # The env pattern's key-name arms are ``[A-Z0-9_]{0,50}`` on both sides of the
 # keyword, so only a trailing upper-case run can be part of a matchable name.
 _STREAM_ENV_NAME_RUN_RE = _re.compile(r"[A-Z0-9_]{1,50}$")
+# Marker prefixes whose one-shot redaction does NOT require a token boundary:
+# ``_EMBEDDED_AWS_ACCESS_KEY_RE`` and ``_AUTH_HDR_RE`` match mid-word, so a
+# secret of that family can legally start mid-word and a provider may split it
+# there. The tail window must therefore hold such a prefix even when
+# ``_prefix_starts_at_word_boundary`` fails — otherwise a word ending in
+# "AK" followed by the key's body releases the marker head before the
+# cross-frame check ever sees a complete shape. All other markers are
+# boundary-anchored in the one-shot pass, so holding them mid-word would
+# split ordinary prose ("do" | "g").
+_STREAM_NO_BOUNDARY_MARKER_PREFIXES = frozenset((
+    "akia",
+    "authorization: bearer ",
+    "authorization: bot ",
+))
+
+
+def _matching_paren(pattern: str, start: int) -> int:
+    """Index of the ``)`` closing the ``(`` at *start*, or -1 when unbalanced."""
+    depth = 0
+    in_class = False
+    escaped = False
+    for i in range(start, len(pattern)):
+        ch = pattern[i]
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            continue
+        if ch == "[":
+            in_class = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _literal_prefix_of(part: str) -> str:
+    """Leading literal run of one top-level alternative branch.
+
+    Stops at the first regex structure that consumes characters in an
+    unpredictable way (character class, quantifier, group, anchor). Escaped
+    punctuation is literal; lookarounds and flag-only groups consume nothing
+    and are skipped so their following literals still count.
+    """
+    chars: list[str] = []
+    i = 0
+    n = len(part)
+    while i < n:
+        ch = part[i]
+        if ch == "\\":
+            nxt = part[i + 1] if i + 1 < n else ""
+            if nxt and not nxt.isalnum() and nxt != "_":
+                chars.append(nxt)
+                i += 2
+                continue
+            break  # \d \w \s \b …: character class / assertion, not a literal
+        if ch == "(":
+            close = _matching_paren(part, i)
+            if close == -1:
+                break
+            inner = part[i + 1 : close]
+            if inner.startswith(("?=", "?!", "?<=", "?<!")) or _re.fullmatch(
+                r"\?[aiLmsux-]+", inner
+            ):
+                i = close + 1
+                continue
+            break
+        if ch in "[]{}()*+?^$|.":
+            break
+        chars.append(ch)
+        i += 1
+    return "".join(chars)
+
+
+def _split_top_level_alternation(pattern: str) -> list[str]:
+    """Split *pattern* on ``|`` characters outside any ``(...)`` group."""
+    parts: list[str] = []
+    current: list[str] = []
+    depth = 0
+    in_class = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 < n:
+                current.append(pattern[i : i + 2])
+                i += 1  # the escaped character is consumed with its backslash
+            i += 1
+            continue
+        if in_class:
+            current.append(ch)
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            current.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            current.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            current.append(ch)
+            i += 1
+            continue
+        if ch == "|" and depth == 0:
+            parts.append("".join(current))
+            current = []
+            i += 1
+            continue
+        current.append(ch)
+        i += 1
+    parts.append("".join(current))
+    return parts
+
+
+@functools.lru_cache(maxsize=256)
+def _regex_literal_prefixes(pattern: str) -> tuple[str, ...]:
+    """Literal strings every match of *pattern* must start with.
+
+    The Agent policy's ``_PREFIX_RE`` may hold patterns whose ``_PREFIX_SUBSTRINGS``
+    pre-screen is empty; ``_stream_secret_starts`` can then only record a
+    *complete* match, so a secret split across deltas loses its start before
+    the head ever matches. Extracting each alternative's leading literal lets
+    the stream scan pin the cut from the first partial frame. A branch with no
+    extractable literal is skipped (the caller keeps today's complete-match-only
+    behaviour for it).
+
+    The real Agent matcher wraps every accepted plugin prefix in a
+    non-capturing group (``(?:a|b|…)``), and registration requires at least two
+    leading literal characters. Those group bodies are therefore candidates
+    too, not just the top level.
+    """
+    if not isinstance(pattern, str) or not pattern:
+        return ()
+    candidates = _split_top_level_alternation(pattern)
+    i = 0
+    in_class = False
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            i += 1
+            continue
+        if not pattern.startswith("(?:", i):
+            i += 1
+            continue
+        close = _matching_paren(pattern, i)
+        if close == -1:
+            break
+        candidates.extend(
+            _split_top_level_alternation(pattern[i + 3 : close])
+        )
+        i = close + 1
+    # A 1-character literal (a ``\.`` branch extracts just ".") would pin every
+    # ordinary sentence's period at every feed — the scan must be as tolerant as
+    # the existing _PREFIX_SUBSTRINGS pre-screen (shortest entries: "SG", "AQ")
+    # but never a bare punctuation mark.
+    prefixes = tuple(
+        dict.fromkeys(
+            prefix
+            for part in candidates
+            if (prefix := _literal_prefix_of(part))
+            and len(prefix) >= 2
+            and any(ch.isalnum() or ch == "_" for ch in prefix)
+        )
+    )
+    return prefixes
+
+
+@functools.lru_cache(maxsize=256)
+def _regex_literal_prefix_index(pattern: str, ignorecase: bool) -> tuple[int, frozenset[str]]:
+    """``(max_prefix_len, all_proper_prefixes)`` for the streaming tail scan."""
+    literals = _regex_literal_prefixes(pattern)
+    if ignorecase:
+        literals = tuple(literal.lower() for literal in literals)
+    prefixes = frozenset(
+        literal[:size]
+        for literal in literals
+        for size in range(1, len(literal))
+    )
+    return max((len(literal) for literal in literals), default=0), prefixes
 
 
 def _stream_secret_starts(text: str) -> tuple[list[int], set[int], bool]:
@@ -1424,6 +1628,23 @@ def _stream_secret_starts(text: str) -> tuple[list[int], set[int], bool]:
         prefix_re = policy[2]
         if prefix_re is not None:
             starts.extend(m.start() for m in prefix_re.finditer(text))
+            # Complete matches are not enough: a plugin pattern with an empty
+            # _PREFIX_SUBSTRINGS pre-screen leaves a split secret's start
+            # unrecorded until the WHOLE token arrives, and the released head
+            # then falls out of the emitted window (Greptile P1 #9226). Scan
+            # the pattern's leading literals so a partial frame still pins.
+            if prefix_re.flags & _re.IGNORECASE:
+                needle = lower
+                fold_literal = True
+            else:
+                needle = text
+                fold_literal = False
+            for literal in _regex_literal_prefixes(getattr(prefix_re, "pattern", "")):
+                candidate = literal.lower() if fold_literal else literal
+                idx = needle.find(candidate)
+                while idx != -1:
+                    starts.append(idx)
+                    idx = needle.find(candidate, idx + 1)
         for substring in policy[3] or ():
             if not isinstance(substring, str):
                 return starts, pem, False
@@ -1504,6 +1725,37 @@ class StreamDeltaRedactor:
                     return text[run.start():]
         return ""
 
+    def _stream_policy_prefix_tail(self, text: str) -> str:
+        """Hold a trailing partial literal from the runtime policy regex.
+
+        The Agent policy wraps each accepted prefix in a non-capturing group.
+        Scanning only complete extracted literals still leaks a split inside
+        the literal itself, so hold its proper prefixes as well. The policy
+        matcher is left-boundary anchored, just like ``_CRED_RE``; requiring
+        the same boundary here keeps ordinary prose whole.
+        """
+        try:
+            policy = _current_redaction_policy()
+            prefix_re = policy[2]
+            if prefix_re is None:
+                return ""
+            ignorecase = bool(prefix_re.flags & _re.IGNORECASE)
+            needle = text.lower() if ignorecase else text
+            max_len, prefixes = _regex_literal_prefix_index(
+                getattr(prefix_re, "pattern", ""), ignorecase
+            )
+            for size in range(min(max_len - 1, len(text)), 0, -1):
+                if needle[-size:] not in prefixes:
+                    continue
+                if self._prefix_starts_at_word_boundary(text, size):
+                    return text[-size:]
+                break
+            return ""
+        except Exception:
+            # The start scan already failed closed before this helper is
+            # reached; if the policy changes again, keep the complete buffer.
+            return text
+
     def _stream_marker_prefix_tail(self, text: str) -> str:
         """Return the trailing part of *text* that could still grow into a marker.
 
@@ -1557,19 +1809,24 @@ class StreamDeltaRedactor:
         for marker in _STREAM_MARKER_PREFIXES:
             canonical = marker.lower()
             upper = len(canonical) - 1
+            boundary_required = canonical not in _STREAM_NO_BOUNDARY_MARKER_PREFIXES
             for size in range(min(upper, len(text)), 0, -1):
                 if not canonical.startswith(lower[-size:]):
                     continue
-                if self._prefix_starts_at_word_boundary(text, size):
+                if (not boundary_required) or self._prefix_starts_at_word_boundary(text, size):
                     if size > len(best):
                         best = text[-size:]
-                # A longer suffix already failed the boundary test, and every
-                # shorter suffix of the same text starts later in the word, so
-                # none of them can be a marker opening either.
+                # A longer suffix already failed the boundary test (or the
+                # marker needs none), and every shorter suffix of the same
+                # text starts later in the word, so none of them can be a
+                # marker opening either.
                 break
         env_tail = self._stream_env_key_prefix_tail(text)
+        policy_tail = self._stream_policy_prefix_tail(text)
         if len(env_tail) > len(best):
             best = env_tail
+        if len(policy_tail) > len(best):
+            best = policy_tail
         return best
 
     def _prefix_starts_at_word_boundary(self, text: str, size: int) -> bool:
@@ -1614,6 +1871,13 @@ class StreamDeltaRedactor:
             # Safety cannot be established at the window edge; keep the pin.
             return True
         if masked == segment:
+            # An unterminated PEM block (BEGIN arrived, END has not) is KEPT
+            # unchanged by the fallback redactor, so masked==segment here does
+            # NOT prove the start never became a secret — the marker-free body
+            # is still live and its END may arrive with a later delta. Releasing
+            # it streams the whole block past the PEM window in the clear.
+            if "-----begin" in segment.lower() and "-----end" not in segment.lower():
+                return True
             return False  # nothing masked here: the start never became a secret
         # The fallback mask KEEPS the last four characters visible, so "the
         # masked text still ends in the segment's own tail" is exactly what a
