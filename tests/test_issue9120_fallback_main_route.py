@@ -78,3 +78,46 @@ def test_the_chat_worker_judges_fallbacks_by_the_connection_it_uses(monkeypatch)
     used = captured["init_kwargs"]
     assert [(route.get("base_url"), route.get("api_key")) for route in seen] == [
         (used["base_url"], used["api_key"])]
+
+
+def test_a_custom_fallback_is_judged_by_the_main_section_when_the_route_has_no_key(installation):  # noqa: F811
+    write_yaml(installation.profile, {
+        "model": {"provider": "deepseek", "default": "m1", "base_url": "https://mine.invalid/v1"}})
+    write_yaml(installation.managed, {"model": {"provider": "custom", "base_url": MAIN, "api_key": KEY}})
+    config.reload_config()
+    route = {"provider": "deepseek", "base_url": "https://mine.invalid/v1", "api_key": None}
+    with config.managed_provider_read_scope():
+        kept = config.managed_fallback_routes([SAME_HOST, DECLARED], main_route=route)
+    assert kept == [DECLARED]
+
+
+@pytest.mark.parametrize("fail_first", ["returned_error", "raised"])
+def test_a_retry_with_a_new_key_judges_the_fallbacks_again(monkeypatch, fail_first):
+    import api.streaming as streaming
+    from tests.test_issue1806_named_custom_provider_resolution import (
+        _KEYED_VS_LIST_CFG, _setup_production_composed_runtime)
+
+    routes_seen = []
+
+    def judge(chain, *, main_route=None):
+        routes_seen.append(main_route["api_key"])
+        return chain if len(routes_seen) == 1 else []
+
+    monkeypatch.setattr(streaming, "managed_fallback_routes", judge)
+    session_id = "session-9120-retry-" + fail_first
+    stream_id, queue, captured, restore = _setup_production_composed_runtime(
+        monkeypatch, {**_KEYED_VS_LIST_CFG, "fallback_providers": [SAME_HOST]}, {},
+        session_id=session_id, fail_first=fail_first)
+    try:
+        streaming.STREAMS[stream_id] = queue
+        streaming._run_agent_streaming(
+            session_id=session_id, msg_text="hello",
+            model="@custom:omni:antigravity/gemini-3.7-flash-tiered", workspace="/tmp", stream_id=stream_id)
+    finally:
+        streaming.STREAMS.pop(stream_id, None)
+        streaming.AGENT_INSTANCES.pop(stream_id, None)
+        restore()
+    first, retry = captured["init_kwargs_history"]
+    assert first["fallback_model"][0]["base_url"] == SAME_HOST["base_url"]
+    assert retry["fallback_model"] is None
+    assert routes_seen == [first["api_key"], retry["api_key"]]

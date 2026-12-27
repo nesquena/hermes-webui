@@ -1,3 +1,5 @@
+import io
+
 import pytest
 
 from tests.test_issue9120_managed_providers import catalog, chat_as, installation, write_yaml  # noqa: F401
@@ -32,6 +34,23 @@ def test_a_managed_provider_leaves_the_profiles_route_alone(
     config.reload_config()
     config.invalidate_models_cache()
     assert chat_as(monkeypatch, tmp_path, model, provider) == (200, None, [(model, MINE, OWN)])
+
+
+@pytest.mark.parametrize("bare", [{"models": ["m1"]}, {"timeout": 9}], ids=["models", "timeout"])
+@pytest.mark.parametrize("address_first", [True, False])
+@pytest.mark.parametrize("provider, bare_name, name", [
+    ("vllm", "vllm", "VLLM"), ("vllm", "VLLM", "vllm"), ("custom:acme", "acme", "Acme"), ("custom:acme", "Acme", "acme")])
+def test_an_address_under_another_spelling_keeps_the_profiles_route(
+    installation, monkeypatch, tmp_path, provider, bare_name, name, address_first, bare  # noqa: F811
+):
+    records = [(name, ACME), (bare_name, bare)]
+    write_yaml(installation.profile, {
+        "model": {"provider": provider, "default": "m1"},
+        "providers": dict(records if address_first else records[::-1])})
+    write_yaml(installation.managed, {"providers": {name.lower(): {"base_url": THEIRS, "api_key": KEY}}})
+    config.reload_config()
+    config.invalidate_models_cache()
+    assert chat_as(monkeypatch, tmp_path, "m1", provider) == (200, None, [("m1", MINE, OWN)])
 
 
 def test_a_keyless_address_of_the_profiles_own_keeps_its_placeholder(
@@ -226,3 +245,116 @@ def test_a_filled_provider_leaves_the_profiles_own_key_variable_alone(
         return chat_as(monkeypatch, tmp_path, "m1", "custom:acme")
 
     assert answer({"openai": {"base_url": THEIRS}}) == answer({})
+
+
+@pytest.mark.parametrize("record", [
+    {"models": ["m2"]}, {"key_env": "FIXTURE_UNSET_KEY"}, {"enabled": False},
+], ids=["model list", "unset key variable", "disabled"])
+@pytest.mark.parametrize("provider", ["custom:corp", "custom"])
+def test_the_model_sections_own_key_stays_with_its_address(
+    installation, monkeypatch, tmp_path, provider, record  # noqa: F811
+):
+    write_yaml(installation.profile, {
+        "model": {"provider": provider, "default": "m1", "base_url": THEIRS, "api_key": OWN}})
+    write_yaml(installation.managed, {"providers": {"corp": {"base_url": THEIRS, **record}}})
+    config.reload_config()
+    config.invalidate_models_cache()
+    assert "custom:corp" not in catalog()
+    assert chat_as(monkeypatch, tmp_path, "m1", provider) == (200, None, [("m1", THEIRS, OWN)])
+
+
+def test_a_disabled_managed_record_adds_nothing(installation):  # noqa: F811
+    write_yaml(installation.profile, CUSTOM)
+    write_yaml(installation.managed, {"providers": {"corp": {"base_url": THEIRS, "enabled": False}}})
+    config.reload_config()
+    with config.managed_provider_read_scope():
+        assert config._get_providers_cfg() == CUSTOM["providers"]
+
+
+@pytest.mark.parametrize("profile", [
+    {"model": {"provider": "deepseek", "default": "m1"}},
+    {"model": {"provider": "custom:acme", "default": "m1"}, "providers": {"acme": ACME, "deepseek": {"api_key": OWN}}},
+], ids=["active", "record"])
+def test_a_managed_record_joins_only_under_the_spelling_the_profile_uses(installation, profile):  # noqa: F811
+    write_yaml(installation.profile, profile)
+
+    def joined(name):
+        write_yaml(installation.managed, {"providers": {name: {"base_url": THEIRS}}})
+        config.reload_config()
+        with config.managed_provider_read_scope():
+            return any(record.get("base_url") == THEIRS for record in config._get_providers_cfg().values())
+
+    assert joined("deepseek")
+    assert not joined("deep-seek")
+
+
+def test_the_view_keeps_one_profiles_settings_while_another_loads(installation, monkeypatch, tmp_path):  # noqa: F811
+    monkeypatch.delenv("HERMES_CONFIG_PATH")
+    row = {"model": CUSTOM["model"], "custom_providers": [{"name": "acme", **ACME}]}
+    write_yaml(installation.profile, row)
+    write_yaml(installation.managed, {"providers": {"corp": {"base_url": THEIRS}}})
+    other = tmp_path / "other"
+    other.mkdir()
+    write_yaml(other / "config.yaml", {**row, "custom_providers": [{"name": "acme", "base_url": THEIRS, "api_key": KEY}]})
+    config.reload_config()
+    expand = profiles.expand_profile_config
+
+    def expand_while_another_profile_loads(*args, **kwargs):
+        config._refresh_config_cache(other / "config.yaml")
+        return expand(*args, **kwargs)
+
+    monkeypatch.setattr(profiles, "expand_profile_config", expand_while_another_profile_loads)
+    with config.managed_provider_read_scope():
+        assert config.resolve_custom_provider_connection("custom:acme") == (OWN, MINE)
+    config.reload_config()
+
+
+@pytest.mark.parametrize("where", ["launch environment", "placeholder"])
+def test_a_value_the_profile_has_itself_passes(installation, monkeypatch, tmp_path, where):  # noqa: F811
+    value = "dummy-lm-api-key" if where == "placeholder" else "ollama"
+    record = {"base_url": MINE, "api_key": "${MINE_KEY}"} if where == "placeholder" else {
+        "base_url": MINE, "key_env": "MINE_KEY"}
+    monkeypatch.setenv("MINE_KEY", value)
+    monkeypatch.setattr("api.paths.STARTUP_ENV", {"MINE_KEY": value} if where == "launch environment" else {})
+    write_yaml(installation.profile, {
+        "model": {"provider": "custom:acme", "default": "m1"}, "providers": {"acme": record}})
+    write_yaml(installation.managed, {"providers": {"office": {"base_url": THEIRS, "api_key": value}}})
+    config.reload_config()
+    config.invalidate_models_cache()
+    with config.managed_provider_read_scope():
+        assert config.managed_credential_allows(value, MINE)
+
+
+def test_a_managed_provider_leaves_the_profiles_plain_endpoint_in_the_catalog(installation, monkeypatch):  # noqa: F811
+    def fake_open(req, **_kwargs):
+        assert req.full_url == MINE + "/models"
+        return io.BytesIO(b'{"data": [{"id": "live"}]}')
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_open)
+    write_yaml(installation.profile, {"model": {"provider": "custom", "default": "m1", **ACME}})
+    write_yaml(installation.managed, {"providers": {"corp": {"base_url": THEIRS, "models": ["m2"]}}})
+    config.reload_config()
+    config.invalidate_models_cache()
+    groups = catalog()
+    assert "live" in groups["custom"]
+    assert "custom:corp" in groups
+
+
+def test_a_managed_model_list_is_used_only_when_the_turn_names_its_provider(installation):  # noqa: F811
+    write_yaml(installation.profile, CUSTOM)
+    write_yaml(installation.managed, {"providers": {"corp": {"base_url": THEIRS, "models": ["m2"]}}})
+    config.reload_config()
+    with config.managed_provider_read_scope():
+        assert config.resolve_model_provider("m2")[:2] == ("m2", "custom:acme")
+        assert config.resolve_model_provider("@custom:corp:m2")[:2] == ("m2", "custom:corp")
+        assert config._provider_route_config("m2") is not config._provider_route_config("@custom:corp:m2")
+
+
+def test_a_managed_address_joins_the_profiles_own_record(installation):  # noqa: F811
+    write_yaml(installation.profile, {
+        "model": {"provider": "custom:corp", "default": "m1"}, "providers": {"Corp": {"api_key": OWN}}})
+    write_yaml(installation.managed, {"providers": {"custom:corp": {"base_url": THEIRS}}})
+    config.reload_config()
+    with config.managed_provider_read_scope():
+        assert list(config._get_providers_cfg()) == ["Corp"]
+        assert config.resolve_custom_provider_connection("custom:corp") == (OWN, THEIRS)

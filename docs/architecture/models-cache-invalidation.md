@@ -46,11 +46,14 @@ The over-budget stale fallback (`_load_stale_models_cache_from_disk`) tolerates 
 The managed `providers` overlay is request-owned. Catalog and chat expand references
 and resolve `key_env` using the consuming profile; they do not write the overlay
 back through Settings. The profile's settings are read as they are without a
-managed file. A managed record joins the view only when it names an endpoint and
-the profile has none for that provider, under any spelling of its name. Its
+managed file. A managed record joins the view only when it is enabled, names an
+endpoint, and the profile has none for that provider under any spelling of its
+name. It also stays out when the profile's `model:` section uses the same address
+with a key of its own, and when the profile already uses the provider under
+another spelling (the Agent applies a managed record only under its own). Its
 `models` list feeds the catalog; it never moves another provider's chat. Only the managed `providers` mapping is merged into this
 view — a managed `custom_providers:` list or `model:` block is not applied by the
-scope.
+scope. The view is a copy, so another profile's request can't change it mid-turn.
 
 WebUI checks the credential a route carries against the managed file before it
 sends that credential. The rule: a credential that comes from the managed file
@@ -62,10 +65,12 @@ the values inside a mapping or list, a `key_cmd` command (read from the token
 source, never run) and every credential pool row. A managed value matches when
 it is the whole credential; one of 16 characters or more also matches inside a
 longer credential. A value the profile writes literally in its own
-`config.yaml` or `.env` is the profile's own and passes.
+`config.yaml` or `.env` is the profile's own and passes; so does one in the
+server's launch environment, for the root profile.
 
 The check runs for streaming and sync chat, the 401 self-heal retries, each
-fallback route (a refused fallback is left out of the chain), a route that
+fallback route (a refused fallback is left out of the chain, and a retry with a
+new key judges the chain again), a route that
 carries no key of its own (judged with the key the named record would supply),
 and WebUI's own catalog and live-model probes. This covers the routes and
 probes WebUI builds itself. Requests the Agent makes on its own are outside

@@ -14619,6 +14619,23 @@ def _refresh_cached_agent_primary_runtime_snapshot(agent) -> None:
             rt['is_anthropic_oauth'] = getattr(agent, '_is_anthropic_oauth')
 
 
+def _allowed_fallback_routes(entries, main_route, profile_name) -> list | None:
+    """The fallback entries this turn may switch to from ``main_route``, or None.
+
+    Each entry gets the primary route's managed credential verdict before the
+    Agent may switch to it. The primary scope has closed by now, so the check
+    enters its own (one managed read).
+    """
+    if not entries:
+        return None
+    from api import profiles as _profiles_api
+
+    with _profiles_api.profile_scope_for_detached_worker(
+        profile_name, "fallback route check", logger_override=logger
+    ), managed_provider_read_scope(profile_name):
+        return managed_fallback_routes(entries, main_route=main_route) or None
+
+
 def _run_agent_streaming(
     session_id,
     msg_text,
@@ -16475,17 +16492,10 @@ def _run_agent_streaming(
                         continue
                     _fallback_seen.add(_identity)
                     _fallback_chain.append(_fb_entry)
-            # Each fallback route gets the primary route's managed credential
-            # verdict before the Agent may switch to it. The primary scope has
-            # closed by now, so the check enters its own (one managed read).
-            if _fallback_chain:
-                with profiles_api.profile_scope_for_detached_worker(
-                    _resolved_profile_name, "fallback route check", logger_override=logger
-                ), managed_provider_read_scope(_resolved_profile_name):
-                    _fallback_chain = managed_fallback_routes(
-                        _fallback_chain, main_route=_runtime_bundle
-                    )
             _fallback_resolved = _fallback_chain or None
+            _fallback_resolved = _allowed_fallback_routes(
+                _fallback_resolved, _runtime_bundle, _resolved_profile_name
+            )
 
             # Build kwargs defensively — guard newer params so the WebUI
             # degrades gracefully when run against an older hermes-agent build.
@@ -17621,6 +17631,11 @@ def _run_agent_streaming(
                             _agent_kwargs['base_url'] = resolved_base_url
                             _agent_kwargs['model'] = resolved_model
                             _agent_kwargs['provider'] = resolved_provider
+                            # The new key gets its own verdict on each fallback.
+                            _fallback_resolved = _allowed_fallback_routes(
+                                _fallback_resolved, _runtime_bundle, _resolved_profile_name
+                            )
+                            _agent_kwargs['fallback_model'] = _fallback_resolved
                             _replace_session_db_in_kwargs(_agent_kwargs, _state_db_path)
                             if 'api_mode' in _agent_params:
                                 _agent_kwargs['api_mode'] = _runtime_bundle['api_mode']
@@ -19197,6 +19212,10 @@ def _run_agent_streaming(
                     _heal_kwargs['base_url'] = resolved_base_url
                     _heal_kwargs['model'] = resolved_model
                     _heal_kwargs['provider'] = resolved_provider
+                    _fallback_resolved = _allowed_fallback_routes(
+                        _fallback_resolved, _runtime_bundle, _resolved_profile_name
+                    )
+                    _heal_kwargs['fallback_model'] = _fallback_resolved
                     _replace_session_db_in_kwargs(_heal_kwargs, _state_db_path)
                     if 'api_mode' in _agent_params:
                         _heal_kwargs['api_mode'] = _runtime_bundle['api_mode']
