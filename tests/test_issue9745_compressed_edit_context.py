@@ -161,3 +161,27 @@ def test_default_alignment_preserves_unmatched_summary_fallback():
     )
 
     assert [row["content"] for row in out] == ["summary-1", "summary-2"]
+
+
+def test_edit_preserves_parallel_model_rows_when_display_text_differs():
+    session = Session(
+        session_id="parallel-9745",
+        messages=[
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "rendered answer"},
+            {"role": "user", "content": "edit me"},
+            {"role": "assistant", "content": "reply"},
+        ],
+        context_messages=[
+            {"role": "user", "content": "question with attachment"},
+            {"role": "assistant", "content": "original answer"},
+            {"role": "user", "content": "edit me with attachment"},
+            {"role": "assistant", "content": "reply"},
+        ],
+    )
+
+    truncate_session_at_keep(session, 2)
+
+    assert [row["content"] for row in session.context_messages] == [
+        "question with attachment", "original answer",
+    ]

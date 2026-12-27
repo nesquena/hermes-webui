@@ -804,8 +804,15 @@ def truncate_context_for_display_keep(
     # made wire-safe on the send path (streaming: ``_sanitize_messages_for_api``
     # strips unanswered tool_calls; gateway: it forwards no tool_calls/tool rows
     # at all), so we do not re-do that trimming here.
-    if len(ctx) == len(msgs) and not drop_when_only_unkept_match:
-        return _result(ctx[:keep], min(keep, len(ctx)) - 1)
+    if len(ctx) == len(msgs):
+        # Parallel model and display rows can differ in text. Only realign
+        # equal-length edits when a compaction carrier indicates divergence.
+        compressed = False
+        if drop_when_only_unkept_match:
+            from api.streaming import _replay_user_row_is_compaction_carrier
+            compressed = any(_replay_user_row_is_compaction_carrier(row) for row in ctx)
+        if not compressed:
+            return _result(ctx[:keep], min(keep, len(ctx)) - 1)
 
     def _row_signature(row: Any) -> tuple[str, ...] | None:
         if not isinstance(row, dict):
