@@ -63,3 +63,38 @@ def test_an_alias_named_managed_key_reaches_the_providers_official_endpoint(
     status, _type, built = chat_as(monkeypatch, tmp_path, "m1", provider)
     assert status == 200
     assert built == [("m1", official, key)]
+
+
+LAB = "https://lab.invalid/v1"
+OTHER = "https://other.invalid/v1"
+LAB_KEY = "managed-not-a-secret-000002"
+
+
+def _lab_record(path):
+    write_yaml(path, {"providers": {"mylab": {"base_url": LAB, "api_key": LAB_KEY}}})
+
+
+def test_the_last_readable_copy_belongs_to_its_managed_location(
+    installation, monkeypatch, tmp_path  # noqa: F811
+):
+    _lab_record(installation.managed)
+    config.reload_config()
+    assert not config.managed_credential_allows(LAB_KEY, OTHER)
+    elsewhere = tmp_path / "managed-elsewhere"
+    elsewhere.mkdir()
+    _malformed(elsewhere / "config.yaml")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(elsewhere))
+    config.reload_config()
+    assert config.managed_credential_allows(LAB_KEY, OTHER)
+
+
+def test_a_deleted_managed_file_clears_the_last_readable_copy(installation):  # noqa: F811
+    _lab_record(installation.managed)
+    config.reload_config()
+    assert not config.managed_credential_allows(LAB_KEY, OTHER)
+    installation.managed.unlink()
+    config.reload_config()
+    assert config.managed_credential_allows(LAB_KEY, OTHER)
+    _malformed(installation.managed)
+    config.reload_config()
+    assert config.managed_credential_allows(LAB_KEY, OTHER)
