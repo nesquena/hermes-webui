@@ -2098,7 +2098,7 @@ window.renderTranscript=function(container, messages, opts){
   window._applyVoiceModePref = _applyVoiceModePref;
 
   function _voiceSummaryModeValue(){
-    if(window._voiceModeSummarySupported===false) return 'off';
+    if(window._voiceModeSummarySupported!==true) return 'off';
     try{
       const value=localStorage.getItem('hermes-voice-mode-summary');
       return (value==='short'||value==='detailed')?value:'off';
@@ -2113,7 +2113,7 @@ window.renderTranscript=function(container, messages, opts){
 
   function _syncVoiceSummaryPicker(){
     if(!summaryPicker) return;
-    const supported=window._voiceModeSummarySupported!==false;
+    const supported=window._voiceModeSummarySupported===true;
     const current=_voiceSummaryModeValue();
     summaryPicker.setAttribute('aria-disabled',supported?'false':'true');
     summaryPicker.querySelectorAll('.voice-mode-picker-option').forEach(function(option){
@@ -2127,7 +2127,7 @@ window.renderTranscript=function(container, messages, opts){
 
   async function _applyVoiceSummaryMode(value){
     if(value!=='off'&&value!=='short'&&value!=='detailed') return;
-    if(window._voiceModeSummarySupported===false){
+    if(window._voiceModeSummarySupported!==true){
       if(typeof showToast==='function') showToast('Voice mode summaries are unavailable on gateway-backed sessions',3000);
       _syncVoiceSummaryPicker();
       return;
@@ -2146,7 +2146,7 @@ window.renderTranscript=function(container, messages, opts){
     }catch(_){
       if(typeof showToast==='function') showToast((typeof t==='function'?t('settings_save_failed'):'Save failed: ')+_voiceSummaryModeLabel(value),2500);
       const select=document.getElementById('settingsVoiceModeSummary');
-      if(select&&window._voiceModeSummarySupported!==false) select.value=previous;
+      if(select&&window._voiceModeSummarySupported===true) select.value=previous;
       _syncVoiceSummaryPicker();
       return;
     }
@@ -4564,9 +4564,9 @@ window._applyTitlebarProfileVisibility=_applyTitlebarProfileVisibility;
 
 function _mirrorSpeechSettingsFromServer(s){
   if(!s||typeof s!=='object') return;
-  const summarySupported = !(
-    s.voice_mode_summary_supported === false
-    || String(s.webui_chat_backend||'').toLowerCase()==='gateway'
+  const summarySupported = (
+    s.voice_mode_summary_supported === true
+    && String(s.webui_chat_backend||'').toLowerCase()!=='gateway'
   );
   window._voiceModeSummarySupported = summarySupported;
   if(!summarySupported){

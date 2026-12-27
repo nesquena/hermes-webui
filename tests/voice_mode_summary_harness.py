@@ -5,12 +5,15 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
 def _node():
     node = shutil.which("node")
-    assert node, "node is required for voice-mode behavior tests"
+    if not node:
+        pytest.skip("node is required for voice-mode behavior tests")
     return node
 
 
@@ -32,6 +35,7 @@ _PICKER_DRIVER = r"""
 const vm = require('vm');
 const fs = require('fs');
 const boot = fs.readFileSync(process.argv[2], 'utf8');
+const scenario = JSON.parse(process.argv[3] || '{}');
 const start = boot.indexOf('function _voiceModePrefEnabled(){');
 const end = boot.indexOf("  let _voiceModeState='idle';", start);
 if (start < 0 || end < 0) throw new Error('voice picker block not found');
@@ -94,7 +98,11 @@ const document = emitter({
   getElementById: (id) => id === 'settingsVoiceModeSummary' ? settingsSelect : null,
   elementFromPoint: (x, y) => x < 30 ? optList[0] : (x < 70 ? optList[1] : optList[2]),
 });
-const window = emitter({ innerWidth: 1024, innerHeight: 768, _voiceModeSummarySupported: true });
+const window = emitter({
+  innerWidth: 1024,
+  innerHeight: 768,
+  _voiceModeSummarySupported: Object.prototype.hasOwnProperty.call(scenario, 'supported') ? scenario.supported : true,
+});
 const sandbox = {
   console, setTimeout, clearTimeout, window, document, localStorage, modeBtn, summaryPicker,
   t: (key) => key,
@@ -119,6 +127,7 @@ vm.runInContext(src + `\n;globalThis.__test = {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 (async () => {
   sandbox.__test.init();
+  const initialDisabled = optList.map((o) => o.disabled);
   modeBtn._emit('pointerdown', { pointerType: 'mouse', button: 0, pointerId: 1, clientX: 10, clientY: 130 });
   await sleep(520);
   const opened = sandbox.__test.isOpen();
@@ -141,13 +150,18 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     select: settingsSelect.value, hidden: summaryPicker.hidden,
     deactivated: log.deactivated, active: sandbox.__test.isActive(), prevented,
   };
-  process.stdout.write(JSON.stringify({ opened, afterPointer, keyboardOpened, afterKeyboard }));
+  process.stdout.write(JSON.stringify({ opened, initialDisabled, afterPointer, keyboardOpened, afterKeyboard }));
 })().catch((err) => { console.error(err); process.exit(1); });
 """
 
 
-def run_picker_scenario(tmp_path: Path) -> dict:
-    return _run_driver(tmp_path, _PICKER_DRIVER, ROOT / "static" / "boot.js")
+def run_picker_scenario(tmp_path: Path, supported=True) -> dict:
+    return _run_driver(
+        tmp_path,
+        _PICKER_DRIVER,
+        ROOT / "static" / "boot.js",
+        json.dumps({"supported": supported}),
+    )
 
 
 _SW_DRIVER = r"""

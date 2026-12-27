@@ -408,6 +408,7 @@ def test_voice_summary_send_request_respects_voice_mode_and_backend_support(tmp_
         ({"active": True, "supported": True, "storage": {"hermes-voice-mode-summary": "off"}}, None),
         ({"active": False, "supported": True, "storage": {"hermes-voice-mode-summary": "short"}}, None),
         ({"active": True, "supported": False, "storage": {"hermes-voice-mode-summary": "short"}}, None),
+        ({"active": True, "supported": None, "storage": {"hermes-voice-mode-summary": "short"}}, None),
     ]
     for scenario, expected in cases:
         out = run_voice_summary_send(tmp_path, source, scenario)
@@ -475,6 +476,15 @@ def test_voice_picker_long_press_pointer_and_keyboard_behavior(tmp_path):
     assert out["afterKeyboard"]["deactivated"] == 1
     assert out["afterKeyboard"]["active"] is False
     assert out["afterKeyboard"]["prevented"] >= 2
+
+
+def test_voice_picker_fails_closed_when_support_is_unknown(tmp_path):
+    out = run_picker_scenario(tmp_path, supported=None)
+
+    assert out["initialDisabled"] == [True, True, True]
+    assert out["afterPointer"]["posts"] == []
+    assert out["afterPointer"]["storage"]["hermes-voice-mode-summary"] == "off"
+    assert out["afterPointer"]["select"] == "off"
 
 
 def test_gateway_backend_clearly_disables_voice_summary(monkeypatch):
