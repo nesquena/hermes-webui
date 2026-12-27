@@ -238,15 +238,22 @@ only via the "Load earlier messages" button when the user scrolls up).
    settle drains every pending steer, so the settle promotes ALL remaining
    entries unconditionally (the drain-flag gate can miss one whose emission
    raced the `done` event, and a non-permanent entry hides its stream row).
-2. Capture `_doneLiveScrollSnapshot` from live DOM
-3. Render with worklog kept open
-4. Collapse worklog in-place (DOM shrinks, e.g. 4592→4017px)
-5. Capture snapshot AFTER collapse
-6. Restore scroll:
-   - DOM shrank → preserve fraction: `(top+ch)/preSh * newSh - newCh`
-   - DOM grew → preserve bottom gap: `maxTop - preBottom`
+2. Capture `_doneLiveScrollSnapshot` from the live DOM before inline-steer-box
+   removal, keep-open arming, and the first settled render. Retain that snapshot
+   through the collapse; do not recapture from the intermediate expanded-worklog
+   DOM.
+3. Render the settled transcript with the worklog kept open, then disarm keep-open
+   and collapse the worklog in place.
+4. Restore the retained snapshot through `_renderMessagesWithScrollSnapshot` for
+   a fallback rebuild, or directly through `_restoreMessageScrollSnapshotSameFrame`
+   for an in-place finalize. The render-window restoration runs afterward.
+5. For a pinned follower, `_snapToTailIfPinned` synchronously cancels stale chase /
+   settle animation frames and targets the established tail floor. An unpinned
+   reader keeps their position; do not apply fraction or bottom-gap math to both
+   pin states.
 
-**Result:** No 575px jump-back to previous user prompt.
+**Result:** The retained live snapshot avoids the old 575px jump-back to the
+previous user prompt, while pinned followers finish at the current tail.
 
 ## Key Invariants
 
@@ -256,7 +263,9 @@ only via the "Load earlier messages" button when the user scrolls up).
    in the pending list.
 4. **Clean display** — OOB markers (header + footer + steer markers) stripped at render time.
 5. **Adjacent steers combine** — `prevText + '\n' + curText` into one row, previous hidden.
-6. **No done-jump** — snapshot captured after collapse, fraction-preserving restore.
+6. **No done-jump** — retain the live snapshot through settlement/collapse;
+   pinned readers use the synchronous tail snap, and unpinned readers keep their
+   position.
 7. **Steers never vanish** — promotion is drain-gated (`window._steerDrainPromoted`,
    plus inline-box presence via `_steerInlineBoxPresent`); at settle the done
    handler promotes ALL remaining pending entries unconditionally.
@@ -285,9 +294,14 @@ session with the same normalized text is already pending, return without pushing
 
 ### 4. Done-Event Jump-Back
 
-**Mistake:** Capturing the scroll snapshot BEFORE the worklog collapses, then restoring it after the DOM shrinks. Result: 575px jump-back to the previous user prompt.
+**Mistake:** Recapturing from the intermediate expanded-worklog DOM, or applying
+stale fraction/bottom-gap math after the collapse, can restore the wrong
+position and produce the 575px jump-back to the previous user prompt.
 
-**Fix:** Capture snapshot AFTER the worklog collapse. When DOM shrinks, preserve the fraction of content height. When DOM grows, preserve the bottom-relative gap.
+**Fix:** Capture the live snapshot before the first settled render and before
+keep-open/collapse, retain it through the collapse, and restore through the
+snapshot path. Do not recapture from the intermediate expanded-worklog DOM or
+apply one fraction/gap formula to both pin states.
 
 ### 5. Steer Disappearing
 
@@ -313,15 +327,15 @@ Tests live in:
 - `tests/test_steer_cancel_ordering.py` — steer cancellation ordering
 - `tests/test_steer_terminal_settlement.py` — steer terminal settlement
 - `tests/test_steer_worker_boundaries.py` — steer worker boundaries
+- `tests/test_pinned_restore_stale_bottom_gap.py` — hybrid pinned restore
 - `tests/test_issue3319_pinned_scroll_jump.py` — pinned scroll jump
 - `tests/test_jump_to_answer_scroll_settle.py` — jump-to-answer scroll settle
 
-Run tests:
-```bash
-HERMES_WEBUI_TEST_STATE_DIR=/tmp/hwui-test-state /tmp/hwui-venv/bin/python -m pytest tests/test_real_steer.py tests/test_steer_active_run_identity.py tests/test_steer_cancel_ordering.py tests/test_steer_terminal_settlement.py tests/test_steer_worker_boundaries.py tests/test_issue3319_pinned_scroll_jump.py tests/test_jump_to_answer_scroll_settle.py -q
-```
-
-143 tests should pass.
+The complete scroll regression set and manual checklist are in
+`architecture/transcript-auto-follow-scroll.md`. Run the affected files with
+`./scripts/test.sh` and an isolated writable `HERMES_WEBUI_TEST_STATE_DIR`;
+set `HERMES_WEBUI_TEST_PYTHON` to a supported Python 3.11–3.13 interpreter if
+the runner cannot find one. The exact test count depends on the selected files.
 
 ## Commit History
 
