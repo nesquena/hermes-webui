@@ -19386,11 +19386,41 @@ function _renderAnchorSceneRowsIntoWorklog(group, rows, opts){
   for(const row of rows){
     const key=_anchorSceneDataRowKey(row,'');
     const previous=key?existing.get(key):null;
-    const signature=_anchorSceneToolRenderSignature(row,opts);
-    const node=signature&&previous&&previous._anchorToolRenderSignature===signature
-      ? previous : _anchorSceneNodeForRow(row,opts);
+    let node=null;
+    let refreshedThinking=false;
+    // Compact live thinking rows already have the card markup we need. Refresh
+    // their text in place instead of detaching/reappending the row on every
+    // reasoning delta; that replacement moves the transcript scroll position.
+    // Keep settled rows and the transparent renderer on their existing paths,
+    // and fall back to a full build when the DOM or helper is unavailable.
+    if(row.role==='thinking'&&previous&&opts&&opts.live&&!opts.settled&&
+        (typeof window==='undefined'||window._showThinking!==false)&&
+        typeof _renderThinkingInto==='function'&&previous.querySelector&&
+        previous.getAttribute&&previous.getAttribute('data-live-stream-owned')!=='1'&&
+        !(previous.classList&&previous.classList.contains('transparent-event-row'))){
+      const text=String(row.text||row.thinking&&row.thinking.text||'').trim();
+      const pre=previous.querySelector('.thinking-card-body pre');
+      const livePrevious=previous.getAttribute('data-live-thinking-row')==='1'||
+        (previous.closest&&previous.closest('[data-live-anchor-scene-owner="1"]'));
+      if(text&&pre&&livePrevious){
+        _renderThinkingInto(previous,text);
+        node=previous;
+        refreshedThinking=true;
+      }
+    }
+    if(!node){
+      const signature=_anchorSceneToolRenderSignature(row,opts);
+      node=signature&&previous&&previous._anchorToolRenderSignature===signature
+        ? previous : _anchorSceneNodeForRow(row,opts);
+      if(signature&&node) node._anchorToolRenderSignature=signature;
+    }
+    if(refreshedThinking){
+      node.setAttribute('data-anchor-row-id',String(row.row_id||row.local_id||''));
+      if(row.local_id) node.setAttribute('data-anchor-local-id',String(row.local_id));
+      node.setAttribute('data-anchor-row-role',String(row.role||'activity'));
+      node.setAttribute('data-anchor-source-event-type',String(row.source_event_type||''));
+    }
     if(!node) continue;
-    if(signature) node._anchorToolRenderSignature=signature;
     if(row.role==='tool'){
       if(!currentTools){
         const parent=previous&&previous.closest('.wl-step-tools[data-worklog-tools="1"]');
@@ -22751,12 +22781,14 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
       // readers (>120px behind).
       el.scrollTop=(preBottom<=120)?effMaxTop:Math.max(0,Math.min(effMaxTop-preBottom,effMaxTop));
     } else {
-      // GREW: the reader was NOT clamped — preserve prevTop and let the
-      // chase glide to the new tail. Snapping to effMaxTop when
-      // preBottom<=120 covers the measured 60-110px gap in one write,
-      // defeating the smooth glide (chase sees diff=0). Leave the
-      // position; the velocity integrator carries the reader down.
-      el.scrollTop=Math.min(prevTop,effMaxTop);
+      // GREW: the reader was NOT clamped — preserve the live position and let
+      // the chase glide to the new tail. A delayed snapshot can be older than
+      // the position the chase has already reached; replaying snapshot.top here
+      // moves the reader UP by a pixel and starts the visible vibration.
+      // Without an active chase, retain the existing snapshot restore. With an
+      // active chase, write the live position instead of the older snapshot top.
+      const restoreTop=chaseActive?el.scrollTop:prevTop;
+      el.scrollTop=Math.min(restoreTop,effMaxTop);
     }
   } else {
     // Cold path: target the POST-rebuild tail exactly — see the contract

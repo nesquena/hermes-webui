@@ -212,3 +212,36 @@ def test_restore_snapshot_preserves_position_during_active_scroll_up():
     assert m_cold["scrollPinned"] is True and m_cold["userUnpinned"] is False, (
         f"Cold-path restore keeps the reader pinned: {m_cold}"
     )
+
+
+@_node_tests
+def test_active_chase_restore_does_not_replay_stale_snapshot_top():
+    """A delayed restore must not move an active chase back to its older top."""
+    restore = function_body(UI_JS, "_restorePinnedMessageScrollSnapshot")
+    script = f"""
+    const el = {{ scrollHeight: 1200, clientHeight: 300, scrollTop: 900 }};
+    function $(id) {{ return el; }}
+    let _messageUserUnpinned = false;
+    let _scrollPinned = true;
+    let _nearBottomCount = 0;
+    let _lastScrollTop = null;
+    let _lastMessageClientHeight = null;
+    let _readerScrollDir = 0;
+    let _readerScrollDirMs = 0;
+    let now = 0;
+    global.performance = {{ now: () => now }};
+    let _smoothFollowRAF = 1;
+    {_glide_consts()}
+    {restore}
+    const snap = {{ pinned: true, userUnpinned: false, top: 899, bottom: 1, scrollHeight: 1200 }};
+    const ret = _restorePinnedMessageScrollSnapshot(snap);
+    console.log(JSON.stringify({{
+      ret, scrollTop: el.scrollTop, lastScrollTop: _lastScrollTop, pinned: _scrollPinned
+    }}));
+    """
+    m = _run_node(script)
+    assert m["ret"] is True, m
+    assert m["scrollTop"] == 900, (
+        f"Active chase was pulled back to stale snapshot top {m['scrollTop']} instead of 900: {m}"
+    )
+    assert m["lastScrollTop"] == 900 and m["pinned"] is True, m

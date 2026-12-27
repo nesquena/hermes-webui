@@ -86,6 +86,17 @@ def test_deepseek_reasoning_deltas_keep_one_live_row_owner():
 
 
 @pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_compact_reasoning_deltas_keep_same_live_row_owner():
+    """Compact Worklog reasoning must not detach/reappend its live row per delta."""
+    result = _run_reasoning_scene(activity_mode="compact_worklog")
+
+    assert result["first_text"] == "Plan"
+    assert result["second_text"] == "Plan step"
+    assert result["same_node"] is True
+    assert result["live_reasoning_rows"] == 1
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
 def test_reasoning_uses_visible_fallback_when_anchor_declines_first_paint():
     result = _run_reasoning_scene(fail_first_anchor_render=True)
 
