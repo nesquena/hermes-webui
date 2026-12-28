@@ -4,6 +4,7 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -478,6 +479,43 @@ def test_upload_repairs_missing_asset_in_existing_revision(state, png):
 
     assert missing.read_bytes() == files["icon-192.png"]
     assert branding._complete_image(revision)
+
+
+def test_upload_retries_after_atomic_repair_failure(state, png, monkeypatch):
+    revision, files = branding.normalize_image(png)
+    branding._publish_image(revision, files)
+    missing = state[0] / "branding" / revision / "icon-192.png"
+    missing.unlink()
+    real_link = os.link
+    failed = False
+
+    def fail_once(*args, **kwargs):
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise OSError("simulated atomic publication failure")
+        return real_link(*args, **kwargs)
+
+    monkeypatch.setattr(os, "link", fail_once)
+    with pytest.raises(OSError, match="simulated atomic publication failure"):
+        branding._publish_image(revision, files)
+    assert not missing.exists()
+
+    branding._publish_image(revision, files)
+
+    assert missing.read_bytes() == files["icon-192.png"]
+    assert branding._complete_image(revision)
+
+
+def test_upload_refuses_existing_corrupt_asset(state, png):
+    revision, files = branding.normalize_image(png)
+    branding._publish_image(revision, files)
+    damaged = state[0] / "branding" / revision / "icon-192.png"
+    damaged.write_bytes(b"")
+
+    with pytest.raises(branding.BrandingError, match="Existing image revision is damaged"):
+        branding._publish_image(revision, files)
+    assert damaged.read_bytes() == b""
 
 
 def test_transient_image_read_failure_is_not_cached(http, state, png, monkeypatch):

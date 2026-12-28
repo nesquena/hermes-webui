@@ -137,21 +137,23 @@ _DRIVER = r"""
 const fs = require('fs');
 const src = fs.readFileSync(process.argv[2], 'utf8');
 
-function extractFunc(name) {
+function extractFunc(name, source = src) {
   const re = new RegExp('function\\s+' + name + '\\s*\\(');
-  const start = src.search(re);
+  const start = source.search(re);
   if (start < 0) throw new Error(name + ' not found');
-  let i = src.indexOf('{', start);
+  let i = source.indexOf('{', start);
   let depth = 1; i++;
-  while (depth > 0 && i < src.length) {
-    if (src[i] === '{') depth++;
-    else if (src[i] === '}') depth--;
+  while (depth > 0 && i < source.length) {
+    if (source[i] === '{') depth++;
+    else if (source[i] === '}') depth--;
     i++;
   }
-  return src.slice(start, i);
+  return source.slice(start, i);
 }
 
-global.document = { title: '' };
+const panels = fs.readFileSync(process.argv[4], 'utf8');
+const badge = { textContent: '', hidden: true };
+global.document = { title: '', getElementById: id => id === 'appTitlebarInstance' ? badge : null };
 global.window = {};
 
 // Pre-declare the decorator's remembered bindings so the eval'd bodies (each
@@ -162,6 +164,7 @@ let _lastInstanceTitleSuffix = '';
 eval(extractFunc('instanceDisplayName'));
 eval(extractFunc('_instanceTitleSuffix'));
 eval(extractFunc('_applyInstanceTitle'));
+eval(extractFunc('_syncInstanceNameBadge', panels));
 
 const payload = JSON.parse(process.argv[3]);
 
@@ -182,7 +185,10 @@ function reapply() {
 }
 
 window._instanceName = payload.instance_name;
+_syncInstanceNameBadge();
 const out = {};
+out.badge = badge.textContent;
+out.badgeHidden = badge.hidden;
 
 // 1. decorate
 out.decorated = ownerWrite(payload.base);
@@ -236,7 +242,7 @@ def _run_decorator(
         }
     )
     proc = subprocess.run(
-        [NODE, driver, str(UI_JS), payload],
+        [NODE, driver, str(UI_JS), payload, str(PANELS_JS)],
         capture_output=True,
         text=True,
         timeout=60,
@@ -325,6 +331,8 @@ def test_truncation_preserves_unicode_code_points(driver):
     out = _run_decorator(driver, "A" * 79 + "🚀")
 
     assert out["decorated"] == "Hermes • " + "A" * 79 + "🚀"
+    assert out["badge"] == "A" * 79 + "🚀"
+    assert not out["badgeHidden"]
     assert not any(0xD800 <= ord(char) <= 0xDFFF for char in out["decorated"])
 
 
