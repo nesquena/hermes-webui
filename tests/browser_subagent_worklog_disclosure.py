@@ -389,6 +389,55 @@ def _run_checks(page, fixtures: dict[str, dict], screenshot_dir: Path | None) ->
         if len(after_slide) != 2 or after_slide[0]["open"] is not False or after_slide[1]["open"] is not True:
             failures.append(f"check5: sliding window swapped saved disclosure across groups: {after_slide}")
 
+    # Check 6: the loaded window can start mid-turn. Earlier calls that join the same tool
+    # group, or a later visit that loads only its tail, must keep the explicit collapse.
+    earlier_calls = [
+        {"role": "user", "content": "Long pass"},
+        _tool_call(21), _tool_result(21),
+        _tool_call(22), _tool_result(22),
+    ]
+    later_calls = [_tool_call(23), _tool_result(23), _tool_call(24), _tool_result(24)]
+
+    def load_mid_turn_window(updated_at: float) -> None:
+        nav("other-webui")
+        fixtures["child-running"]["messages"] = list(later_calls)
+        fixtures["child-running"]["all_messages"] = list(earlier_calls + later_calls)
+        fixtures["child-running"]["messages_truncated"] = True
+        fixtures["child-running"]["messages_offset"] = len(earlier_calls)
+        fixtures["child-running"]["session"]["message_count"] = len(earlier_calls + later_calls)
+        fixtures["child-running"]["session"]["updated_at"] = updated_at
+        nav("child-running", force=True)
+
+    def load_earlier_calls() -> bool:
+        page.evaluate("() => _loadOlderMessages()")
+        ok = _wait_until(
+            page,
+            "() => document.querySelectorAll('#msgInner .tool-group .tool-card-row').length === 4",
+        )
+        page.wait_for_timeout(150)
+        return ok
+
+    reset_browser_state()
+    load_mid_turn_window(1700000310.0)
+    if explicitly_close_inner()["innerOpen"] is not False:
+        failures.append("check6: failed to collapse the mid-turn tool group")
+    if not load_earlier_calls():
+        failures.append("check6: _loadOlderMessages did not add the earlier calls to the group")
+    after_join = inspect_all_inner()
+    if len(after_join) != 1 or after_join[0]["open"] is not False or after_join[0]["aria"] != "false":
+        failures.append(f"check6: loading earlier calls reopened the collapsed group: {after_join}")
+
+    reset_browser_state()
+    load_mid_turn_window(1700000320.0)
+    if not load_earlier_calls():
+        failures.append("check6: _loadOlderMessages did not add the earlier calls before the collapse")
+    if explicitly_close_inner()["innerOpen"] is not False:
+        failures.append("check6: failed to collapse the fully loaded tool group")
+    load_mid_turn_window(1700000330.0)
+    after_tail = inspect_all_inner()
+    if len(after_tail) != 1 or after_tail[0]["open"] is not False or after_tail[0]["aria"] != "false":
+        failures.append(f"check6: a later mid-turn window reopened the collapsed group: {after_tail}")
+
     # Restore child-running fixture
     fixtures["child-running"].pop("all_messages", None)
     fixtures["child-running"].pop("messages_truncated", None)

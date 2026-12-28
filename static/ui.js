@@ -16376,18 +16376,24 @@ function _subagentOpenWorklogTurn(inner){
   const answered=!!last&&last.role==='assistant'&&!(Array.isArray(last.tool_calls)&&last.tool_calls.length)&&!!String(msgContent(last)||'').trim();
   return answered?null:lastTurn;
 }
-// Key persisted inner tool-group choices by durable tool-call or stream identity, never window index.
-function _toolGroupDisclosureKey(tg){
-  if(!tg||!tg.querySelectorAll) return '';
-  const rows=tg.querySelectorAll('.tool-card-row');
+// Durable tool-call keys in row order; the loaded window can start or grow mid-group.
+function _toolGroupCallKeys(tg){
+  const keys=[];
+  const rows=tg&&tg.querySelectorAll?tg.querySelectorAll('.tool-card-row'):[];
   for(let i=0;i<rows.length;i++){
     const row=rows[i];
     if(!row||!row.getAttribute) continue;
     const dk=String(row.getAttribute('data-tool-disclosure-key')||'').trim();
-    if(dk.startsWith('id:')&&dk.length>3) return `tool-group:call:${dk.slice(3)}`;
-    const tid=String(row.getAttribute('data-live-tid')||row.getAttribute('data-tool-call-id')||row.getAttribute('data-tool-id')||'').trim();
-    if(tid) return `tool-group:call:${tid}`;
+    const tid=dk.startsWith('id:')&&dk.length>3?dk.slice(3):String(row.getAttribute('data-live-tid')||row.getAttribute('data-tool-call-id')||row.getAttribute('data-tool-id')||'').trim();
+    if(tid) keys.push(`tool-group:call:${tid}`);
   }
+  return keys;
+}
+// Identify an inner tool group by durable tool-call or stream identity, never window index.
+function _toolGroupDisclosureKey(tg){
+  if(!tg||!tg.querySelectorAll) return '';
+  const calls=_toolGroupCallKeys(tg);
+  if(calls.length) return calls[0];
   const activity=tg.closest&&tg.closest('.agent-activity-group,.tool-worklog-group[data-tool-worklog-group="1"],.tool-call-group[data-tool-call-group="1"],.live-worklog[data-live-worklog-shell="1"]');
   const streamId=String((activity&&activity.getAttribute&&activity.getAttribute('data-anchor-stream-id'))||'').trim();
   if(streamId){
@@ -16396,13 +16402,21 @@ function _toolGroupDisclosureKey(tg){
   }
   return '';
 }
+// Newest call first: the most recent explicit choice is saved under the latest call.
 function _readToolGroupDisclosureState(tg){
-  const key=_toolGroupDisclosureKey(tg);
-  if(!key||typeof _readActivityDisclosureState!=='function') return null;
-  return _readActivityDisclosureState(key);
+  if(typeof _readActivityDisclosureState!=='function') return null;
+  const calls=_toolGroupCallKeys(tg);
+  for(let i=calls.length-1;i>=0;i--){
+    const saved=_readActivityDisclosureState(calls[i]);
+    if(saved) return saved;
+  }
+  const key=calls.length?'':_toolGroupDisclosureKey(tg);
+  return key?_readActivityDisclosureState(key):null;
 }
+// Save under the last call: every loaded window that reaches the group's tail contains it.
 function _writeToolGroupDisclosureState(tg, open){
-  const key=_toolGroupDisclosureKey(tg);
+  const calls=_toolGroupCallKeys(tg);
+  const key=calls.length?calls[calls.length-1]:_toolGroupDisclosureKey(tg);
   if(!key||typeof _writeActivityDisclosureState!=='function') return;
   _writeActivityDisclosureState(key, open);
 }

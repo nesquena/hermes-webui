@@ -84,6 +84,7 @@ def _production_disclosure_prelude() -> str:
         "_appendWorklogStep",
     ]
     optional = (
+        "_toolGroupCallKeys",
         "_toolGroupDisclosureKey",
         "_readToolGroupDisclosureState",
         "_writeToolGroupDisclosureState",
@@ -446,6 +447,77 @@ def test_appending_tools_and_live_to_settled_keep_same_durable_tool_group_key():
     assert "assistant:" not in res["keyInitial"]
     assert res["openExtended"] is False
     assert res["openSettled"] is False
+
+
+EARLIER_CALLS = [
+    USER,
+    _tool_only_call(1), _tool_result(1),
+    _tool_only_call(2), _tool_result(2),
+]
+LATER_CALLS = [
+    _tool_only_call(3), _tool_result(3),
+    _tool_only_call(4), _tool_result(4),
+]
+_GROUP_STATES = """
+        const groupStates = () => elements.msgInner.querySelectorAll('.tool-group[data-tool-worklog-tool-group="1"]').map(tg => ({
+          open: tg.classList.contains('open'),
+          rows: tg.querySelectorAll('.tool-card-row').length,
+        }));
+"""
+
+
+def test_loading_earlier_calls_into_the_same_group_keeps_explicit_collapse():
+    # The loaded window starts mid-turn, so older calls join the group already on screen.
+    body = f"""
+        {_GROUP_STATES}
+        _toggleInnerClosed(elements.msgInner.querySelector('.tool-group[data-tool-worklog-tool-group="1"]'));
+        const before = groupStates();
+        S.messages = {json.dumps(EARLIER_CALLS + LATER_CALLS)};
+        renderMessages();
+        const afterPrepend = groupStates();
+        _wipeDom();
+        renderMessages();
+        console.log(JSON.stringify({{ before, afterPrepend, afterReload: groupStates() }}));
+    """
+    assert _run(RUNNING_SUBAGENT, LATER_CALLS, body) == {
+        "before": [{"open": False, "rows": 2}],
+        "afterPrepend": [{"open": False, "rows": 4}],
+        "afterReload": [{"open": False, "rows": 4}],
+    }
+
+
+def test_collapse_with_all_calls_loaded_survives_a_later_mid_turn_window():
+    body = f"""
+        {_GROUP_STATES}
+        _toggleInnerClosed(elements.msgInner.querySelector('.tool-group[data-tool-worklog-tool-group="1"]'));
+        _wipeDom();
+        S.messages = {json.dumps(LATER_CALLS)};
+        renderMessages();
+        console.log(JSON.stringify(groupStates()));
+    """
+    assert _run(RUNNING_SUBAGENT, EARLIER_CALLS + LATER_CALLS, body) == [{"open": False, "rows": 2}]
+
+
+def test_latest_explicit_choice_wins_after_the_group_grows():
+    body = f"""
+        {_GROUP_STATES}
+        const inner = () => elements.msgInner.querySelector('.tool-group[data-tool-worklog-tool-group="1"]');
+        _toggleInnerClosed(inner());
+        S.messages = {json.dumps(EARLIER_CALLS + LATER_CALLS)};
+        renderMessages();
+        const afterAppend = groupStates();
+        _toggleToolWorklogGroup(inner().querySelector('.tool-group-head'));
+        _wipeDom();
+        S = {{ session: {json.dumps(ENDED_SUBAGENT)}, messages: {json.dumps([*EARLIER_CALLS, *LATER_CALLS, ANSWER])}, toolCalls: [], busy: false }};
+        S.session.session_id = {json.dumps(RUNNING_SUBAGENT["session_id"])};
+        renderMessages();
+        console.log(JSON.stringify({{ afterAppend, afterReopen: groupStates() }}));
+    """
+    assert _run(RUNNING_SUBAGENT, EARLIER_CALLS, body) == {
+        "afterAppend": [{"open": False, "rows": 4}],
+        # The answered turn defaults to closed, so only the saved choice can open it.
+        "afterReopen": [{"open": True, "rows": 4}],
+    }
 
 
 def test_tool_group_without_durable_identity_is_not_persisted_to_storage():

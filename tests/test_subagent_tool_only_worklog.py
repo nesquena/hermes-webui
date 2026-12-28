@@ -313,6 +313,7 @@ def test_default_auto_open_is_never_persisted_and_explicit_open_survives_switch_
         "_activityDisclosureStorageKey",
         "_readActivityDisclosureState",
         "_writeActivityDisclosureState",
+        "_toolGroupCallKeys",
         "_toolGroupDisclosureKey",
         "_readToolGroupDisclosureState",
         "_writeToolGroupDisclosureState",
