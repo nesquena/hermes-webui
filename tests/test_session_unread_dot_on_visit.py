@@ -503,7 +503,8 @@ def _count_units_script(
     message_count in different units, switch to another session, then run a
     list poll (of the unchanged row unless ``polled`` is given), after running
     the JS in ``before_poll``. Reports the viewed record, whether the row reads
-    as unread, and whether the poll left a completion-unread marker."""
+    as unread, whether the poll left a completion-unread marker, and how often
+    the poll used the stored viewed counts."""
     names = (
         "_getSessionViewedCounts",
         "_saveSessionViewedCounts",
@@ -523,9 +524,10 @@ def _count_units_script(
     functions = "\n".join(_extract(name) for name in names)
     return f"""
 const _store = {{}};
+let viewedStoreUses = 0;
 const localStorage = {{
-  getItem: (k) => (k in _store ? _store[k] : null),
-  setItem: (k, v) => {{ _store[k] = String(v); }},
+  getItem: (k) => {{ viewedStoreUses += k === 'v'; return k in _store ? _store[k] : null; }},
+  setItem: (k, v) => {{ viewedStoreUses += k === 'v'; _store[k] = String(v); }},
   removeItem: (k) => {{ delete _store[k]; }},
   key: (i) => Object.keys(_store)[i] ?? null,
   get length() {{ return Object.keys(_store).length; }},
@@ -574,7 +576,10 @@ const viewed = _sessionViewedCountRecord(_getSessionViewedCounts()[listed.sessio
 S = {{ session: {{ session_id: 'other', message_count: 1 }}, busy: false }};
 const unreadAfterVisit = _hasUnreadForSession(listed);
 {before_poll}
+viewedStoreUses = 0;
 _markPollingCompletionUnreadTransitions([polled]);
+const pollStoreUses = viewedStoreUses;
+const storedAfterPoll = _readStoredJsonMap(SESSION_VIEWED_COUNTS_KEY)[polled.session_id] || null;
 const marker = _hasSessionCompletionUnread(polled.session_id);
 const unreadAfterPoll = _hasUnreadForSession(polled);
 const viewedAfterPoll = _sessionViewedCountRecord(_getSessionViewedCounts()[listed.session_id]);
@@ -582,6 +587,7 @@ _sessionCompletionUnread = null;
 const unreadAfterReload = _hasUnreadForSession(polled);
 console.log(JSON.stringify({{
   viewed, unreadAfterVisit, marker, unreadAfterPoll, viewedAfterPoll, unreadAfterReload,
+  pollStoreUses, storedAfterPoll,
 }}));
 """
 
@@ -796,3 +802,47 @@ def test_row_without_a_generation_does_not_raise_a_later_generation():
         expected = {"message_count": viewed, "transcript_generation": generation}
         assert out["viewed"] == expected
         assert out["viewedAfterPoll"] == expected
+
+
+@pytest.mark.parametrize("earlier_raw", [1603, 1595], ids=["same-count", "higher-count"])
+def test_covered_row_uses_the_viewed_store_only_when_it_raises_the_count(earlier_raw):
+    """The same covered row comes back on every list poll. Repeating it must not
+    read or write the stored viewed counts, while a higher count is still saved."""
+    out = _run_node(_count_units_script(
+        listed=_row(1591, 1316, last=100.0),
+        detail=_detail(1320, last=110.0),
+        viewed_before={"message_count": 1290, "transcript_generation": 0},
+        polled=_row(1603, 1320, last=110.0),
+        before_poll=f"_markPollingCompletionUnreadTransitions([{{...polled, message_count: {earlier_raw}}}]);",
+    ))
+    assert (out["pollStoreUses"] == 0) is (earlier_raw == 1603)
+    expected = {"message_count": 1603, "transcript_generation": 0}
+    assert out["viewedAfterPoll"] == out["storedAfterPoll"] == expected
+    assert out["unreadAfterPoll"] is False
+
+
+def test_covered_row_after_a_streaming_row_with_the_same_count_is_acknowledged():
+    """A run that stops before it saves anything lists the visited transcript
+    first as streaming, then as idle with the same count. The streaming row
+    moves only the poll snapshot, so the idle row still has to raise the count."""
+    out = _run_node(_count_units_script(
+        listed=_row(1591, 1316, last=100.0),
+        detail=_detail(1320, last=110.0),
+        viewed_before={"message_count": 1290, "transcript_generation": 0},
+        polled=_row(1603, 1320, last=110.0),
+        before_poll="_markPollingCompletionUnreadTransitions([{...polled, is_streaming: true}]);",
+    ))
+    expected = {"message_count": 1603, "transcript_generation": 0}
+    assert out["viewedAfterPoll"] == out["storedAfterPoll"] == expected
+
+
+def test_first_covered_row_after_a_visit_stores_a_count_missing_from_the_store():
+    """A visit to a session that is not listed yet keeps its count only in this
+    tab. The first covered row has to store it, even though it raises nothing."""
+    out = _run_node(_count_units_script(
+        listed=_row(1320, 1320, last=110.0),
+        detail=_detail(1320, last=110.0),
+        viewed_before={"message_count": 1290, "transcript_generation": 0},
+        before_poll="delete _store.v;",
+    ))
+    assert out["storedAfterPoll"] == {"message_count": 1320, "transcript_generation": 0}

@@ -2179,7 +2179,11 @@ function _markPollingCompletionUnreadTransitions(sessions) {
         === visitAck.transcript_generation
     );
     if (coveredByVisit) {
-      _setSessionViewedCount(sid, messageCount, visitAck.transcript_generation, true);
+      // The same row comes back on every poll, so save its count once per visit.
+      if (visitAck.saved_count !== messageCount) {
+        visitAck.saved_count = messageCount;
+        _setSessionViewedCount(sid, messageCount, visitAck.transcript_generation, true);
+      }
     } else if (visitAck && !isStreaming) {
       _sessionVisitAckById.delete(sid);
     }
