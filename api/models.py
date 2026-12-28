@@ -6287,6 +6287,27 @@ def _message_content_text(message) -> str:
     return ''
 
 
+def _pending_intentional_shrink_snapshot_locked(
+    cached,
+) -> tuple[int | None, str | None, int] | None:
+    """Locked core of ``_pending_intentional_shrink_snapshot`` (caller holds ``LOCK``)."""
+    if cached is None:
+        return None
+    cached_count = len(getattr(cached, 'messages', None) or [])
+    pending = _parse_nonnegative_int(
+        getattr(cached, '_intentional_shrink_pending_count', None)
+    )
+    generation = getattr(cached, 'intentional_shrink_generation', None)
+    if (
+        pending is None
+        or not isinstance(generation, str)
+        or not generation.strip()
+        or pending < cached_count
+    ):
+        return (None, None, cached_count)
+    return (pending, generation, cached_count)
+
+
 def _pending_intentional_shrink_snapshot(cached) -> tuple[int | None, str | None, int] | None:
     """Return (pending, generation, cached_count) from one LOCK acquisition.
 
@@ -6308,19 +6329,7 @@ def _pending_intentional_shrink_snapshot(cached) -> tuple[int | None, str | None
     if cached is None:
         return None
     with LOCK:
-        cached_count = len(getattr(cached, 'messages', None) or [])
-        pending = _parse_nonnegative_int(
-            getattr(cached, '_intentional_shrink_pending_count', None)
-        )
-        generation = getattr(cached, 'intentional_shrink_generation', None)
-        if (
-            pending is None
-            or not isinstance(generation, str)
-            or not generation.strip()
-            or pending < cached_count
-        ):
-            return (None, None, cached_count)
-        return (pending, generation, cached_count)
+        return _pending_intentional_shrink_snapshot_locked(cached)
 
 
 def _inactive_cache_tail_needs_disk_check(cached) -> bool:
@@ -7651,11 +7660,29 @@ def _resolve_session_once(
                     disk_session,
                     pending_shrink_snapshot=pre_load_shrink_snapshot,
                 ):
+                    pre_gen = (
+                        pre_load_shrink_snapshot[1]
+                        if pre_load_shrink_snapshot is not None
+                        else None
+                    )
+                    replaced = False
                     with LOCK:
-                        SESSIONS[sid] = disk_session
-                        if promote_cache:
-                            SESSIONS.move_to_end(sid)
-                    cached = disk_session
+                        post_load_shrink_snapshot = _pending_intentional_shrink_snapshot_locked(cached)
+                        post_gen = (
+                            post_load_shrink_snapshot[1]
+                            if post_load_shrink_snapshot is not None
+                            else None
+                        )
+                        if (
+                            SESSIONS.get(sid) is cached
+                            and not (post_gen is not None and post_gen != pre_gen)
+                        ):
+                            SESSIONS[sid] = disk_session
+                            if promote_cache:
+                                SESSIONS.move_to_end(sid)
+                            replaced = True
+                    if replaced:
+                        cached = disk_session
             except Exception:
                 logger.debug(
                     "stale cached user-tail check failed for session %s", sid, exc_info=True,

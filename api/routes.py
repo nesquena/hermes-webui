@@ -22110,14 +22110,15 @@ def handle_post(handler, parsed) -> bool:
             # cleared history resurrected on the next /api/session read (#5532).
             from api.session_ops import (
                 save_intentional_shrink,
-                snapshot_intentional_shrink_state,
+                snapshot_intentional_clear_state,
                 truncate_session_at_keep,
             )
-            # #9029: the clear is a shrink producer too. Snapshot what the
-            # truncation owns so a failed save hands the transcript back instead
-            # of leaving a shorter in-memory copy that would be served and then
-            # persisted by the next save.
-            shrink_snapshot = snapshot_intentional_shrink_state(s)
+            # #9029: the clear is a shrink producer too. Snapshot all
+            # clear-owned state (transcript, lineage, tool calls, pending/title/
+            # skill fields) so a failed save hands everything back instead of
+            # leaving a partially cleared in-memory copy that would be served
+            # and then persisted by the next save.
+            shrink_snapshot = snapshot_intentional_clear_state(s)
             truncate_session_at_keep(s, 0)
             s.tool_calls = []
             # A compressed-continuation child keeps its archived transcript in a

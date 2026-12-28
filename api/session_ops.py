@@ -828,10 +828,40 @@ _INTENTIONAL_SHRINK_STATE_ATTRS = (
     'transcript_generation_baseline',
 )
 
+# Additional session fields mutated by /api/session/clear alongside the shrink
+# so a pre-commit clear failure restores lineage, pending state, tool calls,
+# skill usage, and title state together with the transcript.
+_CLEAR_EXTRA_STATE_ATTRS = (
+    'tool_calls',
+    'parent_session_id',
+    'compression_anchor_visible_idx',
+    'compression_anchor_message_key',
+    'active_stream_id',
+    'pending_user_message',
+    'pending_attachments',
+    'pending_started_at',
+    'pending_user_source',
+    'clear_generation',
+    'title',
+    'manual_title',
+    'llm_title_generated',
+    'skill_provenance',
+    'skill_provenance_generation',
+)
 
-def snapshot_intentional_shrink_state(session) -> dict[str, Any]:
+
+def snapshot_intentional_shrink_state(
+    session,
+    extra_attrs: tuple[str, ...] | list[str] = (),
+) -> dict[str, Any]:
     """Capture the state an intentional shrink is about to replace."""
-    return {name: getattr(session, name, None) for name in _INTENTIONAL_SHRINK_STATE_ATTRS}
+    attrs = _INTENTIONAL_SHRINK_STATE_ATTRS + tuple(extra_attrs)
+    return {name: getattr(session, name, None) for name in attrs}
+
+
+def snapshot_intentional_clear_state(session) -> dict[str, Any]:
+    """Capture all transcript and metadata state mutated by /api/session/clear."""
+    return snapshot_intentional_shrink_state(session, extra_attrs=_CLEAR_EXTRA_STATE_ATTRS)
 
 
 def restore_intentional_shrink_state(session, snapshot: dict[str, Any]) -> None:
