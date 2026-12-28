@@ -24,7 +24,14 @@ def _function_body(src: str, name: str) -> str:
 def test_send_preserves_optimistic_messages_across_chat_start_await():
     """send() must not dereference INFLIGHT[activeSid] after await without a fallback."""
     body = _function_body(MESSAGES_JS, "send")
-    setup_idx = body.index("optimisticMessages=[...S.messages];")
+    setup_candidates = [
+        body.find("optimisticMessages=[...S.messages];"),
+        body.find("optimisticMessages=[...(_stillOnScreen?S.messages:_ownerMessages)];"),
+    ]
+    assert any(idx >= 0 for idx in setup_candidates), (
+        "send() must snapshot optimistic messages before saving INFLIGHT state"
+    )
+    setup_idx = min(idx for idx in setup_candidates if idx >= 0)
     inflight_idx = body.index("INFLIGHT[activeSid]={messages:optimisticMessages")
     await_idx = body.index("const startData=await api('/api/chat/start'")
     save_idx = body.index("saveInflightState(activeSid,{streamId", await_idx)
