@@ -23,6 +23,7 @@ blanket bail ate the reader's scroll event and nothing unpinned.
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -230,7 +231,7 @@ def _offscreen_toolcall_chase_source() -> str:
     )
     glide_consts = "\n".join(
         re.findall(
-            r"^(?:const GLIDE_[A-Z_]+|const READER_DIRECTION_WINDOW_MS)=[\d.]+;",
+            r"^(?:const GLIDE_[A-Z_]+|const READER_DIRECTION_WINDOW_MS|const PROGRAMMATIC_SCROLL_VALID_MS)=[\d.]+;",
             UI_JS,
             re.M,
         )
@@ -240,7 +241,6 @@ def _offscreen_toolcall_chase_source() -> str:
     global.performance={{now:()=>now}};
     let _programmaticScroll=true;
     let _programmaticScrollSetAt=0;
-    const PROGRAMMATIC_SCROLL_VALID_MS=150;
     let virtualizedRedraws=0;
     var window={{_autoScrollFollow:true}};
     var document={{getElementById(){{return null;}}}};
@@ -310,3 +310,15 @@ def test_offscreen_paragraph_toolcall_burst_does_not_schedule_virtualized_redraw
         "A chase-generated scroll event after the initial 150 ms latch window "
         f"scheduled a virtualized redraw: {metrics}"
     )
+
+
+def test_offscreen_harness_uses_production_latch_window(monkeypatch):
+    """The harness must follow the production latch value if it changes."""
+    changed = UI_JS.replace(
+        "const PROGRAMMATIC_SCROLL_VALID_MS=150;",
+        "const PROGRAMMATIC_SCROLL_VALID_MS=250;",
+    )
+    assert changed != UI_JS
+    monkeypatch.setattr(sys.modules[__name__], "UI_JS", changed)
+    source = _offscreen_toolcall_chase_source()
+    assert "const PROGRAMMATIC_SCROLL_VALID_MS=250;" in source, "harness did not inherit the changed production latch value"
