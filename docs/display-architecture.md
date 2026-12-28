@@ -223,6 +223,11 @@ IDs; it must not override a conflicting stamped identity. Inline boxes use
 `streamId|id:<steer_id>` for identified attempts and the old
 `streamId|normalized-text` key only for legacy events. Drain flags likewise have
 an ID-scoped set (`_steerDrainPromotedIds`) alongside the legacy text set.
+`_steerPendingList()` prunes both flag sets when their matching pending entry is
+gone, including reload, deletion, and other-tab delivery with no local entry.
+Runtime acceptance records are reset at each steer-hook installation so a cached
+agent cannot reuse an old ID for a later same-text attempt; durable
+`session.steer_ids` metadata is retained separately.
 
 The session half matters because a bare `steer_id` can be reused in another chat.
 Each session indexes its own steers from 1, while identical text can occur in the
@@ -231,8 +236,10 @@ matching isolated by construction. Same-text regression coverage includes
 `test_same_text_steer_events_keep_attempt_ids`,
 `test_pending_hiding_uses_row_attempt_id`,
 `test_settlement_does_not_promote_wrong_same_text_attempt`,
-`test_legacy_text_drain_claims_only_one_same_text_attempt`, and
-`test_failed_steer_removes_only_its_attempt`.
+`test_legacy_text_drain_claims_only_one_same_text_attempt`,
+`test_failed_steer_removes_only_its_attempt`,
+`test_unmatched_drain_id_flag_is_pruned_without_reusing_another_attempt`, and
+`test_reinstall_does_not_reuse_an_old_same_text_acceptance_id`.
 
 ### Flow
 
