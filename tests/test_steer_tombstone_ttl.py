@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -22,13 +23,16 @@ def _script() -> str:
     if purge_start >= 0:
         purge_end = source.index("function _steerIsDeleted(", purge_start)
         purge = source[purge_start:purge_end]
+    ttl = re.search(r"const\s+_STEER_TOMBSTONE_TTL_MS\s*=\s*(\d+)\s*;", source)
+    assert ttl, "commands.js must define _STEER_TOMBSTONE_TTL_MS"
+    ttl_ms = int(ttl.group(1))
     return f"""
 const window = {{}};
 const _steerDeletedTombstones = new Map([
-  ['sid|old text', Date.now() - 31000],
+  ['sid|old text', Date.now() - {ttl_ms + 1000}],
   ['sid|persistent text', Infinity],
 ]);
-const _STEER_TOMBSTONE_TTL_MS = 30000;
+const _STEER_TOMBSTONE_TTL_MS = {ttl_ms};
 function _stripSteerOobWrapper(s) {{ return String(s || '').trim(); }}
 {purge}
 {filter_fn}

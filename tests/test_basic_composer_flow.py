@@ -58,7 +58,7 @@ def _run_chase(setup: str, body: str) -> dict:
     # The module-level Glide tuning constants _smoothFollowBottom reads. The
     # extracted function body does not include them, so the harness must declare
     # them — extracted from source so the values stay in sync with ui.js.
-    glide_consts = "\n".join(re.findall(r"^(?:const GLIDE_[A-Z_]+|const READER_DIRECTION_WINDOW_MS)=[\d.]+;", UI_JS, re.M))
+    glide_consts = "\n".join(re.findall(r"^(?:const GLIDE_[A-Z_]+|const READER_DIRECTION_WINDOW_MS|const PROGRAMMATIC_SCROLL_VALID_MS)=[\d.]+;", UI_JS, re.M))
     script = f"""
 let pending=[]; let raf=0;
 global.requestAnimationFrame=(cb)=>{{ pending.push(cb); return ++raf; }};
@@ -296,7 +296,6 @@ def test_active_chase_refreshes_programmatic_latch_after_initial_window():
     global.performance={{now:()=>now}};
     let _programmaticScroll=true;
     let _programmaticScrollSetAt=0;
-    const PROGRAMMATIC_SCROLL_VALID_MS=150;
     {function_body(UI_JS, "_freshProgrammaticScrollActive")}
     """
     body = """
