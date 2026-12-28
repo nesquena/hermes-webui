@@ -1072,20 +1072,36 @@ def _vault_registry_state():
             return (None, True)
         return (_VAULT_REGISTRY_ABSENT, False)
     try:
-        scope_fn = getattr(owner, "_vault_scope", None) or getattr(
-            agent_redact, "_vault_scope", None
+        # The installed Agent exposes the scope helper publicly as
+        # ``vault_scope`` (the private ``_vault_scope`` name only exists in
+        # earlier layouts and in the test stubs), so accept both.
+        scope_fn = (
+            getattr(owner, "vault_scope", None)
+            or getattr(owner, "_vault_scope", None)
+            or getattr(agent_redact, "vault_scope", None)
+            or getattr(agent_redact, "_vault_scope", None)
         )
-        lock = getattr(owner, "_VAULT_REDACTION_LOCK", _REDACTION_POLICY_MISSING)
-        if lock is _REDACTION_POLICY_MISSING:
-            lock = getattr(agent_redact, "_VAULT_REDACTION_LOCK", _REDACTION_POLICY_MISSING)
-        if scope_fn is None or lock is _REDACTION_POLICY_MISSING:
-            raise LookupError("vault registry scope or lock is not exposed")
+        if scope_fn is None:
+            raise LookupError("vault registry scope helper is not exposed")
         scope = scope_fn()
     except Exception:
         return (None, True)
+    values_fn = getattr(owner, "vault_values", None) or getattr(
+        agent_redact, "vault_values", None
+    )
     try:
-        with lock:
-            values = tuple((registry.get(scope) or {}))
+        if callable(values_fn):
+            values = tuple(values_fn(scope))
+        else:
+            lock = getattr(owner, "_VAULT_REDACTION_LOCK", _REDACTION_POLICY_MISSING)
+            if lock is _REDACTION_POLICY_MISSING:
+                lock = getattr(
+                    agent_redact, "_VAULT_REDACTION_LOCK", _REDACTION_POLICY_MISSING
+                )
+            if lock is _REDACTION_POLICY_MISSING:
+                raise LookupError("vault registry has no readable values accessor")
+            with lock:
+                values = tuple((registry.get(scope) or {}))
     except Exception:
         return (None, True)
     digest = _hashlib.sha256(_VAULT_FINGERPRINT_SALT)

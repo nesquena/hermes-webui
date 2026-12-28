@@ -973,7 +973,11 @@ def _stub_current_agent_redact():
 
     The registry lives in ``agent.redact_vault_values``; ``agent.redact`` only
     re-exports the register/clear functions, so ``_VAULT_REDACTION_VALUES`` is
-    absent from the module the pre-fix lookup inspected.
+    absent from the module the pre-fix lookup inspected. The scope helper and
+    the values accessor are PUBLIC there (``vault_scope()`` /
+    ``vault_values(scope)``) — a stub exposing only a private ``_vault_scope``
+    let a lookup that could never read the real registry pass CI while the
+    payload cache stayed disabled in production.
     """
     import threading
     import types
@@ -981,15 +985,24 @@ def _stub_current_agent_redact():
     vault = types.ModuleType("agent.redact_vault_values")
     vault._VAULT_REDACTION_VALUES = {}
     vault._VAULT_REDACTION_LOCK = threading.Lock()
-    vault._vault_scope = lambda: None
+    vault.vault_scope = lambda: "profile-stub"
+
+    def vault_values(scope):
+        with vault._VAULT_REDACTION_LOCK:
+            bucket = vault._VAULT_REDACTION_VALUES.get(scope)
+            return tuple(sorted(bucket, key=len, reverse=True)) if bucket else ()
+
+    vault.vault_values = vault_values
 
     def register_vault_redaction_value(value):
         with vault._VAULT_REDACTION_LOCK:
-            vault._VAULT_REDACTION_VALUES.setdefault(vault._vault_scope(), {})[value] = True
+            bucket = vault._VAULT_REDACTION_VALUES.setdefault(vault.vault_scope(), {})
+            bucket[value] = None
+            bucket[value.replace("\r", "").replace("\n", "")] = None
 
     def clear_vault_redaction_values():
         with vault._VAULT_REDACTION_LOCK:
-            vault._VAULT_REDACTION_VALUES.clear()
+            vault._VAULT_REDACTION_VALUES.pop(vault.vault_scope(), None)
 
     vault.register_vault_redaction_value = register_vault_redaction_value
     vault.clear_vault_redaction_values = clear_vault_redaction_values
@@ -1084,3 +1097,24 @@ def test_vault_registry_function_without_registry_fails_closed(env):
     with mock.patch.dict(sys.modules, {"agent": package, "agent.redact": module}):
         assert helpers._vault_registry_state() == (None, True)
         assert helpers.redaction_policy_fingerprint() is None
+
+
+def test_real_installed_vault_registry_is_readable():
+    """Against the real installed agent the vault state must be READABLE.
+
+    Stubs are not enough: the installed agent exposes ``vault_scope()`` and
+    ``vault_values(scope)`` PUBLICLY, so a lookup that only knew the private
+    ``_vault_scope`` name returned "unreadable" → fingerprint None → the
+    payload cache silently stayed off in production while every stub test
+    passed.
+    """
+    redact_vault = pytest.importorskip("agent.redact_vault_values")
+    import api.helpers as helpers
+
+    fingerprint, present = helpers._vault_registry_state()
+    assert fingerprint not in (None, helpers._VAULT_REGISTRY_ABSENT), (
+        "the installed agent's vault registry must resolve to a readable "
+        "fingerprint, not an unknown or absent one"
+    )
+    assert present is bool(redact_vault.vault_values(redact_vault.vault_scope()))
+    assert helpers.redaction_policy_fingerprint() is not None
