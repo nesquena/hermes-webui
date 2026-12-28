@@ -9393,6 +9393,12 @@ function _resetScrollDirectionTracker(){
   _lastMessageKeyScrollIntentMs=-Infinity;
   clearTimeout(_deferredOlderMessagesTimer);
   _deferredOlderMessagesTimer=0;
+  // A pending bottom recheck belongs to the old transcript owner. Cancel it on
+  // session switch so it cannot scroll the newly loaded chat.
+  if(typeof _bottomRecheckTimer!=='undefined'){
+    clearTimeout(_bottomRecheckTimer);
+    _bottomRecheckTimer=0;
+  }
 }
 function _resetStreamScrollFollow(){
   // Cancel any in-flight jump owner FIRST: a new stream is a definitive
@@ -10398,6 +10404,7 @@ let _bottomRecheckTimer=0;
 // the chase to it so the fine scroll never stops short of the bottom.
 function _scheduleBottomRecheck(el){
   if(_bottomRecheckTimer) clearTimeout(_bottomRecheckTimer);
+  const recheckSid=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||'';
   // Re-check every 400ms until the reader is genuinely at the bottom, up to
   // ~10 retries (4s). A single recheck at 400ms isn't enough: the virtualized
   // rows may not have laid out yet, so the recheck reads a collapsed scrollHeight,
@@ -10407,6 +10414,15 @@ function _scheduleBottomRecheck(el){
   let retries=0;
   const tick=()=>{
     _bottomRecheckTimer=0;
+    // This callback belongs to the session and element that scheduled it.
+    // A delayed recheck must not act after either ownership changes.
+    const currentSid=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||'';
+    if(recheckSid && currentSid!==recheckSid) return;
+    if(typeof document!=='undefined' && document.getElementById){
+      const currentEl=document.getElementById('messages');
+      // A missing element is not a visible new owner; a different element is.
+      if(currentEl && currentEl!==el) return;
+    }
     if(_messageUserUnpinned||!_scrollPinned) return;
     if(typeof window!=='undefined' && window._autoScrollFollow===false) return;
     retries++;
