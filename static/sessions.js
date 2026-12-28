@@ -998,7 +998,7 @@ function _saveSessionViewedCounts() {
   }
 }
 
-function _setSessionViewedCount(sid, messageCount = 0, transcriptGeneration = null) {
+function _setSessionViewedCount(sid, messageCount = 0, transcriptGeneration = null, keepCompletionUnread = false) {
   if (!sid) return;
   const counts = _getSessionViewedCounts();
   const next = Number.isFinite(messageCount) ? Number(messageCount) : 0;
@@ -1012,6 +1012,7 @@ function _setSessionViewedCount(sid, messageCount = 0, transcriptGeneration = nu
     counts[sid] = previous;
   }
   _saveSessionViewedCounts();
+  if (keepCompletionUnread) return;
   // A generation change or count advance acknowledges completion state even if
   // another client prepared an older marker before this save.
   const advanced = !previous
@@ -2166,7 +2167,8 @@ function _markPollingCompletionUnreadTransitions(sessions) {
     const cronRunning = Boolean(s.cron_running);
     // #9692: a row with no activity newer than the transcript the last visit
     // loaded (same generation) only restates that transcript in list units, so
-    // acknowledge its count instead of treating it as a new completion.
+    // acknowledge its count instead of treating it as a new completion. The row
+    // may arrive late, so it says nothing about a completion marker set since.
     const visitAck = typeof _sessionVisitAckById !== 'undefined' && _sessionVisitAckById
       ? _sessionVisitAckById.get(sid) : null;
     const coveredByVisit = Boolean(
@@ -2176,7 +2178,7 @@ function _markPollingCompletionUnreadTransitions(sessions) {
         === visitAck.transcript_generation
     );
     if (coveredByVisit) {
-      _setSessionViewedCount(sid, messageCount, visitAck.transcript_generation);
+      _setSessionViewedCount(sid, messageCount, visitAck.transcript_generation, true);
     } else if (visitAck && !isStreaming) {
       _sessionVisitAckById.delete(sid);
     }
