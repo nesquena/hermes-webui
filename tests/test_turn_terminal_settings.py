@@ -1,21 +1,18 @@
 """Each chat's terminal runs with its own profile's settings, also while chats overlap.
 
-A chat turn mirrors its profile's ``terminal.*`` settings into ``os.environ``
-for code that reads the process environment. The Agent's terminal tool and
-``execute_code`` read ``TERMINAL_*`` through its terminal policy, which falls
-back to ``os.environ`` when none is bound. Each turn now binds its own policy.
+A chat turn mirrors its profile's ``terminal.*`` settings into ``os.environ`` for code that reads the
+process environment. The Agent's terminal tool and ``execute_code`` read ``TERMINAL_*`` through its
+terminal policy, which falls back to ``os.environ`` when none is bound. Each turn now binds its own.
 
-The unit tests use a stand-in for the Agent module and run without an Agent.
-The ``real_`` tests drive ``_run_agent_streaming`` and the sync chat route with
-the installed Agent's own policy builder and ``terminal_env()``, and skip when
-the Agent is not installed.
+Tests that need the installed Agent skip without it. The ``real_`` ones drive ``_run_agent_streaming``
+and the sync chat route.
 """
 
 from __future__ import annotations
 
 import importlib
-import json
 import itertools
+import json
 import os
 import queue
 import sys
@@ -27,446 +24,183 @@ import pytest
 
 from api import profiles, streaming
 
+DOCKER = "terminal:\n  backend: docker\n"
+MODAL = "terminal:\n  backend: modal\n"
+LOCAL = "terminal:\n  backend: local\n"
+UNSET = "${WEBUI_TEST_UNSET_VALUE}"
 
-# --- Unit: the server's own values -------------------------------------------------
+
+# --- The settings a chat gets ------------------------------------------------------
 
 
-@pytest.fixture(autouse=True)
-def _server_settings_read_afresh(monkeypatch):
-    monkeypatch.setattr(profiles, "_server_terminal_cache", {})
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    """Profile folders, a server that runs as ``server``, and what a chat of a profile gets."""
+    for name in ("hermes_cli.config_env_refs", "hermes_cli.env_loader", "hermes_cli.managed_scope", "hermes_cli.terminal_env"):
+        pytest.importorskip(name)
+    for key in [key for key in os.environ if key.startswith("TERMINAL_")]:
+        monkeypatch.delenv(key)
+    monkeypatch.delenv("WEBUI_TEST_UNSET_VALUE", raising=False)
+    monkeypatch.setattr(profiles, "_server_env", None)
+    monkeypatch.setattr(profiles, "_loaded_profile_env_keys", set())
+    monkeypatch.setattr(profiles, "_active_profile", "server")
+    monkeypatch.setattr(profiles, "_resolve_profile_home_for_name", lambda name: tmp_path / name)
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(tmp_path / "admin"))
+
+    class Setup:
+        def write(self, name, config=None, dotenv=None):
+            (tmp_path / name).mkdir(exist_ok=True)
+            for file, text in (("config.yaml", config), (".env", dotenv)):
+                if text is not None:
+                    (tmp_path / name / file).write_text(text, encoding="utf-8")
+            return tmp_path / name
+
+        def chat(self, name="work"):
+            return profiles.turn_terminal_env(self.write(name))
+
+        def backend(self, name="work"):
+            return self.chat(name).get("TERMINAL_ENV")
+
+    return Setup()
 
 
 def _pick(values, expected):
-    """The part of *values* that *expected* names (the Agent adds its defaults to the server's)."""
     return {key: values.get(key) for key in expected}
 
 
-def test_server_values_are_the_launchers_then_the_server_profiles(tmp_path, monkeypatch):
-    home = _profile_home(
-        tmp_path, "server",
-        config="terminal:\n  backend: docker\n  timeout: 60\n",
-        dotenv="TERMINAL_TIMEOUT=90\nTERMINAL_CWD=/from-env\n",
-    )
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: home)
-    monkeypatch.setattr(profiles, "operator_env", lambda: {
-        "TERMINAL_ENV": "ssh", "TERMINAL_SSH_HOST": "h", "OTHER": "x", "TERMINAL_EMPTY": "",
-    })
-    # Another chat's values in os.environ are not the server's.
-    monkeypatch.setenv("TERMINAL_ENV", "modal")
-    monkeypatch.setenv("TERMINAL_CWD", "/another-chat")
-
-    values, expected = profiles.server_terminal_env(), {
-        "TERMINAL_ENV": "docker",  # the server profile's config.yaml over the launcher
-        "TERMINAL_TIMEOUT": "60",  # its config.yaml over its .env, as at startup
-        "TERMINAL_CWD": "/from-env",  # its .env (not the other chat's value in os.environ)
-        "TERMINAL_SSH_HOST": "h",  # the launcher's, nothing else sets it
-        "TERMINAL_EMPTY": "",  # set but blank, as the server's environment has it
+def test_a_profiles_own_settings_go_over_the_servers(setup, monkeypatch):
+    monkeypatch.setenv("TERMINAL_ENV", "ssh")
+    monkeypatch.setenv("TERMINAL_SSH_HOST", "from-server")
+    monkeypatch.setenv("OTHER", "x")
+    setup.write(
+        "work", config="terminal:\n  backend: local\n  timeout: 60\n  docker_network: false\n",
+        dotenv="TERMINAL_ENV=docker\nTERMINAL_DOCKER_IMAGE=own # a comment\nOPENAI_API_KEY=x\n")
+    values = setup.chat()
+    expected = {
+        "TERMINAL_ENV": "docker",  # its .env over its config.yaml
+        "TERMINAL_TIMEOUT": "60",
+        "TERMINAL_DOCKER_NETWORK": "False",  # a setting only the Agent passes on
+        "TERMINAL_DOCKER_IMAGE": "own",  # as the Agent reads the .env
+        "TERMINAL_SSH_HOST": "from-server",  # nothing else sets it
     }
     assert _pick(values, expected) == expected
-    assert "OTHER" not in values
+    assert all(key.startswith("TERMINAL_") for key in values)
 
 
-def test_server_values_follow_a_process_wide_profile_switch(tmp_path, monkeypatch):
-    root = _profile_home(tmp_path, "root", config="terminal:\n  backend: docker\n")
-    other = _profile_home(tmp_path, "other", config="terminal:\n  backend: modal\n")
-    active = {"home": root}
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: active["home"])
-    monkeypatch.setattr(profiles, "operator_env", lambda: {})
-    assert profiles.server_terminal_env()["TERMINAL_ENV"] == "docker"
-    active["home"] = other
-    assert profiles.server_terminal_env()["TERMINAL_ENV"] == "modal"
+def test_the_profile_the_server_runs_as_applies_config_over_env(setup):
+    # Measured on master. In any other profile the .env wins.
+    for name in ("server", "work"):
+        setup.write(name, config=DOCKER, dotenv="TERMINAL_ENV=local\n")
+    assert (setup.backend("server"), setup.backend("work")) == ("docker", "local")
 
 
-def test_the_server_profile_is_not_the_requests_profile(tmp_path, monkeypatch):
-    monkeypatch.setattr(profiles, "_DEFAULT_HERMES_HOME", tmp_path)
-    monkeypatch.setattr(profiles, "_is_isolated_profile_mode", lambda: False)
-    work = tmp_path / "profiles" / "work"
-    work.mkdir(parents=True)
-    monkeypatch.setattr(profiles, "_active_profile", "default")
+def test_the_requests_profile_is_not_the_one_the_server_runs_as(setup):
+    setup.write("work", config=DOCKER, dotenv="TERMINAL_ENV=local\n")
     profiles.set_request_profile("work")
     try:
-        assert profiles.get_active_hermes_home() == work
-        assert profiles._server_profile_home() == tmp_path
+        assert setup.backend("work") == "local"
     finally:
         profiles.clear_request_profile()
-    monkeypatch.setattr(profiles, "_active_profile", "work")
-    assert profiles._server_profile_home() == work
 
 
-def test_a_server_that_serves_one_profile_only_runs_as_it(tmp_path, monkeypatch):
-    monkeypatch.setattr(profiles, "_is_isolated_profile_mode", lambda: True)
-    monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME", str(tmp_path / "only"))
-    monkeypatch.setattr(profiles, "_active_profile", "other")
-    assert profiles._server_profile_home() == tmp_path / "only"
+def test_a_profiles_edit_reaches_its_next_chat(setup):
+    for backend in ("docker", "local"):
+        for name in ("server", "work"):
+            setup.write(name, config=f"terminal:\n  backend: {backend}\n")
+            assert setup.backend(name) == backend
 
 
-def test_the_profile_the_server_runs_as_is_recognised_through_a_link(tmp_path, monkeypatch):
-    pytest.importorskip("hermes_cli.terminal_env")
-    home = _profile_home(tmp_path, "real", config=LOCAL, dotenv="TERMINAL_ENV=docker\n")
-    link = tmp_path / "link"
-    link.symlink_to(home, target_is_directory=True)
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: home)
-    assert profiles.turn_terminal_env(link, {})["TERMINAL_ENV"] == "local"  # its config.yaml over its .env
+def test_a_running_chats_values_are_not_the_servers(setup, monkeypatch):
+    monkeypatch.setenv("TERMINAL_ENV", "docker")
+    setup.chat()
+    monkeypatch.setenv("TERMINAL_ENV", "local")  # what another chat puts there
+    monkeypatch.setenv("WEBUI_TEST_IMAGE", "another-chat")
+    setup.write("work", config="terminal:\n  docker_image: ${WEBUI_TEST_IMAGE}\n")
+    expected = {"TERMINAL_ENV": "docker", "TERMINAL_DOCKER_IMAGE": "${WEBUI_TEST_IMAGE}"}
+    assert _pick(setup.chat(), expected) == expected
 
 
-def test_an_agent_without_refs_read_from_still_applies_the_config(tmp_path, monkeypatch):
-    refs = pytest.importorskip("hermes_cli.config_env_refs")
-    monkeypatch.delattr(refs, "refs_read_from")
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: tmp_path / "server")
-    work = _profile_home(tmp_path, "work", config="terminal:\n  backend: docker\n")
-    assert profiles.turn_terminal_env(work, {})["TERMINAL_ENV"] == "docker"
+def test_a_background_job_copies_the_servers_values_first(setup, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", "/server-home")
+    home = setup.write("work", dotenv="TERMINAL_ENV=docker\n")
+    monkeypatch.setattr(profiles, "get_hermes_home_for_profile", lambda _name: home)
+    with profiles.profile_env_for_background_worker(types.SimpleNamespace(profile="work"), "test"):
+        assert os.environ["TERMINAL_ENV"] == "docker"
+        assert setup.backend("server") is None
 
 
-def test_the_profile_the_server_runs_as_applies_config_over_env(tmp_path, monkeypatch):
-    # Measured on master, for the default profile and for a server started as a named one.
-    pytest.importorskip("terminal_backends.terminal_scope")
-    home = _profile_home(
-        tmp_path, "work", config="terminal:\n  backend: docker\n  timeout: 60\n",
-        dotenv="TERMINAL_ENV=local\nTERMINAL_TIMEOUT=90\n")
-    managed = _profile_home(tmp_path, "managed", config="terminal:\n  timeout: 30\n")
-    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
-    monkeypatch.setattr(profiles, "operator_env", lambda: {})
-
-    def seen(server_home):
-        monkeypatch.setattr(profiles, "_server_profile_home", lambda: server_home)
-        values = profiles.turn_terminal_env(home, profiles.server_terminal_env())
-        return values["TERMINAL_ENV"], values["TERMINAL_TIMEOUT"]
-
-    assert seen(home) == ("docker", "30")
-    # In another profile the .env wins over its config.yaml; the administrator wins over both.
-    assert seen(tmp_path) == ("local", "30")
-
-
-def test_the_administrators_container_variables_add_to_the_profiles(tmp_path, monkeypatch):
-    pytest.importorskip("terminal_backends.terminal_scope")
-    home = _profile_home(tmp_path, "server", config="terminal:\n  docker_env:\n    A: '1'\n")
-    managed = _profile_home(tmp_path, "managed", config="terminal:\n  docker_env:\n    B: '2'\n")
-    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: home)
-    monkeypatch.setattr(profiles, "operator_env", lambda: {})
-    values = profiles.server_terminal_env()
-    assert json.loads(values["TERMINAL_DOCKER_ENV"]) == {"A": "1", "B": "2"}
+@pytest.mark.parametrize("running", [False, True], ids=["idle", "chat running"])
+def test_a_save_or_a_profile_switch_changes_the_servers_values(setup, monkeypatch, running):
+    # What startup, a process-wide switch and saving a provider in onboarding do.
+    monkeypatch.setenv("TERMINAL_TIMEOUT", "7")
+    first = setup.write("server", dotenv="TERMINAL_ENV=docker\nTERMINAL_SSH_HOST=first\n")
+    second = setup.write("second", dotenv="TERMINAL_ENV=modal\n")
+    try:
+        profiles._reload_dotenv(first)
+        setup.chat()
+        if running:
+            monkeypatch.setenv("TERMINAL_TIMEOUT", "99")
+        profiles._reload_dotenv(second)
+        expected = {"TERMINAL_ENV": "modal", "TERMINAL_SSH_HOST": None, "TERMINAL_TIMEOUT": "7"}
+        assert _pick(setup.chat(), expected) == expected
+        assert (os.environ["TERMINAL_ENV"], os.environ.get("TERMINAL_SSH_HOST")) == ("modal", None)
+    finally:
+        for key in ("TERMINAL_ENV", "TERMINAL_SSH_HOST"):
+            os.environ.pop(key, None)
 
 
-def test_the_administrators_config_goes_over_a_named_profiles(tmp_path, monkeypatch):
-    pytest.importorskip("terminal_backends.terminal_scope")
-    server = _profile_home(
-        tmp_path, "server", dotenv="TERMINAL_TIMEOUT=30\n", config="terminal:\n  docker_env:\n    S: server\n")
-    work = _profile_home(
-        tmp_path, "work", dotenv="IMG=own\nTERMINAL_DOCKER_IMAGE=own\n",
-        config="terminal:\n  docker_network: true\n  timeout: 60\n  docker_env:\n    A: own\n    B: own\n")
-    managed = _profile_home(tmp_path, "managed", config=(
-        "terminal:\n  docker_network: false\n  docker_image: ${IMG}\n  timeout: null\n  docker_env:\n    B: admin\n"))
-    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: server)
-    monkeypatch.setattr(profiles, "operator_env", lambda: {"IMG": "launcher"})
-    monkeypatch.setenv("IMG", "launcher")  # what an Agent without refs_read_from reads
-    values = profiles.turn_terminal_env(work, profiles.server_terminal_env())
-    assert values["TERMINAL_DOCKER_NETWORK"].lower() == "false"
-    assert values["TERMINAL_DOCKER_IMAGE"] == "launcher"  # the profile's .env doesn't change the reference
-    assert values["TERMINAL_TIMEOUT"] == "60"  # a null sets nothing
-    assert json.loads(values["TERMINAL_DOCKER_ENV"]) == {"A": "own", "B": "admin"}
+# References.
 
 
-def test_an_administrators_setting_that_goes_away_stays_only_where_the_profile_sets_none(tmp_path, monkeypatch):
-    pytest.importorskip("terminal_backends.terminal_scope")
-    managed = _profile_home(tmp_path, "managed", dotenv="TERMINAL_ENV=docker\nTERMINAL_TIMEOUT=77\n")
-    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: tmp_path / "server")
-    monkeypatch.setattr(profiles, "operator_env", lambda: {})
-    work = _profile_home(tmp_path, "work", dotenv="TERMINAL_ENV=local\n")
-    expected = {"TERMINAL_ENV": "docker", "TERMINAL_TIMEOUT": "77"}
-    assert _pick(profiles.turn_terminal_env(work, profiles.server_terminal_env()), expected) == expected
-    (managed / ".env").unlink()
-    expected["TERMINAL_ENV"] = "local"
-    assert _pick(profiles.turn_terminal_env(work, profiles.server_terminal_env()), expected) == expected
-
-
-def test_a_switch_while_the_administrators_settings_are_read_isnt_undone(tmp_path, monkeypatch):
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: tmp_path / "server")
-    profiles.server_terminal_env()
-
-    def read_during_a_switch(_home, _refs):
-        profiles._server_terminal_cache.clear()  # as _reload_dotenv() does
-        return {}
-
-    monkeypatch.setattr(profiles, "_administrator_terminal_env", read_during_a_switch)
-    profiles._administrator_settings()
-    assert profiles._server_terminal_cache == {}
-
-
-@pytest.mark.parametrize("profile", ["server", "work"])
-@pytest.mark.parametrize("last", ["edited", "gone", "broken"])
-@pytest.mark.parametrize("name,setting", [
-    (".env", "TERMINAL_ENV={}\nTERMINAL_DOCKER_IMAGE={}\n"),
-    ("config.yaml", "terminal:\n  backend: {}\n  docker_image: {}\n"),
-])
-def test_an_administrators_edit_while_the_server_runs_reaches_every_profile(
-    tmp_path, monkeypatch, name, setting, last, profile
-):
-    pytest.importorskip("terminal_backends.terminal_scope")
-    own = {"config": MODAL, "dotenv": "TERMINAL_ENV=modal\n"}
-    homes = {name: _profile_home(tmp_path, name, **own) for name in ("server", "work")}
-    server, chat, managed = homes["server"], homes[profile], _profile_home(tmp_path, "managed")
-    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: server)
-    monkeypatch.setattr(profiles, "operator_env", lambda: {})
-    for backend, image in (("local", "one"), ("docker", "second")):
-        (managed / name).write_text(setting.format(backend, image), encoding="utf-8")
-        values = profiles.turn_terminal_env(chat, profiles.server_terminal_env())
-        assert (values["TERMINAL_ENV"], values["TERMINAL_DOCKER_IMAGE"]) == (backend, image)
-    if profile == "work":
-        assert values["TERMINAL_DOCKER_IMAGE_PINNED"] == "1"
-    if last == "edited":
-        return
-    (managed / name).unlink()
-    if last == "broken":
-        (managed / name).mkdir()  # can't be read, whatever user runs the tests
-    values = profiles.turn_terminal_env(chat, profiles.server_terminal_env())
-    # The profile's own setting applies again; one it doesn't have stays, as in the server's environment.
-    assert (values["TERMINAL_ENV"], values["TERMINAL_DOCKER_IMAGE"]) == ("modal", "second")
-
-
-def test_an_administrators_reference_takes_the_servers_value_not_the_live_environments(tmp_path, monkeypatch):
-    pytest.importorskip("terminal_backends.terminal_scope")
-    pytest.importorskip("hermes_cli.config_env_refs")
-    from hermes_cli import config_env_refs
-
-    if not hasattr(config_env_refs, "refs_read_from"):
-        pytest.skip("this Agent reads references from os.environ")
-    server = _profile_home(tmp_path, "server", dotenv="IMG=server\n")
-    managed = _profile_home(tmp_path, "managed", config="terminal:\n  docker_image: ${IMG}\n")
-    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: server)
-    monkeypatch.setattr(profiles, "operator_env", lambda: {})
-    work = _profile_home(tmp_path, "work", dotenv="IMG=own\n")
-    profiles.server_terminal_env()
-    monkeypatch.setenv("IMG", "another-chat")
-    assert profiles.turn_terminal_env(work, profiles.server_terminal_env())["TERMINAL_DOCKER_IMAGE"] == "server"
-
-
-def test_a_backend_the_launcher_read_from_a_named_profile_still_reaches_the_others(tmp_path, monkeypatch):
-    # ctl.sh exports the .env of the profile it starts from; operator_env() leaves those values out.
-    from api import paths
-
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: tmp_path / "server")
-    monkeypatch.setattr(paths, "STARTUP_ENV", {"TERMINAL_ENV": "docker", "ISSUE_NAMED_VALUE": "x"})
-    monkeypatch.setattr(profiles, "operator_env", lambda: {})
-    assert profiles.server_terminal_env()["TERMINAL_ENV"] == "docker"
-    assert "ISSUE_NAMED_VALUE" not in profiles._server_terminal_settings(tmp_path / "server")[0]
-
-
-def test_the_administrators_variables_replace_a_broken_setting(tmp_path, monkeypatch):
-    pytest.importorskip("terminal_backends.terminal_scope")
-    managed = _profile_home(tmp_path, "managed", config="terminal:\n  docker_env:\n    B: admin\n")
-    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: tmp_path / "server")
-    work = _profile_home(tmp_path, "work", dotenv="TERMINAL_DOCKER_ENV={broken\n")
-    values = profiles.turn_terminal_env(work, profiles.server_terminal_env())
-    assert json.loads(values["TERMINAL_DOCKER_ENV"]) == {"B": "admin"}
-
-
-def test_server_values_include_what_only_the_agent_reads(tmp_path, monkeypatch):
-    env_loader = pytest.importorskip("hermes_cli.env_loader")
-    pytest.importorskip("hermes_cli.terminal_env")
-    home = _profile_home(
-        tmp_path, "server", config="terminal:\n  docker_network: false\n",
-        dotenv="TERMINAL_TIMEOUT=90\nTERMINAL_SSH_HOST=env\nTERMINAL_SSH_USER=env\n")
-    managed = _profile_home(tmp_path, "managed", dotenv="TERMINAL_SSH_USER=managed\n")
-    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: home)
-    monkeypatch.setattr(profiles, "operator_env", lambda: {"TERMINAL_ENV": ""})
-    supplied = {"TERMINAL_ENV": "docker", "TERMINAL_TIMEOUT": "5", "TERMINAL_SSH_HOST": "over", "TERMINAL_SSH_USER": "over"}
-    monkeypatch.setattr(env_loader, "get_secret_source_values", lambda _home: dict(supplied))
-    monkeypatch.setattr(
-        env_loader, "get_secret_source_record",
-        lambda _home: (dict(supplied), frozenset({"TERMINAL_SSH_HOST", "TERMINAL_SSH_USER"})), raising=False)
-    values, expected = profiles.server_terminal_env(), {
-        "TERMINAL_ENV": "docker",  # a configured secret source where the launcher's is blank
-        "TERMINAL_TIMEOUT": "90",  # the .env over the source
-        "TERMINAL_SSH_HOST": "over",  # a source set to override, over the .env
-        "TERMINAL_SSH_USER": "managed",  # the administrator's .env over both
-        "TERMINAL_DOCKER_NETWORK": "False",  # a setting WebUI itself doesn't mirror
+def test_references_in_an_env_file(setup, monkeypatch):
+    monkeypatch.setenv("WEBUI_TEST_SERVER", "server")
+    monkeypatch.setenv("HERMES_HOME", "/server-home")
+    home = setup.write("work", dotenv=(
+        "TERMINAL_SSH_PORT=${WEBUI_TEST_SERVER}\nTERMINAL_MODAL_IMAGE=${IMG}\nIMG=own\n"
+        "TERMINAL_DOCKER_IMAGE=${IMG}\nTERMINAL_SSH_KEY=${HERMES_HOME}/id\n"
+        "TERMINAL_SSH_USER=${WEBUI_TEST_UNSET_VALUE:-fallback}\n"))
+    expected = {
+        "TERMINAL_SSH_PORT": "server",
+        "TERMINAL_MODAL_IMAGE": "own",  # set further down
+        "TERMINAL_DOCKER_IMAGE": "own",
+        "TERMINAL_SSH_KEY": f"{home}/id",  # the profile's own folder
+        "TERMINAL_SSH_USER": "fallback",
     }
-    assert _pick(values, expected) == expected
+    assert _pick(setup.chat(), expected) == expected
 
 
-def test_server_values_are_read_when_the_turn_starts(monkeypatch):
-    calls = []
-    monkeypatch.setattr(streaming, "_agent_terminal_scope_module", lambda: _stand_in({}, calls))
-    monkeypatch.setattr(profiles, "server_terminal_env", lambda: {"TERMINAL_ENV": "docker"})
-    monkeypatch.setattr(profiles, "turn_terminal_env", lambda home, server: dict(server))
-    mod, token = streaming._install_turn_terminal_scope("/home/work", "/w")
-    assert calls[0] == ("prepare", "/home/work", {"TERMINAL_ENV": "docker"})
-    assert calls[1] == ("set", {"TERMINAL_ENV": "docker", "TERMINAL_CWD": "/w"}, "/home/work")
-    streaming._reset_turn_terminal_scope(mod, token)
-
-
-def test_unreadable_server_values_keep_the_environment(monkeypatch):
-    calls = []
-    monkeypatch.setattr(streaming, "_agent_terminal_scope_module", lambda: _stand_in({}, calls))
-
-    def broken():
-        raise RuntimeError("cannot read")
-
-    monkeypatch.setattr(profiles, "server_terminal_env", broken)
-    assert streaming._install_turn_terminal_scope("/home/work", "/w") == (None, None)
-    assert calls == []
-
-
-# --- Unit: building and binding the policy (stand-in Agent module) -----------------
-
-
-class _Unavailable(RuntimeError):
-    """The Agent's refusal: its text names the file and quotes the line it can't read."""
-
-
-def _stand_in(policy, calls, *, set_raises=None, prepare_raises=None):
-    mod = types.SimpleNamespace(TerminalPolicyUnavailable=_Unavailable)
-
-    def prepare(home, env_overlay=None):
-        calls.append(("prepare", home, dict(env_overlay or {})))
-        if prepare_raises is not None:
-            raise prepare_raises
-        return dict(policy)
-
-    def set_scope(mapping, profile_home=None):
-        calls.append(("set", dict(mapping), profile_home))
-        if set_raises is not None:
-            raise set_raises
-        return "token"
-
-    mod.build_profile_terminal_scope = prepare
-    mod.set_terminal_scope = set_scope
-    mod.reset_terminal_scope = lambda token: calls.append(("reset", token))
-    return mod
-
-
-def test_policy_is_the_lone_chat_values_with_the_workspace_last(monkeypatch):
-    calls, seen = [], []
-    monkeypatch.setattr(
-        streaming, "_agent_terminal_scope_module", lambda: _stand_in({"TERMINAL_ENV": "modal"}, calls))
-
-    def lone_chat_values(home, server):
-        seen.append((home, dict(server)))
-        return {"TERMINAL_ENV": "docker", "TERMINAL_CWD": "/profile-cwd"}
-
-    monkeypatch.setattr(profiles, "turn_terminal_env", lone_chat_values)
-    server = {"TERMINAL_ENV": "docker", "TERMINAL_SHELL_ONLY": "1"}
-
-    monkeypatch.setattr(profiles, "server_terminal_env", lambda: server)
-    mod, token = streaming._install_turn_terminal_scope("/home/work", "/workspace")
-
-    assert token == "token"
-    # The Agent's builder checks the profile's files; its own values are not used.
-    assert calls[0] == ("prepare", "/home/work", server)
-    assert seen == [(Path("/home/work"), server)]
-    # The session's workspace wins over every layer.
-    assert calls[1] == ("set", {"TERMINAL_ENV": "docker", "TERMINAL_CWD": "/workspace"}, "/home/work")
-    streaming._reset_turn_terminal_scope(mod, token)
-    assert calls[2] == ("reset", "token")
-
-
-def test_reading_the_lone_chat_values_fails_soft(monkeypatch):
-    calls = []
-    monkeypatch.setattr(streaming, "_agent_terminal_scope_module", lambda: _stand_in({}, calls))
-
-    def broken(*_args):
-        raise RuntimeError("cannot read")
-
-    monkeypatch.setattr(profiles, "turn_terminal_env", broken)
-    monkeypatch.setattr(profiles, "server_terminal_env", lambda: {})
-    assert streaming._install_turn_terminal_scope("/home/work", "/w") == (None, None)
-    assert [call[0] for call in calls] == ["prepare"]
-
-
-def _profile_home(tmp_path, name, *, config=None, dotenv=None):
-    home = tmp_path / name
-    home.mkdir()
-    if config is not None:
-        (home / "config.yaml").write_text(config, encoding="utf-8")
-    if dotenv is not None:
-        (home / ".env").write_text(dotenv, encoding="utf-8")
-    return home
-
-
-def test_named_profile_values_are_config_then_env_then_the_agents_reading(tmp_path, monkeypatch):
-    home = _profile_home(
-        tmp_path, "work",
-        config="terminal:\n  backend: local\n  timeout: 60\n  docker_image: from-config\n",
-        dotenv="TERMINAL_ENV=docker\nTERMINAL_DOCKER_IMAGE=raw # comment\n",
-    )
-    # The Agent's .env reader strips the comment the raw reader keeps.
-    monkeypatch.setattr(
-        profiles, "_agent_dotenv_layers",
-        lambda _home: ({"TERMINAL_DOCKER_IMAGE": "raw", "OPENAI_API_KEY": "not-terminal"}, {}, {}),
-    )
-    server = {"TERMINAL_ENV": "ssh", "TERMINAL_SHELL_ONLY": "1"}
-
-    assert profiles.turn_terminal_env(home, server) == {
-        "TERMINAL_ENV": "docker",  # .env over config.yaml
-        "TERMINAL_TIMEOUT": "60",  # config.yaml over the server
-        "TERMINAL_DOCKER_IMAGE": "raw",  # as the Agent reads the .env
-        "TERMINAL_DOCKER_IMAGE_PINNED": "1",  # the profile's own image
-        "TERMINAL_SHELL_ONLY": "1",  # the server's, nothing else sets it
+def test_references_in_a_config_file(setup, monkeypatch):
+    monkeypatch.setenv("WEBUI_TEST_SERVER", "server")
+    monkeypatch.setenv("IMG", "server")
+    monkeypatch.setenv("HERMES_HOME", "/server-home")
+    home = setup.write("work", dotenv="IMG=own # a comment\n", config=(
+        "terminal:\n  docker_image: ${IMG}\n  ssh_host: ${WEBUI_TEST_SERVER}\n  ssh_user: ${env:IMG}\n"
+        "  ssh_key: ${HERMES_HOME}/id\n"))
+    expected = {
+        "TERMINAL_DOCKER_IMAGE": "own", "TERMINAL_SSH_HOST": "server", "TERMINAL_SSH_USER": "own",
+        "TERMINAL_SSH_KEY": f"{home}/id",
     }
+    assert _pick(setup.chat(), expected) == expected
 
 
-def test_the_profile_the_server_runs_as_puts_its_current_settings_over_the_servers(tmp_path, monkeypatch):
-    home = _profile_home(tmp_path, "root", config="terminal:\n  timeout: 60\n")
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: home)
-    server = {"TERMINAL_ENV": "docker", "TERMINAL_SHELL_ONLY": "1", "TERMINAL_TIMEOUT": "30"}
-    values = profiles.turn_terminal_env(home, server)
-    assert _pick(values, server) == {**server, "TERMINAL_TIMEOUT": "60"}
+@pytest.mark.parametrize("key,name", [("backend", "TERMINAL_ENV"), ("docker_network", "TERMINAL_DOCKER_NETWORK")])
+def test_a_reference_nothing_sets_stays_as_written(setup, monkeypatch, key, name):
+    # The chat must not move to this machine, or get the network, because of a typo.
+    monkeypatch.setenv(name, "local")
+    setup.write("work", config=f"terminal:\n  {key}: {UNSET}\n")
+    assert setup.chat()[name] == UNSET
 
 
-@pytest.mark.parametrize("change", ["unreadable", "gone"])
-@pytest.mark.parametrize("name", [".env", "config.yaml"])
-def test_a_server_file_that_goes_away_later_doesnt_change_what_other_profiles_start_from(
-    tmp_path, monkeypatch, name, change
-):
-    # As on master, where the server's environment has them since startup.
-    if name == ".env":
-        pytest.importorskip("hermes_cli.env_loader")
-    server = _profile_home(tmp_path, "server", **(
-        {"dotenv": "TERMINAL_ENV=docker\n"} if name == ".env" else {"config": "terminal:\n  backend: docker\n"}))
-    work = _profile_home(tmp_path, "work")
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: server)
-    assert profiles.turn_terminal_env(work, profiles.server_terminal_env())["TERMINAL_ENV"] == "docker"
-    (server / name).unlink()
-    if change == "unreadable":
-        (server / name).mkdir()  # can't be read, whatever user runs the tests
-    assert profiles.turn_terminal_env(work, profiles.server_terminal_env())["TERMINAL_ENV"] == "docker"
-    if change == "gone":  # the Agent itself keeps the last config.yaml it could read
-        profiles._reload_dotenv(server)  # a process-wide profile switch reads the files again
-        assert profiles.server_terminal_env().get("TERMINAL_ENV") != "docker"
+# Single settings.
 
 
-@pytest.mark.parametrize("ref", ["${HOME}", "${env:HOME}", "${env:WORK_ONLY}"])
-def test_a_named_profiles_config_references_resolve_as_the_agent_resolves_them(tmp_path, monkeypatch, ref):
-    pytest.importorskip("hermes_cli.config_env_refs")
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: tmp_path / "server")
-    monkeypatch.setattr(profiles, "operator_env", lambda: {"HOME": "/launcher"})
-    work = _profile_home(
-        tmp_path, "work", dotenv="WORK_ONLY=/launcher\n", config=f'terminal:\n  ssh_key: "{ref}/.ssh/id"\n')
-    assert profiles.turn_terminal_env(work, {})["TERMINAL_SSH_KEY"] == "/launcher/.ssh/id"
-
-
-def test_a_named_profiles_config_reference_takes_the_value_the_agent_reads(tmp_path, monkeypatch):
-    pytest.importorskip("hermes_cli.config_env_refs")
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: tmp_path / "server")
-    work = _profile_home(tmp_path, "work", dotenv="IMG=mine # note\n", config="terminal:\n  docker_image: ${IMG}\n")
-    assert profiles.turn_terminal_env(work, {})["TERMINAL_DOCKER_IMAGE"] == "mine"
-
-
-def test_a_named_profiles_config_reference_ignores_the_live_environment(tmp_path, monkeypatch):
-    # While another chat runs, the environment holds that chat's values.
-    pytest.importorskip("hermes_cli.config_env_refs")
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: tmp_path / "server")
-    monkeypatch.setattr(profiles, "operator_env", lambda: {})
-    monkeypatch.setenv("WEBUI_TEST_LIVE", "another chat's")
-    work = _profile_home(tmp_path, "work", config="terminal:\n  docker_image: ${WEBUI_TEST_LIVE}\n")
-    assert profiles.turn_terminal_env(work, {})["TERMINAL_DOCKER_IMAGE"] == "${WEBUI_TEST_LIVE}"
+@pytest.mark.parametrize("files", [
+    {"config": 'terminal:\n  ssh_key: ""\n'}, {"dotenv": "TERMINAL_SSH_KEY=\n"},
+], ids=["config", "env"])
+def test_a_setting_a_profile_leaves_blank_clears_the_servers(setup, monkeypatch, files):
+    monkeypatch.setenv("TERMINAL_SSH_KEY", "/server/key")
+    setup.write("work", **files)
+    assert setup.chat()["TERMINAL_SSH_KEY"] == ""
 
 
 @pytest.mark.parametrize("key,name", [
@@ -474,119 +208,129 @@ def test_a_named_profiles_config_reference_ignores_the_live_environment(tmp_path
     ("ssh_persistent", "TERMINAL_SSH_PERSISTENT"),
     ("singularity_image", "TERMINAL_SINGULARITY_IMAGE"),
 ])
-@pytest.mark.parametrize("in_dotenv", [False, True])
-@pytest.mark.parametrize("server_runs_as_it", [True, False])
-def test_a_setting_only_webui_passes_on_is_kept(tmp_path, monkeypatch, server_runs_as_it, in_dotenv, key, name):
-    pytest.importorskip("hermes_cli.terminal_env")
-    dotenv, value = (f"{name}=from-dotenv\n", "from-dotenv") if in_dotenv else (None, "from-config")
-    home = _profile_home(tmp_path, "work", config=f"terminal:\n  {key}: from-config\n", dotenv=dotenv)
-    other = tmp_path / "server"
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: home if server_runs_as_it else other)
-    server = {**profiles.server_terminal_env(), name: "from-server"}
-    values = profiles.turn_terminal_env(home, server)  # the profile's own setting goes over the server's
-    assert values[name] == value
-    if server_runs_as_it:  # another profile's chat doesn't start from its config.yaml's, as on master
-        values = profiles.turn_terminal_env(_profile_home(tmp_path, "third"), profiles.server_terminal_env())
-        assert values.get(name) == (value if in_dotenv else None)
+@pytest.mark.parametrize("profile", ["server", "work"])
+def test_a_setting_only_webui_passes_on_is_kept(setup, monkeypatch, profile, key, name):
+    monkeypatch.setenv(name, "from-server")
+    setup.write(profile, config=f"terminal:\n  {key}: from-config\n")
+    assert setup.chat(profile)[name] == "from-config"
+    setup.write(profile, dotenv=f"{name}=from-env\n")  # over it in every profile, as on master
+    assert setup.chat(profile)[name] == "from-env"
 
 
-@pytest.mark.parametrize("older,backend", [("docker", "local"), ("local", "docker")])
-def test_a_named_profiles_older_env_type_wins_over_backend(tmp_path, monkeypatch, older, backend):
-    # As on master (get_profile_runtime_env).
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: tmp_path / "server")
-    work = _profile_home(tmp_path, "work", config=f"terminal:\n  backend: {backend}\n  env_type: {older}\n")
-    assert profiles.turn_terminal_env(work, {})["TERMINAL_ENV"] == older
+@pytest.mark.parametrize("files,pinned", [
+    ({"dotenv": "TERMINAL_DOCKER_IMAGE=img\n"}, "1"),
+    ({"config": "terminal:\n  docker_image: img\n"}, "1"),
+    ({"config": "terminal:\n  timeout: 5\n"}, "0"),
+], ids=["env", "config", "not named"])
+def test_an_image_a_profile_names_counts_as_its_choice(setup, monkeypatch, files, pinned):
+    # Also when it is the one the server has. A profile that names none keeps the server's answer.
+    monkeypatch.setenv("TERMINAL_DOCKER_IMAGE", "img")
+    monkeypatch.setenv("TERMINAL_DOCKER_IMAGE_PINNED", "0")
+    setup.write("work", **files)
+    assert setup.chat()["TERMINAL_DOCKER_IMAGE_PINNED"] == pinned
 
 
-@pytest.mark.parametrize("own,pinned", [("TERMINAL_DOCKER_IMAGE=img\n", "1"), ("", "0")])
-def test_a_named_profiles_own_image_counts_as_its_choice(tmp_path, monkeypatch, own, pinned):
-    pytest.importorskip("hermes_cli.env_loader")
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: tmp_path / "server")
-    work = _profile_home(tmp_path, "work", dotenv=own + "OTHER=1\n")
-    server = {"TERMINAL_DOCKER_IMAGE": "img", "TERMINAL_DOCKER_IMAGE_PINNED": "0"}
-    assert profiles.turn_terminal_env(work, server)["TERMINAL_DOCKER_IMAGE_PINNED"] == pinned
+def test_the_servers_chosen_image_stays_chosen(setup, monkeypatch):
+    monkeypatch.setenv("TERMINAL_DOCKER_IMAGE", "img")
+    monkeypatch.setenv("TERMINAL_DOCKER_IMAGE_PINNED", "1")
+    setup.write("work", config="terminal:\n  timeout: 5\n")
+    assert setup.chat()["TERMINAL_DOCKER_IMAGE_PINNED"] == "1"
 
 
-@pytest.mark.parametrize("key,name", [("backend", "TERMINAL_ENV"), ("docker_network", "TERMINAL_DOCKER_NETWORK")])
-def test_a_reference_nothing_sets_is_not_replaced_by_another_setting(tmp_path, monkeypatch, key, name):
-    # As on master: the chat must not move to this machine, or get the network, because of a typo.
-    pytest.importorskip("hermes_cli.terminal_env")
-    home = _profile_home(tmp_path, "work", config=f"terminal:\n  {key}: {UNSET}\n")
-    monkeypatch.delenv("WEBUI_TEST_UNSET_VALUE", raising=False)
-    monkeypatch.setattr(profiles, "_agent_dotenv_layers", lambda _home: ({}, {}, {}))
-    assert profiles.turn_terminal_env(home, {name: "local"})[name] == UNSET
+# The administrator's settings.
 
 
-@pytest.mark.parametrize("text,line,place", [
-    ("cannot parse /home/work/config.yaml: line 7: db: 'Quoted-Text", 6, "(/home/work/config.yaml, line 7)"),
-    ("cannot read /home/work/.env: Quoted-Text", None, "(/home/work/.env)"),
-    ("something else: Quoted-Text", None, "(its config.yaml or .env)"),
-], ids=["yaml", "env", "other"])
-def test_unreadable_profile_settings_refuse_the_turn_and_name_the_place_only(monkeypatch, caplog, text, line, place):
-    calls = []
-    error = _Unavailable(text)
-    if line is not None:
-        error.__cause__ = ValueError()
-        error.__cause__.problem_mark = types.SimpleNamespace(line=line)
-    monkeypatch.setattr(streaming, "_agent_terminal_scope_module", lambda: _stand_in({}, calls, prepare_raises=error))
-    monkeypatch.setattr(profiles, "server_terminal_env", lambda: {})
-    with pytest.raises(streaming.TurnTerminalPolicyUnavailable) as raised:
-        streaming._install_turn_terminal_scope("/home/work", "/workspace")
-    assert place in str(raised.value)
-    assert "Quoted-Text" not in str(raised.value) + caplog.text
-    assert [call[0] for call in calls] == ["prepare"]
+@pytest.mark.parametrize("admin", [
+    {"config": DOCKER}, {"dotenv": "TERMINAL_ENV=docker\n"},
+], ids=["config", "env"])
+@pytest.mark.parametrize("own", [
+    {}, {"config": LOCAL}, {"dotenv": "TERMINAL_ENV=local\n"}, {"config": LOCAL, "dotenv": "TERMINAL_ENV=local\n"},
+], ids=["nothing", "config", "env", "both"])
+@pytest.mark.parametrize("profile", ["server", "work"])
+def test_the_administrators_settings_go_last(setup, profile, own, admin):
+    setup.write("admin", **admin)
+    setup.write(profile, **own)
+    assert setup.backend(profile) == "docker"
 
 
-def test_agent_without_terminal_policies_keeps_the_environment(monkeypatch):
-    monkeypatch.setattr(streaming, "_agent_terminal_scope_module", lambda: None)
-    monkeypatch.setattr(profiles, "server_terminal_env", lambda: {"TERMINAL_ENV": "docker"})
-    assert streaming._install_turn_terminal_scope("/home/work", "/w") == (None, None)
-    streaming._reset_turn_terminal_scope(None, None)  # a no-op
+@pytest.mark.parametrize("file,text", [("config", "terminal:\n  backend: {}\n"), ("dotenv", "TERMINAL_ENV={}\n")])
+def test_an_administrators_edit_reaches_the_next_chat(setup, file, text):
+    setup.write("work", config=LOCAL)
+    for backend in ("docker", "modal"):
+        admin = setup.write("admin", **{file: text.format(backend)})
+        assert setup.backend() == backend
+    (admin / {"config": "config.yaml", "dotenv": ".env"}[file]).unlink()
+    assert setup.backend() == "local"  # the profile's own setting applies again
 
 
-def test_agent_module_without_every_function_counts_as_missing(monkeypatch):
-    partial = types.ModuleType("terminal_backends.terminal_scope")
-    partial.build_profile_terminal_scope = lambda *a, **k: {}
+def test_the_administrators_variables_add_to_the_profiles(setup):
+    setup.write("work", config="terminal:\n  timeout: 60\n  docker_env:\n    A: own\n    B: own\n")
+    setup.write("admin", config="terminal:\n  timeout: null\n  docker_env:\n    B: admin\n")
+    values = setup.chat()
+    assert json.loads(values["TERMINAL_DOCKER_ENV"]) == {"A": "own", "B": "admin"}
+    assert values["TERMINAL_TIMEOUT"] == "60"  # a null sets nothing
+
+
+@pytest.mark.parametrize("admin", [
+    {"config": "terminal:\n  docker_image: ${IMG}\n"}, {"dotenv": "TERMINAL_DOCKER_IMAGE=${IMG}\n"},
+], ids=["config", "env"])
+def test_an_administrators_reference_never_takes_the_profiles_value(setup, monkeypatch, admin):
+    monkeypatch.setenv("IMG", "server")
+    setup.write("admin", **admin)
+    setup.write("work", dotenv="IMG=own\n")
+    assert setup.chat()["TERMINAL_DOCKER_IMAGE"] == "server"
+
+
+# --- Binding them ------------------------------------------------------------------
+
+
+def _stand_in_scope(monkeypatch, calls, **changes):
+    mod = types.ModuleType("terminal_backends.terminal_scope")
+    mod.set_terminal_scope = lambda values, profile_home=None: calls.append(("set", dict(values), profile_home)) or "token"
+    mod.reset_terminal_scope = lambda token: calls.append(("reset", token))
+    for name, value in changes.items():
+        setattr(mod, name, value)
     package = types.ModuleType("terminal_backends")
-    package.terminal_scope = partial
+    package.terminal_scope = mod
     monkeypatch.setitem(sys.modules, "terminal_backends", package)
-    monkeypatch.setitem(sys.modules, "terminal_backends.terminal_scope", partial)
-    assert streaming._agent_terminal_scope_module() is None
+    monkeypatch.setitem(sys.modules, "terminal_backends.terminal_scope", mod)
+    return mod
 
 
-@pytest.mark.parametrize("where", ["prepare", "set"])
-def test_unexpected_agent_errors_keep_the_environment(monkeypatch, where):
+def _broken(*_args, **_kwargs):
+    raise RuntimeError("an Agent this code does not fit")
+
+
+def test_the_chats_folder_goes_last(monkeypatch):
     calls = []
-    error = RuntimeError("an Agent this code does not fit")
-    mod = _stand_in(
-        {"TERMINAL_ENV": "docker"},
-        calls,
-        prepare_raises=error if where == "prepare" else None,
-        set_raises=error if where == "set" else None,
-    )
-    monkeypatch.setattr(streaming, "_agent_terminal_scope_module", lambda: mod)
-    monkeypatch.setattr(profiles, "server_terminal_env", lambda: {})
-    assert streaming._install_turn_terminal_scope("/home/work", "/w") == (None, None)
+    _stand_in_scope(monkeypatch, calls)
+    monkeypatch.setattr(profiles, "turn_terminal_env", lambda _home: {"TERMINAL_ENV": "docker", "TERMINAL_CWD": "/own"})
+    streaming._reset_turn_terminal_scope(*streaming._install_turn_terminal_scope("/home/work", "/workspace"))
+    assert calls == [
+        ("set", {"TERMINAL_ENV": "docker", "TERMINAL_CWD": "/workspace"}, "/home/work"), ("reset", "token")]
 
 
-def test_no_profile_home_binds_nothing(monkeypatch):
+@pytest.mark.parametrize("where", ["reading", "binding", "no such module", "no profile home"])
+def test_without_a_policy_the_turn_uses_the_environment(monkeypatch, where):
     calls = []
-    monkeypatch.setattr(streaming, "_agent_terminal_scope_module", lambda: _stand_in({}, calls))
-    assert streaming._install_turn_terminal_scope("", "/w") == (None, None)
+    _stand_in_scope(monkeypatch, calls, **({"set_terminal_scope": _broken} if where == "binding" else {}))
+    monkeypatch.setattr(profiles, "turn_terminal_env", _broken if where == "reading" else lambda _home: {})
+    if where == "no such module":
+        monkeypatch.setitem(sys.modules, "terminal_backends", None)
+    home = "" if where == "no profile home" else "/home/work"
+    assert streaming._install_turn_terminal_scope(home, "/w") == (None, None)
+    streaming._reset_turn_terminal_scope(None, None)  # a no-op
     assert calls == []
 
 
-def test_reset_failure_is_not_raised():
-    mod = types.SimpleNamespace(reset_terminal_scope=lambda token: (_ for _ in ()).throw(ValueError(token)))
-    streaming._reset_turn_terminal_scope(mod, "token")
+def test_a_failed_reset_is_not_raised(monkeypatch):
+    streaming._reset_turn_terminal_scope(_stand_in_scope(monkeypatch, [], reset_terminal_scope=_broken), "token")
 
 
 # --- Harness: real chat turns in threads ------------------------------------------
 
 KEY_A = "WEBUI_TEST_TURN_ENV_A"
 KEY_B = "WEBUI_TEST_TURN_ENV_B"
-KEY_C = "WEBUI_TEST_TURN_ENV_C"
-
 
 FIXED_KEYS = (
     "TERMINAL_CWD",
@@ -747,16 +491,6 @@ def turn_harness(tmp_path, monkeypatch):
     threads = []
 
     class Harness:
-        def add_profile(self, name, profile_env):
-            home = tmp_path / "profiles" / name
-            home.mkdir(parents=True, exist_ok=True)
-            homes[name] = home
-            envs[str(home)] = dict(profile_env)
-            return str(home)
-
-        def set_profile_env(self, name, profile_env):
-            envs[str(homes[name])] = dict(profile_env)
-
         def add_turn(self, name, profile_env):
             home = tmp_path / "profiles" / name
             home.mkdir(parents=True, exist_ok=True)
@@ -912,8 +646,6 @@ def _probe():
 @pytest.fixture
 def real_turns(request, monkeypatch):
     ts = pytest.importorskip("terminal_backends.terminal_scope")
-    if not hasattr(ts, "build_profile_terminal_scope"):
-        pytest.skip("the installed Agent has no per-context terminal policies")
     for name in _LAZY_AGENT_MODULES:
         try:
             importlib.import_module(name)
@@ -936,14 +668,10 @@ def real_turns(request, monkeypatch):
     monkeypatch.setitem(sys.modules, "hermes_cli", real_hermes_cli)
     monkeypatch.setattr(profiles, "get_profile_runtime_env", real_runtime_env)
     monkeypatch.setattr(profiles, "_resolve_hermes_home_override", real_home_override)
-    # The server's own values (profiles.server_terminal_env): the launcher's and those of the
-    # profile the server runs as. By default an empty profile; the default profile's home once
-    # a test adds it (the server runs as it unless switched).
-    server_home = request.getfixturevalue("tmp_path") / "server-home"
-    server_home.mkdir()
-    server = {"home": server_home}
-    monkeypatch.setattr(profiles, "operator_env", lambda: {})
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: server["home"])
+    # The server's own values: what the environment holds when the first turn starts.
+    monkeypatch.setattr(profiles, "_server_env", None)
+    monkeypatch.setattr(profiles, "_active_profile", "default")
+    monkeypatch.setattr(profiles, "_DEFAULT_HERMES_HOME", request.getfixturevalue("tmp_path") / "server-home")
 
     gates, probes = {}, {}
 
@@ -982,8 +710,7 @@ def real_turns(request, monkeypatch):
             home = turn.home
             if root:
                 # The server's own (default) profile: its home is the root home.
-                monkeypatch.setattr(profiles, "_DEFAULT_HERMES_HOME", home)
-                server["home"] = Path(home)
+                monkeypatch.setattr(profiles, "_DEFAULT_HERMES_HOME", Path(home))
             if config is not None:
                 with open(os.path.join(home, "config.yaml"), "w", encoding="utf-8") as fh:
                     fh.write(config)
@@ -1009,11 +736,6 @@ def real_turns(request, monkeypatch):
         assert ts.get_terminal_scope() is None, "a terminal policy was left bound in the test thread"
 
 
-DOCKER = "terminal:\n  backend: docker\n"
-MODAL = "terminal:\n  backend: modal\n"
-LOCAL = "terminal:\n  backend: local\n"
-
-
 def _assert_runs(seen, backend, workspace):
     assert seen["backend"] == backend
     assert seen["cwd"] == workspace
@@ -1036,11 +758,9 @@ LONE_CASES = {
 
 
 @pytest.mark.parametrize("case", sorted(LONE_CASES))
-def test_real_lone_chat_runs_where_it_runs_today(real_turns, monkeypatch, case):
+def test_real_lone_chat_runs_where_it_runs_today(real_turns, case):
     spec = LONE_CASES[case]
-    # The launcher's values: in the server's environment, and what the server reads them from.
     os.environ.update(spec["server"])
-    monkeypatch.setattr(profiles, "operator_env", lambda: dict(spec["server"]))
     work = real_turns.add("work", config=spec["config"], dotenv=spec["dotenv"])
     real_turns.start(work)
     real_turns.finish(work)
@@ -1057,7 +777,6 @@ def test_real_lone_chat_runs_where_it_runs_today(real_turns, monkeypatch, case):
 # profile's config.yaml wins over its .env, and in a named profile the .env wins,
 # as the Agent reads it. For each setup: the default profile's backend, then a
 # named profile's.
-UNSET = "${WEBUI_TEST_UNSET_VALUE}"
 MASTER_LONE_SETUPS = {
     "config_docker": dict(config=DOCKER, dotenv=None, backends=("docker", "docker")),
     "env_docker": dict(config=None, dotenv="TERMINAL_ENV=docker\n", backends=("docker", "docker")),
@@ -1096,236 +815,6 @@ def test_real_lone_chat_gets_masters_settings(real_turns, monkeypatch, setup, pr
     _assert_runs(seen, spec["backends"][0 if profile == "default" else 1], chat.workspace)
     if "timeout" in spec:
         assert seen["timeout"] == spec["timeout"]
-
-
-def test_real_lone_chat_takes_the_administrators_env_last(real_turns, monkeypatch, tmp_path):
-    managed = tmp_path / "managed"
-    managed.mkdir()
-    (managed / ".env").write_text("TERMINAL_ENV=docker\n", encoding="utf-8")
-    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
-    work = real_turns.add("work", config=LOCAL, dotenv="TERMINAL_ENV=local\n")
-    real_turns.start(work)
-    real_turns.finish(work)
-    _assert_runs(real_turns.seen(work), "docker", work.workspace)
-
-
-
-@pytest.mark.parametrize("dotenv", [None, "TERMINAL_ENV=local\n"], ids=["config", "env"])
-@pytest.mark.parametrize("profile", ["default", "named"])
-def test_real_lone_chat_takes_the_administrators_terminal_settings_last(
-    real_turns, monkeypatch, tmp_path, profile, dotenv
-):
-    # The Agent's rule for every profile: what the administrator sets can't be changed below it.
-    managed = tmp_path / "managed"
-    managed.mkdir()
-    (managed / "config.yaml").write_text(DOCKER, encoding="utf-8")
-    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
-    chat = real_turns.add(
-        "default" if profile == "default" else "work", config=LOCAL, dotenv=dotenv, root=profile == "default",
-    )
-    real_turns.start(chat)
-    real_turns.finish(chat)
-    _assert_runs(real_turns.seen(chat), "docker", chat.workspace)
-
-
-@pytest.mark.parametrize("profile", ["default", "named"])
-@pytest.mark.parametrize("name,text", [("config.yaml", DOCKER), (".env", "TERMINAL_ENV=docker\n")], ids=["config", "env"])
-def test_real_lone_chat_without_settings_starts_from_the_administrators(
-    real_turns, monkeypatch, tmp_path, name, text, profile
-):
-    managed = tmp_path / "managed"
-    managed.mkdir()
-    (managed / name).write_text(text, encoding="utf-8")
-    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
-    chat = real_turns.add(
-        "default" if profile == "default" else "work", config="model: {}\n", root=profile == "default")
-    real_turns.start(chat)
-    real_turns.finish(chat)
-    _assert_runs(real_turns.seen(chat), "docker", chat.workspace)
-
-
-def test_env_file_references_resolve_from_the_files_then_the_servers_then_the_launcher(tmp_path, monkeypatch):
-    pytest.importorskip("hermes_cli.env_loader")
-    server = _profile_home(tmp_path, "server", dotenv="IMG=server\nWEBUI_TEST_SERVER=server\n")
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: server)
-    home = _profile_home(tmp_path, "work", dotenv=(
-        "TERMINAL_SSH_PORT=${WEBUI_TEST_SERVER}\nTERMINAL_MODAL_IMAGE=${IMG}\n"
-        "IMG=own\nTERMINAL_DOCKER_IMAGE=${IMG}\nTERMINAL_SSH_HOST=${WEBUI_TEST_LAUNCHER}\n"
-        "TERMINAL_SSH_USER=${WEBUI_TEST_OTHER_CHAT}\nTERMINAL_CWD=${WEBUI_TEST_NONE:-/fallback}\n"))
-    monkeypatch.setattr(profiles, "operator_env", lambda: {"WEBUI_TEST_LAUNCHER": "launcher"})
-    monkeypatch.setenv("WEBUI_TEST_OTHER_CHAT", "another chat's value")
-    values, _managed, _lookup = profiles._agent_dotenv_layers(home)
-    assert {k: v for k, v in values.items() if v and k.startswith("TERMINAL_")} == {
-        "TERMINAL_DOCKER_IMAGE": "own", "TERMINAL_SSH_HOST": "launcher", "TERMINAL_CWD": "/fallback",
-        "TERMINAL_MODAL_IMAGE": "own",  # set further down
-        "TERMINAL_SSH_PORT": "server",
-    }
-
-
-def test_a_config_reference_takes_the_launchers_value_when_no_file_sets_it(tmp_path, monkeypatch):
-    pytest.importorskip("hermes_cli.config_env_refs")
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: tmp_path / "server")
-    monkeypatch.setattr(profiles, "operator_env", lambda: {"WEBUI_TEST_LAUNCHER": "launcher"})
-    monkeypatch.delenv("WEBUI_TEST_LAUNCHER", raising=False)
-    home = _profile_home(tmp_path, "work", config="terminal:\n  docker_image: ${WEBUI_TEST_LAUNCHER}\n")
-    assert profiles.turn_terminal_env(home, {})["TERMINAL_DOCKER_IMAGE"] == "launcher"
-
-
-def test_a_profiles_settings_only_the_agent_knows_are_kept(tmp_path):
-    pytest.importorskip("hermes_cli.terminal_env")
-    # A reference takes the profile's own .env, like any other setting of its config.yaml.
-    home = _profile_home(tmp_path, "work", config=DOCKER + "  docker_network: ${NET}\n", dotenv="NET=false\n")
-    assert profiles.turn_terminal_env(home, {})["TERMINAL_DOCKER_NETWORK"].lower() == "false"
-
-
-def _secret_sources(monkeypatch, env_loader, supplied, overriding=()):
-    monkeypatch.setattr(env_loader, "hydrate_profile_secret_sources", lambda _home: None, raising=False)
-    monkeypatch.setattr(env_loader, "get_secret_source_values", lambda _home: dict(supplied))
-    monkeypatch.setattr(
-        env_loader, "get_secret_source_record", lambda _home: (dict(supplied), frozenset(overriding)), raising=False)
-
-
-def test_a_profiles_secret_source_set_to_override_wins_over_its_files(tmp_path, monkeypatch):
-    env_loader = pytest.importorskip("hermes_cli.env_loader")
-    if not hasattr(env_loader, "get_secret_source_record"):
-        pytest.skip("the installed Agent doesn't say which values override")
-    supplied = {"TERMINAL_ENV": "docker", "TERMINAL_TIMEOUT": "5", "TERMINAL_SSH_HOST": "source"}
-    _secret_sources(monkeypatch, env_loader, supplied, {"TERMINAL_ENV"})
-    home = _profile_home(tmp_path, "work", config=LOCAL, dotenv="TERMINAL_TIMEOUT=90\n")
-    values = profiles.turn_terminal_env(home, {"TERMINAL_SSH_HOST": ""})
-    expected = {"TERMINAL_ENV": "docker", "TERMINAL_TIMEOUT": "90", "TERMINAL_SSH_HOST": "source"}
-    assert _pick(values, expected) == expected
-
-
-def test_an_image_from_a_profiles_secret_source_counts_as_its_choice(tmp_path, monkeypatch):
-    env_loader = pytest.importorskip("hermes_cli.env_loader")
-    _secret_sources(monkeypatch, env_loader, {"TERMINAL_DOCKER_IMAGE": "source"}, overriding=("TERMINAL_DOCKER_IMAGE",))
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: tmp_path / "server")
-    server = {"TERMINAL_DOCKER_IMAGE": "img", "TERMINAL_DOCKER_IMAGE_PINNED": "0"}
-    values = profiles.turn_terminal_env(_profile_home(tmp_path, "work"), server)
-    assert _pick(values, server) == {"TERMINAL_DOCKER_IMAGE": "source", "TERMINAL_DOCKER_IMAGE_PINNED": "1"}
-
-
-def test_a_profiles_secret_sources_are_read_before_its_first_chat(tmp_path, monkeypatch):
-    env_loader = pytest.importorskip("hermes_cli.env_loader")
-    if not hasattr(env_loader, "hydrate_profile_secret_sources"):
-        pytest.skip("the installed Agent reads them another way")
-    work, supplied = _profile_home(tmp_path, "work"), {}
-
-    def fetch(home):
-        if home == work:
-            supplied[home] = {"TERMINAL_ENV": "docker"}
-
-    monkeypatch.setattr(env_loader, "get_secret_source_values", lambda home: dict(supplied.get(home, {})))
-    monkeypatch.setattr(
-        env_loader, "get_secret_source_record", lambda home: (dict(supplied.get(home, {})), frozenset()), raising=False)
-    monkeypatch.setattr(env_loader, "hydrate_profile_secret_sources", fetch)
-    forgotten = []
-    monkeypatch.setattr(env_loader, "reset_secret_source_cache", forgotten.append)
-    assert profiles.turn_terminal_env(work, {})["TERMINAL_ENV"] == "docker"
-    # Only the server's own profile needs the Agent's load after this; another would be read in every chat.
-    assert forgotten == []
-
-
-def test_the_server_profiles_new_secret_source_still_reaches_the_servers_environment(tmp_path, monkeypatch):
-    env_loader = pytest.importorskip("hermes_cli.env_loader")
-    pytest.importorskip("agent.secret_sources.command")
-    if not hasattr(env_loader, "hydrate_profile_secret_sources"):
-        pytest.skip("this Agent reads secret sources at startup only")
-    helper = tmp_path / "helper.sh"
-    helper.write_text("#!/bin/sh\necho ISSUE_SOURCE_VALUE=from-source\necho TERMINAL_ENV=docker\n", encoding="utf-8")
-    helper.chmod(0o700)
-    home = _profile_home(
-        tmp_path, "server", config=f"secrets:\n  command:\n    enabled: true\n    command: {helper}\n")
-    for name in ("ISSUE_SOURCE_VALUE", "TERMINAL_ENV"):
-        monkeypatch.setenv(name, "x")  # so that both are restored afterwards
-        monkeypatch.delenv(name)
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: home)
-    monkeypatch.setattr(profiles, "operator_env", lambda: {})
-    try:
-        for _chat in range(2):  # the first read, then one after the Agent's own load
-            assert profiles.turn_terminal_env(home, profiles.server_terminal_env())["TERMINAL_ENV"] == "docker"
-            env_loader.load_hermes_dotenv(hermes_home=home)  # as the chat does when it starts its MCP servers
-            assert os.environ.get("ISSUE_SOURCE_VALUE") == "from-source"
-    finally:
-        env_loader.reset_secret_source_cache(home)
-
-
-@pytest.mark.parametrize("dotenv,backend", [(None, "docker"), ("TERMINAL_TIMEOUT=9\n", "local")], ids=["no env", "env"])
-def test_the_agent_checkouts_env_file_counts_as_when_the_agent_loads_it(tmp_path, monkeypatch, dotenv, backend):
-    env_loader = pytest.importorskip("hermes_cli.env_loader")
-    if not hasattr(env_loader, "resolve_home_dotenv_layers"):
-        pytest.skip("the installed Agent has no per-home .env resolver")
-    startup = pytest.importorskip("hermes_cli._startup_fast")
-    checkout = _profile_home(tmp_path, "checkout", dotenv="TERMINAL_ENV=docker\nTERMINAL_SSH_HOST=checkout\n")
-    monkeypatch.setattr(startup, "project_root_str", lambda: str(checkout))
-    home = _profile_home(tmp_path, "work", dotenv=dotenv)
-    values = profiles.turn_terminal_env(home, {"TERMINAL_ENV": "local"})
-    # Without a .env of its own the profile takes it; with one, it only fills what nothing else sets.
-    assert (values["TERMINAL_ENV"], values["TERMINAL_SSH_HOST"]) == (backend, "checkout")
-
-
-def test_hermes_home_in_an_env_file_is_the_profiles_own_folder(tmp_path, monkeypatch):
-    env_loader = pytest.importorskip("hermes_cli.env_loader")
-    if not hasattr(env_loader, "resolve_home_dotenv_layers"):
-        pytest.skip("the installed Agent has no per-home .env resolver")
-    monkeypatch.setattr(profiles, "operator_env", lambda: {"HERMES_HOME": "/server-home"})
-    home = _profile_home(tmp_path, "work", dotenv="TERMINAL_SSH_KEY=${HERMES_HOME}/id\n")
-    assert profiles.turn_terminal_env(home, {})["TERMINAL_SSH_KEY"] == f"{home}/id"
-
-
-@pytest.mark.parametrize("server_runs_as_it", [True, False])
-def test_hermes_home_in_a_config_file_is_the_profiles_own_folder(tmp_path, monkeypatch, server_runs_as_it):
-    env_refs = pytest.importorskip("hermes_cli.config_env_refs")
-    if not hasattr(env_refs, "refs_read_from"):
-        pytest.skip("the installed Agent reads references from the process environment")
-    home = _profile_home(tmp_path, "work", config="terminal:\n  ssh_key: ${HERMES_HOME}/id\n")
-    monkeypatch.setattr(profiles, "operator_env", lambda: {"HERMES_HOME": "/server-home"})
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: home if server_runs_as_it else tmp_path / "server")
-    values = profiles.turn_terminal_env(home, profiles.server_terminal_env())
-    assert values["TERMINAL_SSH_KEY"] == f"{home}/id"
-
-
-@pytest.mark.parametrize("config,dotenv", [
-    ('terminal:\n  ssh_key: ""\n', None),
-    (None, "TERMINAL_SSH_KEY=\n"),
-], ids=["config", "env"])
-def test_a_setting_a_profile_leaves_blank_clears_the_servers(tmp_path, monkeypatch, config, dotenv):
-    if dotenv:
-        env_loader = pytest.importorskip("hermes_cli.env_loader")
-        if not hasattr(env_loader, "resolve_home_dotenv_layers"):
-            pytest.skip("the installed Agent has no per-home .env resolver")
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: tmp_path / "server")
-    work = _profile_home(tmp_path, "work", config=config, dotenv=dotenv)
-    server = {"TERMINAL_ENV": "ssh", "TERMINAL_SSH_KEY": "/srv/key"}
-    values = profiles.turn_terminal_env(work, server)
-    assert _pick(values, server) == {"TERMINAL_ENV": "ssh", "TERMINAL_SSH_KEY": ""}
-
-
-def test_a_setting_the_server_profile_leaves_blank_clears_the_launchers(tmp_path, monkeypatch):
-    home = _profile_home(tmp_path, "server", config='terminal:\n  ssh_key: ""\n')
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: home)
-    monkeypatch.setattr(profiles, "operator_env", lambda: {"TERMINAL_SSH_KEY": "/launcher/key"})
-    assert profiles.server_terminal_env()["TERMINAL_SSH_KEY"] == ""
-
-
-def test_real_lone_chat_starts_from_the_profile_the_server_was_switched_to(real_turns, monkeypatch, tmp_path):
-    # A chat whose profile sets no backend starts from the server's own profile: after a
-    # process-wide switch, the one switched to, read from its files when the turn starts.
-    homes = {
-        name: _profile_home(tmp_path, name, config=f"terminal:\n  backend: {backend}\n")
-        for name, backend in (("first", "docker"), ("second", "modal"))
-    }
-    active = {"home": homes["first"]}
-    monkeypatch.setattr(profiles, "_server_profile_home", lambda: active["home"])
-    monkeypatch.setattr(profiles, "operator_env", lambda: {})
-    for name, backend in (("first", "docker"), ("second", "modal")):
-        active["home"] = homes[name]
-        work = real_turns.add(f"work-{name}", config="model: {}\n")
-        real_turns.start(work)
-        real_turns.finish(work)
-        _assert_runs(real_turns.seen(work), backend, work.workspace)
 
 
 ORDERS = [
@@ -1374,50 +863,11 @@ def test_real_streaming_turn_leaves_no_policy_bound_in_its_thread(real_turns):
     assert left == [None]
 
 
-# Line numbers that are also a provider's status codes.
-@pytest.mark.parametrize("line", [2, 401, 404, 429])
-def test_real_unreadable_profile_config_fails_the_turn_with_a_clear_message(real_turns, caplog, line):
-    work = real_turns.add(
-        "work", config="# filler\n" * (line - 2) + "terminal: [backend\nzz: 1\n",
-        dotenv="WEBUI_TEST_PROFILE_VALUE=work\n",
-    )
-    before = dict(os.environ)
-    thread = threading.Thread(
-        target=streaming._run_agent_streaming,
-        kwargs=dict(
-            session_id=work.sid,
-            msg_text="hello",
-            model="test-model",
-            model_provider="test-provider",
-            workspace=work.workspace,
-            stream_id=work.stream_id,
-        ),
-        daemon=True,
-    )
-    thread.start()
-    thread.join(15)
-    assert not thread.is_alive()
-    assert not work.gate.started.is_set(), "the agent ran without its terminal settings"
-    errors = []
-    while not work.events.empty():
-        item = work.events.get_nowait()
-        if isinstance(item, tuple) and item[0] == "apperror":
-            errors.append(item[1])
-    assert errors, "no error reached the user"
-    message = str(errors[-1].get("message", "")) + str(errors[-1].get("details", ""))
-    assert "terminal settings" in message and f"config.yaml, line {line})" in message
-    assert errors[-1]["type"] == "error" and not errors[-1].get("hint")
-    assert "[backend" not in message + caplog.text  # the file's own text stays out
-    # The refused turn leaves the server's environment as it found it.
-    assert {k for k in before.keys() | os.environ.keys() if before.get(k) != os.environ.get(k)} == set()
-
-
 def test_real_sync_chat_runs_with_its_profiles_backend(monkeypatch, tmp_path):
     ts = pytest.importorskip("terminal_backends.terminal_scope")
-    if not hasattr(ts, "build_profile_terminal_scope"):
-        pytest.skip("the installed Agent has no per-context terminal policies")
     import api.routes as routes
 
+    monkeypatch.setattr(profiles, "_server_env", None)
     home = tmp_path / "work-home"
     home.mkdir()
     (home / "config.yaml").write_text(DOCKER, encoding="utf-8")
@@ -1492,49 +942,3 @@ def test_sync_chat_keeps_its_own_session_key_when_another_chat_starts(monkeypatc
     # subagent would start a streamed turn that saves over the synchronous one.
     assert seen == [(sid, str(tmp_path), "before")]
     assert after == "before", "the chat's session key was left bound"
-
-
-@pytest.mark.parametrize("module_reloaded", [False, True], ids=["same-module", "module-reloaded"])
-def test_real_sync_chat_with_unreadable_settings_returns_the_message(monkeypatch, tmp_path, module_reloaded):
-    ts = pytest.importorskip("terminal_backends.terminal_scope")
-    if not hasattr(ts, "build_profile_terminal_scope"):
-        pytest.skip("the installed Agent has no per-context terminal policies")
-    import api.routes as routes
-
-    if module_reloaded:
-        # A reload of api.streaming after api.routes was imported (as one test of
-        # the SSE deadline does) gives the module a new error class.
-        monkeypatch.setattr(
-            streaming, "TurnTerminalPolicyUnavailable",
-            type("TurnTerminalPolicyUnavailable", (RuntimeError,), {}),
-        )
-
-    home = tmp_path / "work-home"
-    home.mkdir()
-    (home / "config.yaml").write_text("terminal: [backend\n", encoding="utf-8")
-    monkeypatch.setattr(routes, "session_profile_home_or_empty", lambda _s: str(home))
-    replies = []
-    real_j = routes.j
-
-    def recording_j(handler, payload, status=200, *args, **kwargs):
-        replies.append((status, payload))
-        return real_j(handler, payload, status, *args, **kwargs)
-
-    monkeypatch.setattr(routes, "j", recording_j)
-    ran = []
-
-    class Agent:
-        def __init__(self, **_kwargs):
-            pass
-
-        def run_conversation(self, **_kwargs):
-            ran.append(True)
-            return {"messages": [], "final_response": "ok", "completed": True}
-
-    handler, _sid = _drive_sync_chat(monkeypatch, tmp_path, Agent)
-    assert handler.status == 409
-    assert not ran, "the agent ran without its terminal settings"
-    status, payload = replies[-1]
-    assert status == 409 and payload["code"] == "terminal_settings_unreadable"
-    assert "terminal settings" in payload["error"] and "config.yaml" in payload["error"]
-    assert ts.get_terminal_scope() is None

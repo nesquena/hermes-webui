@@ -528,86 +528,31 @@ def _cancel_event_payload(
 # (api/profiles.py:715).
 _ENV_LOCK = threading.Lock()
 
-class TurnTerminalPolicyUnavailable(RuntimeError):
-    """The chat's profile has terminal settings that cannot be read."""
-
-
-def _agent_terminal_scope_module():
-    """The Agent's per-context terminal policy module, or ``None`` on an Agent without it."""
-    try:
-        from terminal_backends import terminal_scope as mod
-    except Exception:
-        return None
-    needed = (
-        'build_profile_terminal_scope',
-        'set_terminal_scope',
-        'reset_terminal_scope',
-        'TerminalPolicyUnavailable',
-    )
-    return mod if all(hasattr(mod, name) for name in needed) else None
-
-
-def _unreadable_place(exc) -> str:
-    """The file, and for a YAML error the line, behind a refusal from the Agent's policy builder."""
-    named = re.match(r'cannot \w+ (.+?(?:config\.yaml|\.env))(?=:|$)', str(exc))
-    mark = getattr(exc.__cause__, 'problem_mark', None)
-    place = named.group(1) if named else 'its config.yaml or .env'
-    return f'{place}, line {mark.line + 1}' if mark is not None else place
-
 
 def _install_turn_terminal_scope(profile_home, workspace):
     """Bind this chat turn's terminal settings to the current context.
 
-    The terminal tool and ``execute_code`` read ``TERMINAL_*`` through the
-    Agent's terminal policy. With no policy bound they read ``os.environ``,
-    which holds the settings of whichever chat started last. The values bound
-    here are the ones the chat gets from the environment when it runs alone
-    (:func:`api.profiles.turn_terminal_env`, starting from the server's own
-    ``TERMINAL_*`` values, :func:`api.profiles.server_terminal_env`), with the
-    session's workspace last. The Agent's tool threads inherit the context.
+    The terminal tool and ``execute_code`` read ``TERMINAL_*`` through the Agent's terminal policy.
+    With no policy bound they read ``os.environ``, which holds the settings of whichever chat started
+    last. The Agent's tool threads inherit the context.
 
-    Returns ``(module, token)`` for :func:`_reset_turn_terminal_scope`, or
-    ``(None, None)`` on an Agent without per-context terminal policies, or when
-    the policy cannot be built or bound for another reason (the environment is
-    used as before, with a warning). Raises ``TurnTerminalPolicyUnavailable``
-    when the profile's ``.env`` or ``config.yaml`` exists but cannot be read.
+    Returns ``(module, token)`` for :func:`_reset_turn_terminal_scope`, or ``(None, None)`` when there
+    is nothing to bind: an Agent without these functions, or settings that could not be read. The turn
+    then uses the environment, as before.
     """
-    mod = _agent_terminal_scope_module()
-    if mod is None or not profile_home:
+    if not profile_home:
         return None, None
-    from api.profiles import server_terminal_env, turn_terminal_env
+    try:
+        from terminal_backends import terminal_scope as mod
+        from api.profiles import turn_terminal_env
 
-    try:
-        server_env = server_terminal_env()
-    except Exception:
-        logger.warning("Could not read the server's terminal settings; using the environment", exc_info=True)
-        return None, None
-    try:
-        # Built for its check of the profile's files; the values come from turn_terminal_env.
-        mod.build_profile_terminal_scope(profile_home, env_overlay=dict(server_env))
-    except mod.TerminalPolicyUnavailable as exc:
-        # The Agent's reason quotes the broken line, which may hold a password: name the place only.
-        raise TurnTerminalPolicyUnavailable(
-            f"The terminal settings of this chat's profile could not be read ({_unreadable_place(exc)}). "
-            "Fix the file, then send the message again."
-        ) from None
-    except Exception:
-        # Not a refusal: an Agent this code does not fit. Keep the behaviour
-        # from before per-turn terminal policies.
-        logger.warning("Could not build the terminal policy for %s; using the environment", profile_home, exc_info=True)
-        return None, None
-    try:
-        prepared = turn_terminal_env(Path(profile_home), server_env)
-    except Exception:
-        logger.warning("Could not read the terminal settings for %s; using the environment", profile_home, exc_info=True)
-        return None, None
-    if workspace:
-        prepared['TERMINAL_CWD'] = str(workspace)
-    try:
-        return mod, mod.set_terminal_scope(prepared, profile_home=profile_home)
+        values = {**turn_terminal_env(Path(profile_home)), 'TERMINAL_CWD': str(workspace)}
+        return mod, mod.set_terminal_scope(values, profile_home=profile_home)
+    except ImportError:
+        logger.debug("The Agent has no per-turn terminal policy; using the environment", exc_info=True)
     except Exception:
         logger.warning("Could not bind the terminal policy for %s; using the environment", profile_home, exc_info=True)
-        return None, None
+    return None, None
 
 
 def _reset_turn_terminal_scope(mod, token) -> None:
@@ -2379,10 +2324,6 @@ def _classify_provider_error(
         # credential self-heal, which re-resolves a provider and is exactly the
         # re-routing this verdict exists to prevent.
         return _custom_provider_route_classification(exc)
-    if isinstance(exc, TurnTerminalPolicyUnavailable):
-        # Its message names a file and a line number ("line 401"): never read those as
-        # a provider's status code.
-        return {'label': 'Error', 'type': 'error', 'hint': ''}
     _result_is_compression_snapshot_stale = (
         _result_reports_compression_snapshot_stale(result)
     )
@@ -15577,8 +15518,7 @@ def _run_agent_streaming(
         # The terminal tool reads this turn's own settings, not whichever chat
         # mirrored its settings into os.environ last. Installed after the home
         # override above; reset before it in the outer finally. Before the env
-        # mutation below: this can refuse the turn, and only the inner finally
-        # restores os.environ.
+        # mutation below, so that the server's own values are copied first.
         _turn_terminal_scope = _install_turn_terminal_scope(_profile_home, s.workspace)
 
         # Still set process-level env as fallback for tools that bypass thread-local
