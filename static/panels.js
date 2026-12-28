@@ -10240,15 +10240,6 @@ function _syncSettingsMaxTokensPlaceholder(field, fallbackValue){
     : 'No override';
 }
 
-function _voiceSummaryBackendBlocked(settings){
-  const backend=String((settings&&settings.webui_chat_backend)||'').toLowerCase();
-  return !(
-    settings
-    && settings.voice_mode_summary_supported === true
-    && backend === 'legacy'
-  );
-}
-
 async function loadSettingsPanel(){
   try{
     const settings=await api('/api/settings');
@@ -10908,6 +10899,14 @@ async function loadSettingsPanel(){
     }
     const voiceSummarySel=$('settingsVoiceModeSummary');
     if(voiceSummarySel){
+      function _voiceSummaryBackendBlocked(settings){
+        const backend=String((settings&&settings.webui_chat_backend)||'').toLowerCase();
+        return !(
+          settings
+          && settings.voice_mode_summary_supported === true
+          && backend === 'legacy'
+        );
+      }
       const summaryBackendBlocked = _voiceSummaryBackendBlocked(settings);
       voiceSummarySel.disabled = summaryBackendBlocked;
       voiceSummarySel.title = summaryBackendBlocked
