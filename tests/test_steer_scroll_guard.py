@@ -30,8 +30,19 @@ const S = {{ messages: [], activeStreamId: 'stream', busy: true,
   session: {{ session_id: 'sess' }} }};
 const activeSid = 'sess';
 const streamId = 'stream';
+// The listener is extracted without attachLiveStream's closure. Provide its
+// segment state and helpers so the new flush boundary cannot abort silently.
+let segmentStart = 0;
+let assistantText = '';
+let assistantRow = null;
+let assistantBody = null;
+function _parseStreamState() {{ return {{ displayText: '' }}; }}
+function _stripXmlToolCalls(value) {{ return value; }}
+function ensureAssistantRow() {{}}
+function _flushPendingSegmentRender() {{}}
 const raf = [];
 const moves = [];
+let frames = 0;
 function requestAnimationFrame(fn) {{ raf.push(fn); return raf.length; }}
 function _moveMessages(...args) {{ moves.push(args); }}
 function _scheduleBottomRecheck() {{}}
@@ -47,8 +58,8 @@ listener = {listener};
 listener({{ data: JSON.stringify({{ text: 'guidance', session_id: 'sess',
   stream_id: 'stream', phase: 'drain' }}) }});
 {after_emit}
-while (raf.length) {{ raf.shift()(); }}
-console.log(JSON.stringify({{ moves: moves.length, scrollTop: el.scrollTop }}));
+while (raf.length) {{ frames++; raf.shift()(); }}
+console.log(JSON.stringify({{ moves: moves.length, frames, messages: S.messages.length, scrollTop: el.scrollTop }}));
 """
 
 
@@ -68,16 +79,30 @@ def _run(before_emit: str = "", after_emit: str = "") -> dict:
 def test_steer_delivery_does_not_move_already_unpinned_reader():
     # Near the tail geometrically, but the reader has explicitly disabled follow.
     result = _run(before_emit="window._autoScrollFollow = false; _scrollPinned = false; _messageUserUnpinned = true;")
+    assert result["messages"] == 1, result
     assert result["moves"] == 0, result
 
 
 def test_delayed_steer_scroll_does_not_move_new_chat():
     # A's callback is still queued after the visible pane switches to B.
     result = _run(after_emit="S.session.session_id='other'; S.activeStreamId='other-stream'; S.busy=true;")
+    assert result["messages"] == 1, result
+    assert result["frames"] > 0, result
     assert result["moves"] == 0, result
 
 
 def test_steer_delivery_rechecks_pin_when_delayed_callback_runs():
     # The reader scrolls after the event but before its nested animation frames.
     result = _run(after_emit="window._autoScrollFollow = false; _scrollPinned = false; _messageUserUnpinned = true;")
+    assert result["messages"] == 1, result
+    assert result["frames"] > 0, result
     assert result["moves"] == 0, result
+
+
+def test_steer_delivery_moves_pinned_reader_when_guards_allow():
+    # Positive control: the extracted listener must reach its scheduled guard,
+    # not silently abort before row insertion or frame scheduling.
+    result = _run()
+    assert result["messages"] == 1, result
+    assert result["frames"] > 0, result
+    assert result["moves"] == 1, result
