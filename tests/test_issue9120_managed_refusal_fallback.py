@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import socket
 import sys
 import threading
 from types import SimpleNamespace
@@ -428,6 +429,17 @@ def test_the_key_comes_from_the_managed_record_or_the_managed_env(installation, 
     assert chat(monkeypatch, installation.work, "m1", PID) == (200, None, [("m1", URL, expected_key)])
 
 
+def test_a_managed_custom_providers_row_supplies_the_whole_connection(installation):
+    row = {"name": "litellm", "base_url": URL, "api_key": MANAGED_KEY, "api_mode": "codex_responses"}
+    installation.apply(
+        profile={"model": {"provider": PID, "default": "m1"}}, managed_config={"custom_providers": [row]},
+    )
+    bundle = config._custom_provider_runtime_bundle_with_provenance(PID, None, None)[0]
+    assert {k: bundle[k] for k in ("base_url", "api_key", "api_mode")} == {
+        k: row[k] for k in ("base_url", "api_key", "api_mode")
+    }
+
+
 def test_the_fallback_ignores_the_ambient_runtime_connection(installation):
     installation.apply(managed_config={"providers": {"litellm": {"api": URL, "api_key": MANAGED_KEY}}})
     ambient = {
@@ -463,6 +475,35 @@ def test_the_catalog_only_adds_groups(installation, monkeypatch):
     assert chat(monkeypatch, installation.work, f"@{PID}:m2", PID) == (200, None, [("m2", URL, MANAGED_KEY)])
 
 
+@pytest.mark.parametrize("model", ["openai/gpt-4o", "vendor/model:free", "m2"])
+def test_a_picked_model_goes_to_the_managed_provider_and_not_the_active_one(installation, monkeypatch, model):
+    # What the browser sends: the picker's ``@custom:<slug>:`` prefix is removed first.
+    installation.apply(
+        profile={"model": {"provider": "deepseek", "default": "deepseek-chat", "base_url": PROFILE_URL}},
+        managed_config={"providers": {"litellm": {**ISSUE_RECORD, "models": [model]}}},
+        managed_env=MANAGED_ENV,
+        profile_env="DEEPSEEK_API_KEY=sk-test-profile\n",
+        process_env={"DEEPSEEK_API_KEY": PROFILE_KEY},
+    )
+    assert ids_for(catalog(), PID) == [model]
+    assert chat(monkeypatch, installation.work, model, PID) == (200, None, [(model, URL, MANAGED_KEY)])
+
+
+def test_the_active_managed_provider_lists_all_its_models(installation, monkeypatch):
+    # With another provider set up, master lists the active one with its default model alone.
+    installation.apply(
+        profile={"model": {"provider": PID, "default": "m1"},
+                 "custom_providers": [{"name": "corp", "base_url": PROFILE_URL, "api_key": PROFILE_KEY,
+                                       "models": ["x"]}]},
+        managed_config={"providers": {"litellm": ISSUE_RECORD}},
+        managed_env=MANAGED_ENV,
+    )
+    assert ids_for(as_master(monkeypatch, catalog), PID) == ["m1"]
+    groups = catalog()
+    assert ids_for(groups, PID) == ["m1", "m2"]
+    assert [g["provider_id"] for g in groups].count(PID) == 1
+
+
 def test_a_managed_file_edit_alone_refreshes_the_catalog(installation):
     installation.apply(
         profile={"model": {"provider": PID, "default": "m1"}},
@@ -477,7 +518,61 @@ def test_a_managed_file_edit_alone_refreshes_the_catalog(installation):
     assert "replacement-model" in ids_for(data["groups"], PID)
 
 
-def test_a_managed_provider_without_models_is_probed_at_its_own_address_with_its_own_key(installation):
+def test_a_managed_env_edit_alone_refreshes_the_catalog(installation):
+    installation.apply(
+        profile={"model": {"provider": PID, "default": "m1"}},
+        managed_config={"providers": {"litellm": ISSUE_RECORD}},
+        managed_env="",
+    )
+    assert "m2" not in ids_for(catalog(), PID)  # its key isn't there yet
+    (installation.managed / ".env").write_text(MANAGED_ENV, encoding="utf-8")
+    status, data = routes.handle_get(SimpleNamespace(headers={}), urlparse("/api/models"))
+    assert "m2" in ids_for(data["groups"], PID)
+
+
+def test_silent_managed_addresses_keep_the_profile_models_listed(installation, monkeypatch):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            body = json.dumps({"data": [{"id": "m1"}, {"id": "live"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    silent = [socket.create_server(("127.0.0.1", 0)) for _ in range(2)]  # accept, never answer
+    try:
+        monkeypatch.setattr(config, "_LIVE_REBUILD_BUDGET_SECONDS", 2.0)
+        monkeypatch.setattr(config, "CUSTOM_MODELS_ENDPOINT_TIMEOUT_SECONDS", 2.0)
+        installation.apply(
+            profile={"model": {"provider": "custom:corp", "default": "m1"},
+                     "custom_providers": [{"name": "corp", "api_key": PROFILE_KEY,
+                                           "base_url": f"http://127.0.0.1:{server.server_address[1]}/v1"}]},
+            managed_config={"providers": {
+                f"gateway{n}": {"base_url": f"http://127.0.0.1:{s.getsockname()[1]}/v1", "api_key": MANAGED_KEY}
+                for n, s in enumerate(silent)
+            }},
+        )
+        assert sorted(ids_for(catalog(), "custom:corp")) == ["live", "m1"]
+    finally:
+        for s in silent:
+            s.close()
+        catalog()  # waits for the background retry, so it can't outlive this test
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("default, ids", [
+    ({}, ["live-a", "live-b"]),
+    ({"default_model": "own"}, ["live-a", "live-b", "own"]),  # a default model isn't a list
+])
+def test_a_managed_provider_without_models_is_probed_at_its_own_address_with_its_own_key(
+    installation, default, ids,
+):
     seen = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -501,12 +596,12 @@ def test_a_managed_provider_without_models_is_probed_at_its_own_address_with_its
             profile={"model": {"provider": "custom:corp", "default": "m1"},
                      "custom_providers": [{"name": "corp", "base_url": PROFILE_URL, "api_key": PROFILE_KEY,
                                            "models": ["m1"]}]},
-            managed_config={"providers": {"litellm": {"api": address, "key_env": "LITELLM_API_KEY"}}},
+            managed_config={"providers": {"litellm": {"api": address, "key_env": "LITELLM_API_KEY", **default}}},
             managed_env=MANAGED_ENV,
             profile_env="LITELLM_API_KEY=sk-test-profile\n",
             process_env={"LITELLM_API_KEY": PROFILE_KEY},
         )
-        assert ids_for(catalog(), PID) == ["live-a", "live-b"]
+        assert sorted(ids_for(catalog(), PID)) == sorted(ids)
     finally:
         server.shutdown()
         server.server_close()

@@ -5240,8 +5240,9 @@ def _managed_provider_route(provider_id: object, config_data: dict | None = None
     Returns ``base_url``, ``api_key``, ``api_mode``, ``keyless`` and ``record``,
     all from ONE managed record, or None (master's refusal stands) when the Agent
     has no managed-scope module or no managed ``providers`` / ``custom_providers``
-    record names the route (the profile-record matcher, so a name two managed
-    records claim stays refused), the profile switched the provider off, the
+    record names the route (the profile-record matcher: a ``custom_providers`` row
+    comes before a ``providers`` key, and two rows or two spellings of one key stay
+    refused), the profile switched the provider off, the
     record names no literal address, or its key is not one the managed scope
     supplies itself: a literal ``api_key``, or a ``key_env`` / ``${VAR}`` whose
     value is in the managed ``.env``. A value from the profile's ``.env`` or the
@@ -5308,15 +5309,10 @@ def _managed_provider_route(provider_id: object, config_data: dict | None = None
     }
 
 
-def _add_managed_provider_groups(groups: list, config_data: dict, probe) -> None:
-    """Add picker rows for providers only the Agent's managed scope pins (#9120).
-
-    Lists exactly the providers whose chat falls back to a managed record (a
-    name no profile record owns, :func:`_managed_provider_route`), with that
-    record's configured models or, when it lists none, its own ``/v1/models``
-    read with its own key (``probe``). Only adds: each such provider gets a
-    group at the end with explicit ``@custom:<slug>:`` ids, and a provider id
-    already listed is left exactly as it is.
+def _managed_only_providers(config_data: dict):
+    """Yield ``(provider_id, entry, route)`` for each provider only the Agent's
+    managed scope pins (#9120): a name no profile record owns, with the managed
+    record its chat falls back to (:func:`_managed_provider_route`).
     """
     try:
         from hermes_cli.managed_scope import load_managed_config
@@ -5327,9 +5323,9 @@ def _add_managed_provider_groups(groups: list, config_data: dict, probe) -> None
         } if isinstance(managed, dict) else {}
         entries = _custom_provider_entries(view, for_catalog=True) if view else []
     except Exception:
-        logger.debug("managed provider catalog unavailable", exc_info=True)
+        logger.debug("managed providers unavailable", exc_info=True)
         return
-    done = {str(g.get("provider_id") or "").lower() for g in groups}
+    done = set()
     for entry in entries:
         pid = _custom_provider_slug_from_name(entry.get("name"))
         if not pid or pid in done:
@@ -5340,22 +5336,46 @@ def _add_managed_provider_groups(groups: list, config_data: dict, probe) -> None
         except Exception:
             continue
         route = None if owned is not None else _managed_provider_route(pid, config_data)
-        if route is None:
-            continue
+        if route is not None:
+            yield pid, entry, route
+
+
+def _add_managed_provider_groups(groups: list, config_data: dict, probe) -> None:
+    """Add picker rows for providers only the Agent's managed scope pins (#9120).
+
+    Lists exactly the providers whose chat falls back to a managed record
+    (:func:`_managed_only_providers`), with that record's configured models and,
+    when it has no ``models`` list, its own ``/v1/models`` read with its own key
+    (``probe``). Only adds: each such provider gets a group at the end with
+    explicit ``@custom:<slug>:`` ids. One already listed (the active provider,
+    with its default model alone) keeps its rows and gains the missing ones.
+    """
+    listed = {str(g.get("provider_id") or "").lower(): g for g in groups}
+    for pid, entry, route in _managed_only_providers(config_data):
         labels = _configured_model_explicit_labels(entry.get("models"))
-        ids = dict.fromkeys(filter(None, (
-            str(entry.get("model") or "").strip(), *_configured_model_ids(entry.get("models")),
-        )))
+        configured = _configured_model_ids(entry.get("models"))
+        ids = dict.fromkeys(filter(None, (str(entry.get("model") or "").strip(), *configured)))
         rows = [{"id": mid, "label": labels.get(mid) or _get_label_for_model(mid, [])} for mid in ids]
         error = None
-        if not rows:
+        if not configured:
             live, error = probe(route["base_url"], pid, "" if route["keyless"] else route["api_key"])
-            rows = [
+            rows += [
                 {"id": mid, "label": m.get("label") or _get_label_for_model(mid, [])}
-                for m in live if (mid := str(m.get("id") or "").strip())
+                for m in live if (mid := str(m.get("id") or "").strip()) and mid not in ids
             ]
         rows = [{**row, "id": f"@{pid}:{row['id']}"} for row in rows]
-        if rows or error:
+        group = listed.get(pid)
+        if group is not None:
+            old = [*(group.get("models") or []), *(group.get("extra_models") or [])]
+            have = {str(m.get("id") or "").removeprefix(f"@{pid}:") for m in old}
+            rows = [row for row in rows if row["id"].removeprefix(f"@{pid}:") not in have]
+            if rows:
+                group["models"], extra = _split_picker_overflow_models([*old, *rows], provider_id=pid)
+                if extra:
+                    group["extra_models"] = extra
+            if error:
+                group.setdefault("models_endpoint_error", error)
+        elif rows or error:
             visible, extra = _split_picker_overflow_models(rows, provider_id=pid)
             new_group = {
                 "provider": entry.get("display_name") or entry.get("name") or pid,
@@ -6162,6 +6182,8 @@ def model_with_provider_context(model_id: str, model_provider: str | None = None
         # returns None for unknown slugs and raises AmbiguousCustomProviderError
         # for collisions, matching the point-of-return guard used by
         # resolve_model_provider. (#7356 maintainer review)
+        # A provider the picker lists from the Agent's managed scope is routable
+        # too (#9120): bare, the id would go to the active provider instead.
         if provider.startswith("custom:"):
             custom_providers = _custom_provider_entries(cfg) if isinstance(cfg, dict) else []
             if (
@@ -6169,6 +6191,7 @@ def model_with_provider_context(model_id: str, model_provider: str | None = None
                     custom_providers, _custom_provider_slug_key(provider)
                 )
                 is not None
+                or any(pid == provider for pid, _, _ in _managed_only_providers(cfg))
             ):
                 return f"@{provider}:{model}"
         return model
@@ -12031,7 +12054,11 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                         or _models_endpoint_for_base_url(str(cfg_base_url)) != (str(lm_base) + "/models").rstrip("/")
                         or active_key != lm_key):
                     count += 1
-            return count
+            # Providers only the Agent's managed scope pins are probed last (#9120).
+            return count + sum(
+                not _configured_model_ids(entry.get("models"))
+                for _, entry, _ in _managed_only_providers(cfg)
+            )
 
         custom_probe_schedule = _CustomProbeSchedule(
             _pending_custom_probe_count(),
