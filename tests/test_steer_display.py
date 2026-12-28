@@ -9,6 +9,7 @@ These tests detect the issues we've been fixing:
 - Adjacent steer separation
 """
 import json
+import re
 from pathlib import Path
 
 from tests._jsfn import function_body
@@ -101,8 +102,9 @@ def test_adjacent_steers_stay_separate():
 def test_done_event_scroll_snapshot():
     ui_js = (Path(__file__).resolve().parent.parent / "static" / "ui.js").read_text(encoding="utf-8")
     restore = function_body(ui_js, "_restorePinnedMessageScrollSnapshot")
+    direction_window = re.search(r"^const READER_DIRECTION_WINDOW_MS=(\d+);", ui_js, re.M).group(1)
 
-    def run(*, current_top, snapshot_top, height, snapshot_height):
+    def run(*, current_top, snapshot_top, height, snapshot_height, now=0, reader_dir=0, reader_dir_ms=0, chase_active=1):
         return _run_node(f"""
         const el = {{ scrollHeight:{height}, clientHeight:100, scrollTop:{current_top}, isConnected:true }};
         function $(id) {{ return el; }}
@@ -111,15 +113,13 @@ def test_done_event_scroll_snapshot():
         let _nearBottomCount = 0;
         let _lastScrollTop = null;
         let _lastMessageClientHeight = null;
-        let _readerScrollDir = 0;
-        let _readerScrollDirMs = 0;
-        let _smoothFollowRAF = 1;
+        let _readerScrollDir = {reader_dir};
+        let _readerScrollDirMs = {reader_dir_ms};
+        let _smoothFollowRAF = {chase_active};
         let recoveryCalls = 0;
-        const READER_DIRECTION_WINDOW_MS=200, READER_DIRECTION_MS=200;
-        const READER_DIRECTION_DIRECTION_MS=200, MAX_ACCELERATION=200;
-        const MAX_VELOCITY=200, VELOCITY_EPSILON=0.001, CHASE_EPSILON_PX=1;
-        global.performance = {{ now: () => 0 }};
-        function _smoothFollowBottom() {{}}
+        const READER_DIRECTION_WINDOW_MS={direction_window};
+        global.performance = {{ now: () => {now} }};
+        function _smoothFollowBottom(target,fixedTarget) {{ target.scrollTop=fixedTarget; }}
         function _reapplyBottomRelativeScrollAfterLayout() {{ recoveryCalls++; }}
         {restore}
         const snap = {{ pinned:true, userUnpinned:false, top:{snapshot_top}, bottom:200, scrollHeight:{snapshot_height} }};
@@ -131,6 +131,11 @@ def test_done_event_scroll_snapshot():
     collapsed = run(current_top=0, snapshot_top=800, height=500, snapshot_height=1000)
     assert grown == {"top": 1700, "recoveryCalls": 0}, grown
     assert collapsed["recoveryCalls"] == 1, collapsed
+    # At 300ms the production 600ms direction window still protects an
+    # up-scrolling reader. A hardcoded 200ms harness window incorrectly snaps.
+    upscroll = run(current_top=800, snapshot_top=800, height=2000, snapshot_height=2000,
+                   now=300, reader_dir=-1, reader_dir_ms=0, chase_active=0)
+    assert upscroll["top"] == 800, upscroll
 
 
 def test_steer_never_vanishes():
