@@ -2774,6 +2774,17 @@ async function _trySteer(msg, explicitSteer){
     ? _chatPayloadModelState()
     : {model:(typeof S!=='undefined'&&S.session&&S.session.model)||'',model_provider:(typeof S!=='undefined'&&S.session&&S.session.model_provider)||''};
   if(!ownerSid){showToast(t('no_active_session'));return false;}
+  // Capture the optimistic attempt before upload rewrites steerText with
+  // attachment paths. The request must retain that entry's steer_id.
+  const _indicatorText=typeof _steerIndicatorText==='function'
+    ? _steerIndicatorText(originalMsg,pendingFilesSnapshot)
+    : originalMsg;
+  const _steerEntry=(typeof _steerPendingList==='function')?_steerPendingList().find(s=>{
+    if(!s||s.permanent||s.sessionId!==ownerSid)return false;
+    const entryText=String(s.text||'').trim().toLowerCase();
+    return entryText===String(_indicatorText||'').trim().toLowerCase()
+      || entryText===originalMsg.trim().toLowerCase();
+  }):null;
   // P1 fix (#2): claim this request's staged files NOW, before the slow upload,
   // so a second send during the upload cannot reuse them. The first request keeps
   // them out of S.pendingFiles until it accepts; they are restored on failure below.
@@ -2839,7 +2850,6 @@ async function _trySteer(msg, explicitSteer){
   _steerUncertainBySid.get(ownerSid).add(inflight);
   try{
     // Steering is not idempotent: never resend it automatically.
-    const _steerEntry=(typeof _steerPendingList==='function')?_steerPendingList().find(s=>!s.permanent&&s.sessionId===ownerSid&&String(s.text||'').trim().toLowerCase()===steerText.trim().toLowerCase()):null;
     result=await api('/api/chat/steer',{
       method:'POST',
       retries:0,

@@ -812,6 +812,8 @@ _TRYSTER_FUNCS = [
     "_steerDraftRevision",
     "_steerUncertainDrop",
     "_steerTextWithPendingFiles",
+    "_steerFilesSignature",
+    "_steerUploadedAttachmentPaths",
     "_trySteer",
 ]
 def _trysteer_harness(ops_js: str) -> str:
@@ -1109,3 +1111,21 @@ def test_delivered_timer_does_not_wipe_a_newer_processing_badge():
     assert any(t == "Steer processing" for t in r["areaTexts"]), (
         "the pending area must still show 'Steer processing' for steer B"
     )
+
+
+@pytest.mark.parametrize("original_msg", ["inspect", ""], ids=["text-plus-file", "file-only"])
+def test_trySteer_attachment_preserves_pending_attempt_id(original_msg):
+    """Uploading attachment text must not detach the optimistic attempt ID."""
+    ops = f"""
+    const files = [{{name:'doc.txt', size:1, lastModified:1}}];
+    _showSteerIndicator(_steerIndicatorText({json.dumps(original_msg)}, files));
+    S.pendingFiles = files;
+    uploadPendingFiles = async () => [{{path:'/uploads/doc.txt'}}];
+    let requestBody = null;
+    api = async (url, opts) => {{ requestBody = JSON.parse(opts.body); return {{accepted:true}}; }};
+    await _trySteer({json.dumps(original_msg)}, false);
+    _result = {{ requestBody, pendingId: window._steerPending[0] && window._steerPending[0].id }};
+    """
+    result = _run_node(_trysteer_harness(ops))["result"]
+    assert result["pendingId"] is not None, result
+    assert result["requestBody"]["steer_id"] == result["pendingId"], result

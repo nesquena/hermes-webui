@@ -226,8 +226,10 @@ is available.
 ### Flow
 
 1. **SEND (while busy)**
-   - `messages.js:1780`: `_showSteerIndicator(text)` [IMMEDIATE] + `_trySteer(text)` [BACKGROUND]
+   - `messages.js:1879`: `_showSteerIndicator(_steerIndicatorText(text,S.pendingFiles))` [IMMEDIATE] + `_trySteer(text)` [BACKGROUND]
    - Dedupe: if same text already pending, second call is no-op
+   - The optimistic attempt is captured before attachment upload rewrites the
+     payload with server paths; `/api/chat/steer` uses that same attempt ID.
    - Steer appears in composer's pending area (`#steerPendingArea`) immediately
 
 2. **PENDING (in composer)**

@@ -808,6 +808,8 @@ def test_settle_gap_restore_and_drain_promotion_and_immediate_steer_line():
     # (with the attachment label for file-only steers).
     assert "if(typeof _showSteerIndicator==='function') _showSteerIndicator(_steerIndicatorText(msg,_filesSnap));" in cmds, \
         "cmdSteer must create the pending entry before _trySteer"
+    assert "_showSteerIndicator(_steerIndicatorText(text,S.pendingFiles))" in msgs, \
+        "busy-mode steers must use the same attachment label as cmdSteer"
     assert "streamId:(typeof S!=='undefined'&&S.activeStreamId)||null" in msgs, \
         "inline boxes must record their run's stream id"
     assert "boxes[k].streamId!==_curStreamId" in msgs, \
