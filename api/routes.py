@@ -14583,6 +14583,7 @@ from api.models import (
     _session_message_visible_key,
     _message_timestamp_as_float,
     _persisted_session_meta_prefix,
+    _session_sidecar_exists,
     _is_empty_partial_activity_message,
     _hide_from_default_sidebar,
     prune_session_from_index,
@@ -14808,6 +14809,10 @@ def resolve_wakeup_session_id(session_id: str) -> str:
         session = get_session(session_id)
     except KeyError:
         return session_id
+    except Exception:
+        # A half-written sidecar says nothing about who owns the continuation;
+        # keep the recorded key rather than raising out of the wakeup path.
+        return session_id
     try:
         _verified_session, continuation_sid, _lineage_pending, _lineage_refusal = (
             _verified_wakeup_continuation_session(session)
@@ -14829,6 +14834,67 @@ def resolve_wakeup_session_id(session_id: str) -> str:
     if continuation_sid and continuation_sid != session_id:
         return continuation_sid
     return session_id
+
+
+def _lineage_read_session(sid):
+    """Read one lineage node, separating a deleted row from a failed read.
+
+    ``get_session`` raises ``KeyError`` when the sidecar is gone, but a
+    partially written sidecar raises ``json.JSONDecodeError`` and peer storage
+    failures raise ``OSError``/``ValueError``. Only the first proves the
+    continuation no longer exists; the second says this pass could not confirm
+    it. A bare ``except KeyError`` turned the second into an unhandled
+    exception that unwound past the walk, the callers cleared the verdict and
+    the request resumed the archived snapshot the wakeup was keyed to (#9380
+    review, greptile P2 - archived snapshots can reopen).
+
+    Returns ``(session, failure)`` with ``failure`` in
+    ``None | "missing" | "unreadable"``.
+    """
+    try:
+        return get_session(sid), None
+    except KeyError:
+        return None, "missing"
+    except Exception:
+        return None, "unreadable"
+
+
+def _edge_authority_is_indeterminate(snapshot_sid, continuation_sid) -> bool:
+    """True when a bounded edge read failed on a sidecar that is not absent.
+
+    ``_draft_compression_edge_is_authorized`` answers only authorized/not, and
+    its prefix reader returns ``None`` both for a missing file and for one that
+    exists but cannot be parsed. ``_session_sidecar_exists`` separates them:
+    ``True`` (present, unreadable) or ``None`` (stat failed) mean this pass
+    cannot rule the edge out, which is an unknown to refuse on, not a missing
+    edge to fall back from.
+    """
+    for sid in (snapshot_sid, continuation_sid):
+        if (
+            _persisted_session_meta_prefix(sid) is None
+            and _session_sidecar_exists(sid) is not False
+        ):
+            return True
+    return False
+
+
+def _lineage_failure_must_refuse(session) -> bool:
+    """Whether an unfinished lineage walk may not resume *session*.
+
+    A snapshot under durable sealing authority or flagged as a pre-compression
+    snapshot is known to be an archived node, so resuming it after a walk that
+    could not complete is the reopen this admission exists to prevent: report
+    the failure as an unconfirmed (retryable) refusal. A plain live session
+    carries neither marker, so an unrelated defect in the walk cannot deny a
+    healthy turn with a 409.
+    """
+    from api.compression_continuation import compression_seal_state
+
+    try:
+        sealed, _tip, _state = compression_seal_state(session)
+    except Exception:
+        sealed = False
+    return bool(sealed or getattr(session, "pre_compression_snapshot", False))
 
 
 _WAKEUP_LINEAGE_MAX_HOPS = 4
@@ -14931,18 +14997,31 @@ def _verified_wakeup_continuation_session(session):
                     if seal_state == "closed_confirmed"
                     else "unconfirmed",
                 )
-            try:
-                next_session = get_session(durable_tip)
-            except KeyError:
+            next_session, _tip_failure = _lineage_read_session(durable_tip)
+            if _tip_failure == "missing":
                 return None, durable_tip, False, "unusable"
+            if _tip_failure == "unreadable":
+                # The durable tip exists but could not be parsed on this pass.
+                # Unknown is not gone and not "no edge": the walk already holds
+                # sealing authority, so the requested snapshot is archived and
+                # must not be resumed. Refuse retryably (#9380 review, P2).
+                return None, durable_tip, False, "unconfirmed"
             next_sid = durable_tip
         elif getattr(current, "pre_compression_snapshot", False):
             current_profile = getattr(current, "profile", None)
+            _unreadable_edges: list[str] = []
             candidate_session, candidate_sid = _draft_pre_compression_continuation_session_authority(
                 current,
                 request_profile=current_profile,
                 seen_authority_sids=seen,
+                unreadable_edges=_unreadable_edges,
             )
+            if _unreadable_edges:
+                # The named continuation's sidecar exists but is not readable
+                # (or its ownership metadata cannot be parsed) on this pass.
+                # Reporting "no edge" here is what reopened the archived
+                # snapshot the wakeup was keyed to (#9380 review, P2).
+                return None, _unreadable_edges[0], False, "unconfirmed"
             if candidate_session is not None and candidate_sid and candidate_sid not in seen:
                 _closure = continuation_closure_state(current, candidate_sid)
                 if _closure in ("closed_confirmed", "unconfirmed"):
@@ -15028,12 +15107,19 @@ def _draft_pre_compression_continuation_session_authority(
     request_profile,
     seen_authority_sids: set[str],
     validated_edges: list[tuple[str, str]] | None = None,
+    unreadable_edges: list[str] | None = None,
 ) -> tuple[str | None, str]:
     """Validate one authoritative compression transition from a snapshot.
 
     Returns:
         (next_session, next_sid) when a validated transition exists.
         (None, best_known_sid) when authority cannot be confirmed.
+
+    ``unreadable_edges`` (optional) collects the continuation id when its
+    sidecar is present but cannot be read on this pass. That is an unknown
+    state, not a missing edge: callers must refuse retryably instead of
+    treating an unparsable sidecar as "this snapshot has no continuation"
+    (#9380 review, greptile P2).
     """
     snapshot_sid = _safe_first(getattr(session, "session_id", None))
     if not snapshot_sid or not is_safe_session_id(snapshot_sid):
@@ -15052,11 +15138,18 @@ def _draft_pre_compression_continuation_session_authority(
     if not _draft_compression_edge_is_authorized(
         snapshot_sid, continuation_sid, request_profile
     ):
+        if _edge_authority_is_indeterminate(snapshot_sid, continuation_sid):
+            if unreadable_edges is not None:
+                unreadable_edges.append(continuation_sid)
+            return None, continuation_sid
         return None, continuation_sid
 
-    try:
-        continuation_session = get_session(continuation_sid)
-    except KeyError:
+    continuation_session, _read_failure = _lineage_read_session(continuation_sid)
+    if _read_failure == "missing":
+        return None, continuation_sid
+    if _read_failure == "unreadable":
+        if unreadable_edges is not None:
+            unreadable_edges.append(continuation_sid)
         return None, continuation_sid
 
     if not _profiles_match(
@@ -32154,9 +32247,17 @@ def start_session_turn(
                 _lineage_refusal,
             ) = _verified_wakeup_continuation_session(s)
         except Exception:
+            # The walk reads only bounded, failure-classified paths, so getting
+            # here means an unexpected defect. Clearing the verdict is NOT
+            # neutral: the requested id may itself be the archived snapshot, and
+            # "no edge" then reopens it. Refuse retryably when the snapshot
+            # carries sealing or snapshot-marker authority; keep the old
+            # behaviour for a plain live session (#9380 review, P2).
             _continuation_sid = None
             _lineage_pending = False
-            _lineage_refusal = None
+            _lineage_refusal = (
+                "unconfirmed" if _lineage_failure_must_refuse(s) else None
+            )
     if _lineage_pending:
         # Budget exhaustion is NOT a live endpoint and NOT a confirmed closure
         # (#9380 review, lineage budget). The deepest node reached is an

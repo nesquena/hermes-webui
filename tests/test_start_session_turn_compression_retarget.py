@@ -1576,3 +1576,218 @@ def test_verified_edge_into_a_confirmed_closed_lineage_is_terminal(
 
     assert started == []
     assert resp == {"error": "Session not found", "_status": 404}
+
+
+# ---------------------------------------------------------------------------
+# Round 7 (greptile P2 on b8a8b7f44) — "Archived snapshots can reopen"
+#
+# The lineage reads are the only place that knows a snapshot is archived, and a
+# read failure there is not neutral: a bare `except KeyError` let a
+# json.JSONDecodeError from a partially written sidecar unwind out of the walk,
+# after which the callers cleared the verdict and resumed the archived
+# snapshot the wakeup was keyed to. Each test below names the door it enters
+# through, and every one of them asserts that the archived parent is NOT the
+# target - either nothing starts, or the recorded key is kept.
+# ---------------------------------------------------------------------------
+
+
+def _json_decode_error(sid: str) -> json.JSONDecodeError:
+    doc = "{\"session_id\": \"" + sid + ", \""
+    return json.JSONDecodeError("Expecting property name enclosed in double quotes", doc, len(doc))
+
+
+def test_partially_written_continuation_sidecar_refuses_instead_of_reopening(
+    _stub_routes, tmp_path
+):
+    """Truncated sidecar on disk: unknown ownership, not a missing edge.
+
+    ``_persisted_session_meta_prefix`` returns None for a missing file AND for
+    one that exists but cannot be parsed, so the bounded edge check answered
+    "no continuation edge" for a half-written child. The walk then reported
+    "no edge", and admission ran the wakeup on the archived parent. The
+    existence probe separates the two: present-but-unparsable refuses
+    retryably and starts nothing.
+    """
+    routes_mod, started = _stub_routes
+    (tmp_path / "child0000001.json").write_text(
+        '{"session_id": "child0000001", "parent_session_id": "parent0', encoding="utf-8"
+    )
+
+    assert routes_mod.resolve_wakeup_session_id("parent000001") == "parent000001", (
+        "an unparsable child sidecar must not re-key the wakeup"
+    )
+
+    resp = routes_mod.start_session_turn(
+        "parent000001", "background process finished", source="process_wakeup"
+    )
+
+    assert started == [], "the archived parent must not receive the turn"
+    assert resp == {
+        "error": "compression_continuation_unconfirmed",
+        "_status": 409,
+        "retryable": True,
+    }
+
+
+def test_unreadable_continuation_snapshot_refuses_instead_of_reopening(
+    _stub_routes, monkeypatch
+):
+    """``get_session`` raising for the named continuation is a retryable unknown.
+
+    The metadata prefix parses, so the edge is authorized; loading the node
+    itself then fails (partially written body). A KeyError-only handler turned
+    that into an exception escaping the walk, which admission answered by
+    running the turn on the archived parent.
+    """
+    routes_mod, started = _stub_routes
+    base = routes_mod.get_session
+
+    def _flaky(sid):
+        if sid == "child0000001":
+            raise _json_decode_error(sid)
+        return base(sid)
+
+    monkeypatch.setattr(routes_mod, "get_session", _flaky)
+
+    assert routes_mod.resolve_wakeup_session_id("parent000001") == "parent000001"
+
+    resp = routes_mod.start_session_turn(
+        "parent000001", "background process finished", source="process_wakeup"
+    )
+
+    assert started == []
+    assert resp == {
+        "error": "compression_continuation_unconfirmed",
+        "_status": 409,
+        "retryable": True,
+    }
+
+
+def test_unreadable_durable_tip_refuses_retryably(_stub_routes, monkeypatch, tmp_path):
+    """Same failure on the durable-tip read, which used to be KeyError-only.
+
+    The parent is archived and the durable seal names a tip whose sidecar
+    cannot be parsed on this pass. A missing row is a confirmed dead end
+    (terminal, covered by the neighbouring test); an unreadable row is
+    transient, so the refusal must stay retryable rather than drop the prompt.
+    """
+    state = pytest.importorskip("hermes_state")
+    from api import profiles
+
+    monkeypatch.syspath_prepend(str(Path(state.__file__).parent))
+    db = state.SessionDB(tmp_path / "state.db")
+    db.create_session("parent000001", source="webui")
+    db.create_session("child0000001", source="webui", parent_session_id="parent000001")
+    db.create_session("tip00000001", source="webui", parent_session_id="child0000001")
+    db.end_session("child0000001", "compression")
+    db.close()
+    monkeypatch.setattr(
+        profiles, "_resolve_profile_home_for_name", lambda name: str(tmp_path)
+    )
+
+    routes_mod, started = _stub_routes
+    parent = _FakeSession(
+        "parent000001", snap=True, continuation="child0000001",
+        profile="default", updated=100.0,
+    )
+    sealed_child = _FakeSession(
+        "child0000001", parent="parent000001", profile="default", updated=200.0
+    )
+    sessions = {parent.session_id: parent, sealed_child.session_id: sealed_child}
+
+    def _flaky(sid):
+        if sid == "tip00000001":
+            raise _json_decode_error(sid)
+        return sessions[sid]
+
+    monkeypatch.setattr(routes_mod, "get_session", _flaky)
+    monkeypatch.setattr(
+        routes_mod, "SESSIONS", collections.OrderedDict(sessions), raising=False
+    )
+    _write_sidecar(
+        tmp_path, "parent000001", profile="default",
+        pre_compression_snapshot=True,
+        pre_compression_continuation_session_id="child0000001",
+    )
+    _write_sidecar(
+        tmp_path, "child0000001", profile="default", parent_session_id="parent000001"
+    )
+
+    resp = routes_mod.start_session_turn(
+        "parent000001", "background process finished", source="process_wakeup"
+    )
+
+    assert started == [], "an unreadable tip must not resume the archived parent"
+    assert resp == {
+        "error": "compression_continuation_unconfirmed",
+        "_status": 409,
+        "retryable": True,
+    }
+
+
+def test_unreadable_requested_sidecar_keeps_the_wakeup_key(_stub_routes, monkeypatch):
+    """The resolver must not raise when the requested sidecar is half-written.
+
+    Ownership cannot be established from an unparsable row, so the recorded
+    key stays put; a raise here escaped into the wakeup delivery path.
+    """
+    routes_mod, started = _stub_routes
+
+    def _flaky(sid):
+        raise _json_decode_error(sid)
+
+    monkeypatch.setattr(routes_mod, "get_session", _flaky)
+
+    assert routes_mod.resolve_wakeup_session_id("parent000001") == "parent000001"
+
+
+def test_lineage_walk_exception_on_archived_snapshot_refuses(
+    _stub_routes, monkeypatch
+):
+    """An unexpected walk failure on an archived node is a refusal, not a pass.
+
+    Every read on the walk is failure-classified now, so reaching the
+    admission handler means an unforeseen defect. Clearing the verdict there
+    was the reopen; the handler checks the node's own markers instead - no
+    second read of a lineage edge, which is what the previous round forbade.
+    """
+    routes_mod, started = _stub_routes
+
+    def _boom(_session):
+        raise RuntimeError("unexpected walk defect")
+
+    monkeypatch.setattr(routes_mod, "_verified_wakeup_continuation_session", _boom)
+
+    resp = routes_mod.start_session_turn(
+        "parent000001", "background process finished", source="process_wakeup"
+    )
+
+    assert started == []
+    assert resp == {
+        "error": "compression_continuation_unconfirmed",
+        "_status": 409,
+        "retryable": True,
+    }
+
+
+def test_lineage_walk_exception_on_live_session_still_runs(_stub_routes, monkeypatch):
+    """Control: a walk defect must not deny a healthy live turn.
+
+    The refusal leg keys off sealing/snapshot authority on the node the
+    request is about. A plain live session carries neither, so it keeps
+    running exactly as before - the hardening cannot turn unrelated walk bugs
+    into blanket 409s.
+    """
+    routes_mod, started = _stub_routes
+
+    def _boom(_session):
+        raise RuntimeError("unexpected walk defect")
+
+    monkeypatch.setattr(routes_mod, "_verified_wakeup_continuation_session", _boom)
+
+    resp = routes_mod.start_session_turn(
+        "live00000001", "background process finished", source="process_wakeup"
+    )
+
+    assert resp["_status"] == 200
+    assert started == [("live00000001", "process_wakeup")]
