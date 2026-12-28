@@ -305,3 +305,74 @@ def test_open_tool_group_body_has_no_1600px_clip_and_collapsed_hides_overflow():
     assert not re.search(r"max-height:\s*\d+px", open_rule)
     assert "max-height:0" in collapsed_rule and "overflow:hidden" in collapsed_rule
     assert css.index(collapsed_sel) > css.index(open_sel)
+
+
+def test_default_auto_open_is_never_persisted_and_explicit_open_survives_switch_and_thinking():
+    ui = _ui_js()
+    extra_names = (
+        "_activityDisclosureStorageKey",
+        "_readActivityDisclosureState",
+        "_writeActivityDisclosureState",
+        "_toolGroupDisclosureKey",
+        "_readToolGroupDisclosureState",
+        "_writeToolGroupDisclosureState",
+        "_toggleToolWorklogGroup",
+    )
+    extra_src = "\n".join(_function_source(ui, n) for n in extra_names)
+    prelude = f"""
+        const _store = Object.create(null);
+        const localStorage = {{
+          getItem: (k) => (Object.prototype.hasOwnProperty.call(_store, k) ? _store[k] : null),
+          setItem: (k, v) => {{ _store[k] = String(v); }},
+        }};
+        const _activityDisclosureStoragePrefix = 'hermes-activity-disclosure:';
+        const _baseSync = _syncToolRowsContainer;
+        _syncToolRowsContainer = function (tools) {{
+          _baseSync(tools);
+          const tg = tools.querySelector('.tool-group[data-tool-worklog-tool-group="1"]');
+          const saved = tg ? _readToolGroupDisclosureState(tg) : null;
+          if (saved === 'open' || saved === 'closed') _setWorklogDetailDisclosureOpen(tg, saved === 'open');
+        }};
+        {extra_src}
+    """
+    with_thinking = [
+        *THREE_TOOL_ONLY,
+        _tool_only_call(4, reasoning="evaluating next step"),
+        _tool_result(4),
+    ]
+    body = f"""
+        const firstTg = elements.msgInner.querySelector('.tool-group[data-tool-worklog-tool-group="1"]');
+        const autoAttr = firstTg.getAttribute('data-tool-group-auto-opened');
+        const keysAfterDefault = Object.keys(_store);
+        // User explicitly closes then explicitly re-opens.
+        const head = firstTg.querySelector('.tool-group-head');
+        _toggleToolWorklogGroup(head);
+        _toggleToolWorklogGroup(head);
+        const attrAfterExplicitOpen = firstTg.getAttribute('data-tool-group-auto-opened');
+        // Simulate reload + thinking arrival: explicit user open must survive.
+        elements.msgInner.children = [];
+        elements.msgInner.innerHTML = '';
+        _sessionHtmlCache.clear();
+        _sessionHtmlCacheSid = null;
+        S.messages = {json.dumps(with_thinking)};
+        renderMessages();
+        const afterReloadAndThinking = elements.msgInner.querySelector('.tool-group[data-tool-worklog-tool-group="1"]');
+        console.log(JSON.stringify({{
+          autoAttr,
+          keysAfterDefault,
+          attrAfterExplicitOpen,
+          savedCount: Object.keys(_store).length,
+          survivedOpen: afterReloadAndThinking.classList.contains('open'),
+          survivedAria: afterReloadAndThinking.querySelector('.tool-group-head')?.getAttribute('aria-expanded'),
+        }}));
+    """
+    res = _run(RUNNING_SUBAGENT, THREE_TOOL_ONLY, body, extra_prelude=prelude)
+    assert res == {
+        "autoAttr": "1",
+        "keysAfterDefault": [],
+        "attrAfterExplicitOpen": None,
+        "savedCount": 1,
+        "survivedOpen": True,
+        "survivedAria": "true",
+    }
+
