@@ -99,6 +99,102 @@ def test_delivered_row_renders_without_local_pending_entry(steer_page):
     assert any("STEER TEXT" in text for text in state["visible"]), state
 
 
+def test_same_text_steer_events_keep_attempt_ids(steer_page):
+    page = steer_page
+    setup = _SETUP.replace(
+        "window._steerPending=[{text:'STEER TEXT',sessionId:'probe'}];",
+        "window._steerPending=[{id:'1',text:'STEER TEXT',sessionId:'probe'},"
+        "{id:'2',text:'STEER TEXT',sessionId:'probe'}];",
+    )
+    page.evaluate(setup)
+    for steer_id in ("1", "2"):
+        _emit(page, "steer_delivered", {
+            "text": "STEER TEXT", "session_id": "probe", "stream_id": "stream-probe",
+            "phase": "acceptance", "steer_id": steer_id,
+        })
+    state = page.evaluate("""() => window._steerPending.map(s => ({
+      id:s.id, delivered:!!s.delivered, permanent:!!s.permanent
+    }))""")
+    assert len(state) == 2, state
+    assert all(item["delivered"] for item in state), state
+
+    for steer_id in ("1", "2"):
+        _emit(page, "steer_delivered", {
+            "text": "STEER TEXT", "session_id": "probe", "stream_id": "stream-probe",
+            "phase": "drain", "steer_id": steer_id,
+        })
+    page.wait_for_timeout(300)
+    state = page.evaluate("""() => ({
+      rows:S.messages.filter(m=>m.display_kind==='steer').map(m=>m.steer_id||null),
+      pending:window._steerPending.map(s=>s.id),
+      inlineIds:Array.from(document.querySelectorAll('.steer-inline-box'))
+        .map(el=>el.dataset.steerId||null),
+    })""")
+    assert set(state["rows"]) == {"1", "2"}, state
+    assert len(state["rows"]) == 2, state
+    assert set(state["inlineIds"]) == {"1", "2"}, state
+    assert len(state["inlineIds"]) == 2, state
+
+
+def test_legacy_text_drain_claims_only_one_same_text_attempt(steer_page):
+    page = steer_page
+    setup = _SETUP.replace(
+        "window._steerPending=[{text:'STEER TEXT',sessionId:'probe'}];",
+        "window._steerPending=["
+        "{id:'1',text:'STEER TEXT',sessionId:'probe'},"
+        "{id:'2',text:'STEER TEXT',sessionId:'probe'}];",
+    )
+    page.evaluate(setup)
+    page.evaluate("""() => {
+      S.messages=[{role:'user',content:'STEER TEXT',display_kind:'steer'}];
+      window._steerDrainPromoted=new Set(['probe|steer text']);
+      window._reappendSteerIndicator();
+    }""")
+    state = page.evaluate("() => window._steerPending.map(s => ({id:s.id,permanent:!!s.permanent}))")
+    assert state == [{"id":"2", "permanent":False}], state
+
+
+def test_pending_hiding_uses_row_attempt_id(steer_page):
+    page = steer_page
+    setup = _SETUP.replace(
+        "window._steerPending=[{text:'STEER TEXT',sessionId:'probe'}];",
+        "window._steerPending=["
+        "{id:'1',text:'STEER TEXT',sessionId:'probe',permanent:true},"
+        "{id:'2',text:'STEER TEXT',sessionId:'probe',permanent:false}];",
+    )
+    page.evaluate(setup)
+    page.evaluate("""() => {
+      S.messages=[
+        {role:'user',content:'STEER TEXT',display_kind:'steer',steer_id:'1'},
+        {role:'user',content:'STEER TEXT',display_kind:'steer',steer_id:'2'}
+      ];
+      renderMessages();
+    }""")
+    state = page.evaluate("""() => S.messages.map((m, i) => ({
+      id:m.steer_id,
+      display:(document.getElementById('msg-user-'+i)||{}).style?.display || ''
+    }))""")
+    assert state == [{"id":"1", "display":""}, {"id":"2", "display":"none"}], state
+
+
+def test_settlement_does_not_promote_wrong_same_text_attempt(steer_page):
+    page = steer_page
+    setup = _SETUP.replace(
+        "window._steerPending=[{text:'STEER TEXT',sessionId:'probe'}];",
+        "window._steerPending=[{id:'2',text:'STEER TEXT',sessionId:'probe',permanent:false}];",
+    )
+    page.evaluate(setup)
+    page.evaluate("""() => {
+      S.messages=[{role:'user',content:'STEER TEXT',display_kind:'steer',steer_id:'1'}];
+      window._steerDrainPromoted=new Set();
+      window._steerDrainPromotedIds=new Set();
+      window._steerInlineBoxes={};
+      window._reappendSteerIndicator({settled:true});
+    }""")
+    state = page.evaluate("() => window._steerPending.map(s => s.id)")
+    assert state == ["2"], state
+
+
 def test_live_rebuild_never_shows_saved_and_inline_steer_rows_together(steer_page):
     page = steer_page
     page.evaluate(_SETUP)

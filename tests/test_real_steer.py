@@ -454,7 +454,7 @@ class TestFrontendWiring:
         assert "result&&result.accepted" in body or "result.accepted" in body
         assert "result&&result.fallback==='gateway_steer_queued'" in body
         assert "queueSessionMessage(ownerSid" in body
-        assert "_removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid)" in body, (
+        assert "_removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid" in body, (
             "queued-steer pending cleanup must scope to ownerSid, not the chat now on screen"
         )
         assert "cancelStream" not in body, "fallback path must not cancel the stream"
@@ -514,8 +514,8 @@ class TestFrontendWiring:
         assert "_steerSetComposerStatusForOwner(ownerSid,t('uploading')||'Uploading…')" in steer_helpers
         assert "_steerSetComposerStatusForOwner(ownerSid,'')" in steer_helpers
         assert "function _steerIndicatorText" in steer_helpers
-        assert "_markSteerDelivered(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid)" in try_body, (
-            "visible steer indicator must use original text or a file-only display label, not attachment tool instructions"
+        assert "_markSteerDelivered(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid, _steerEntry?_steerEntry.id:null)" in try_body, (
+            "delivery must use the original display label and the captured attempt ID"
         )
         assert "_markSteerDelivered(steerText)" not in try_body
 
@@ -1209,7 +1209,7 @@ class TestFrontendWiring:
         idx = self.msgs.find("addEventListener('pending_steer_leftover'")
         assert idx >= 0, "messages.js must add a listener for pending_steer_leftover"
         block = self.msgs[idx:idx + 1300]
-        assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true})" in block, (
+        assert "fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true" in block, (
             "pending_steer_leftover handler must restore an explicitly pending steer, respecting the tombstone"
         )
         assert "queueSessionMessage" not in block, (

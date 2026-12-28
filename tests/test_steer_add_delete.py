@@ -106,6 +106,23 @@ def _steer_harness(ops_js: str) -> str:
     """
 
 
+def _delete_harness(ops_js: str) -> str:
+    """Use the real stream-removal and ID-aware delete-filter functions."""
+    source = _steer_harness(ops_js)
+    real_remove = function_body(CMDS_JS, "_removeSteerFromStreamMessages")
+    start = CMDS_JS.index("window._applySteerDeleteFilter=function")
+    end = CMDS_JS.index("(function _wrapRenderMessagesSteerDeleteFilter", start)
+    real_filter = CMDS_JS[start:end]
+    source = source.replace(
+        "function _removeSteerFromStreamMessages(k){}", real_remove
+    )
+    source = source.replace(
+        "function _applySteerDeleteFilter(){ return false; }",
+        real_filter + "\nfunction _applySteerDeleteFilter(){ return window._applySteerDeleteFilter(); }",
+    )
+    return source
+
+
 # --- add / delete lifecycle -------------------------------------------------
 
 def test_legacy_pending_entry_promotes_with_session_scoped_drain_flag():
@@ -327,7 +344,7 @@ def test_show_steer_indicator_uses_passed_identity():
     assert "streamId:(opts&&opts.streamId)||_currentStreamId()" in show, "entry must use the passed streamId"
     msgs = (pathlib.Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
     leftover = msgs[msgs.index("source.addEventListener('pending_steer_leftover'"):msgs.index("source.addEventListener('steer_delivered'")]
-    assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true})" in leftover, "leftover handler must pass the payload identity"
+    assert "fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true" in leftover, "leftover handler must pass the payload identity"
 
 
 def test_acceptance_steer_uses_originating_identity():
@@ -344,6 +361,7 @@ def test_acceptance_steer_uses_originating_identity():
       const sid='A';
       const streamId='stream-A';
       const _phase=d.phase||'drain';
+      const _steerId=d.steer_id?String(d.steer_id):null;
       {acceptance}
     }}
     runAcceptance();
@@ -480,7 +498,7 @@ def test_steer_lookups_use_composite_key():
     import pathlib
     src = (pathlib.Path(__file__).resolve().parent.parent / "static" / "commands.js").read_text(encoding="utf-8")
     show = src[src.index("function _showSteerIndicator"):src.index("function _markSteerDelivered")]
-    assert "s.sessionId===sid" in show, "dedupe must be session-scoped"
+    assert "s.sessionId!==sid" in show, "dedupe must be session-scoped"
     mark = src[src.index("function _markSteerDelivered"):src.index("function _removeSteerFromStreamMessages")]
     assert "s.sessionId===sessionId" in mark, "mark-delivered must be session-scoped"
     rm = src[src.index("function _removePendingSteerById"):src.index("function _removePendingSteerById")+400]
@@ -564,7 +582,7 @@ def test_leftover_restore_respects_tombstone():
     (fromAcceptance), not as a fresh send that clears the tombstone."""
     msgs = (REPO / "static" / "messages.js").read_text(encoding="utf-8")
     leftover = msgs[msgs.index("source.addEventListener('pending_steer_leftover'"):msgs.index("source.addEventListener('steer_delivered'")]
-    assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true})" in leftover, (
+    assert "fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true" in leftover, (
         "leftover restore must keep the tombstone check"
     )
 
@@ -574,8 +592,8 @@ def test_drain_respects_deleted_steer_tombstone():
     start = msgs.index("source.addEventListener('steer_delivered'")
     end = msgs.index("source.addEventListener('compressing'", start)
     drain = msgs[start:end]
-    assert "_steerIsDeleted(sid,txt)" in drain, "drain must honor deletion before appending"
-    assert drain.index("_steerIsDeleted(sid,txt)") < drain.index("S.messages.push"), (
+    assert "_steerIsDeleted(sid,txt" in drain, "drain must honor deletion before appending"
+    assert drain.index("_steerIsDeleted(sid,txt") < drain.index("S.messages.push"), (
         "the deletion guard must run before the direct stream-row append"
     )
 
@@ -612,11 +630,11 @@ def test_inline_box_lookup_uses_stream_scoped_key():
     stream-scoped data-steer-inline key, or the S.messages copy is
     drawn alongside the inline box (steer appears twice)."""
     ui = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
-    assert "((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'+contentText.slice" in ui, (
+    assert "_key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'" in ui, (
         "renderMessages inline-box lookup must use the stream-scoped key"
     )
     cmds = (REPO / "static" / "commands.js").read_text(encoding="utf-8")
-    assert "((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'+String(s.text||'').slice" in cmds, (
+    assert "const key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'" in cmds, (
         "_steerInlineBoxPresent must use the writer's stream-scoped key format"
     )
 
@@ -631,7 +649,7 @@ def test_buffers_scoped_by_session_and_stream():
     assert "window._processingPromptBuffer=" not in msgs and "window._processingSteerBuffer=" not in msgs, (
         "page-wide buffers must not exist"
     )
-    assert "((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'+txt.slice" in msgs, (
+    assert "_key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'" in msgs, (
         "inline-box keys must include the stream id"
     )
 
@@ -861,6 +879,7 @@ def _trysteer_harness(ops_js: str) -> str:
     function t(k){{ return k; }}
     function $(id){{ return {{value:'', classList:{{add(){{}}, remove(){{}}}}, style:{{}}}}; }}
     function showToast(msg){{ toasts.push(msg); }}
+    function _showSteerRecovery(){{}}
     function renderTray(){{}}
     function autoResize(){{}}
     function renderMessages(){{}}
@@ -1129,3 +1148,65 @@ def test_trySteer_attachment_preserves_pending_attempt_id(original_msg):
     result = _run_node(_trysteer_harness(ops))["result"]
     assert result["pendingId"] is not None, result
     assert result["requestBody"]["steer_id"] == result["pendingId"], result
+
+
+def test_fresh_same_text_steers_have_distinct_attempt_ids():
+    """Independent sends must not share an optimistic entry or request ID."""
+    ops = """
+    const first = _showSteerIndicator('inspect', {freshSend:true});
+    const second = _showSteerIndicator('inspect', {freshSend:true});
+    const bodies = [];
+    api = async (url, opts) => { bodies.push(JSON.parse(opts.body)); return {accepted:true}; };
+    S.pendingFiles = [{name:'a.txt', size:1, lastModified:1}];
+    uploadPendingFiles = async () => [{path:'/uploads/a.txt'}];
+    await _trySteer('inspect', false, first && first.id);
+    S.pendingFiles = [{name:'b.txt', size:1, lastModified:1}];
+    uploadPendingFiles = async () => [{path:'/uploads/b.txt'}];
+    await _trySteer('inspect', false, second && second.id);
+    _result = {
+      pending: window._steerPending.map(s => ({id:s.id, text:s.text})),
+      bodies
+    };
+    """
+    result = _run_node(_trysteer_harness(ops))["result"]
+    assert len(result["pending"]) == 2, result
+    ids = [entry["id"] for entry in result["pending"]]
+    assert len(set(ids)) == 2, result
+    assert [body["steer_id"] for body in result["bodies"]] == ids, result
+
+
+def test_failed_steer_removes_only_its_attempt():
+    ops = """
+    _showSteerIndicator('inspect', {freshSend:true});
+    const second = _showSteerIndicator('inspect', {freshSend:true});
+    api = async () => ({accepted:false, fallback:'rejected'});
+    await _trySteer('inspect', false, second.id);
+    _result = window._steerPending.map(s => s.id);
+    """
+    result = _run_node(_trysteer_harness(ops))["result"]
+    assert result == ["1"], result
+
+
+def test_delete_one_same_text_steer_preserves_other_id():
+    """An ID-scoped delete must not remove a different same-text row."""
+    ops = """
+    window._steerPending.push(
+      {id:'1', text:'inspect', sessionId:'sess-1', permanent:false},
+      {id:'2', text:'inspect', sessionId:'sess-1', permanent:false}
+    );
+    S.messages = [
+      {role:'user', content:'inspect', display_kind:'steer', steer_id:'1'},
+      {role:'user', content:'inspect', display_kind:'steer', steer_id:'2'}
+    ];
+    api = async () => ({deleted_steers:['sess-1:1']});
+    _removePendingSteerById('1', 'sess-1');
+    _result = {
+      pending: window._steerPending.map(s => s.id),
+      messages: S.messages.map(m => m.steer_id),
+      tombstones: Array.from(_steerDeletedTombstones.keys())
+    };
+    """
+    result = _run_node(_delete_harness(ops))["result"]
+    assert result["pending"] == ["2"], result
+    assert result["messages"] == ["2"], result
+    assert "sess-1|sess-1:1" in result["tombstones"], result

@@ -24864,7 +24864,16 @@ function renderMessages(options){
         // ("continue") must stay visible while a steer with the same text is
         // pending. Composer steers persist as display_kind='steer' (or carry the
         // OOB/marker frame in content); ordinary prompts carry neither.
-        let isPending=_isSteerRow(m)&&pending.some(s=>!s.permanent&&(!s.sessionId||s.sessionId===(typeof S!=='undefined'&&S&&S.session?S.session.session_id:'')||!S||!S.session)&&String(s.text||'').trim().toLowerCase().slice(0,60)===contentHead);
+        const _pendingSession=(typeof S!=='undefined'&&S&&S.session)?S.session.session_id:'';
+        const _pendingMatch=pending.some(s=>{
+          if(s.permanent)return false;
+          if(s.sessionId&&_pendingSession&&s.sessionId!==_pendingSession)return false;
+          // Identified rows and entries must match the same attempt. Text is
+          // only a fallback for legacy entries/rows without both IDs.
+          if(m.steer_id&&s.id)return String(s.id)===String(m.steer_id);
+          return String(s.text||'').trim().toLowerCase().slice(0,60)===contentHead;
+        });
+        let isPending=_isSteerRow(m)&&_pendingMatch;
         // Joe steer bug #2: while the live turn owns the stream, the steer's box
         // renders INSIDE the live turn at the stream's end (the steer_delivered
         // inline box). Hide the S.messages copy whenever either live turn owns a
@@ -24872,7 +24881,8 @@ function renderMessages(options){
         // the saved row is painted before the live turn for one frame and the
         // inline box is later restored, producing the visible jump.
         if(!isPending&&_isSteerRow(m)){
-          const _key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'+contentText.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
+          const _normalized=contentText.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
+          const _key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'+(m.steer_id?'id:'+String(m.steer_id).replace(/[^a-z0-9]/gi,''):_normalized);
           const _liveTurns=[document.getElementById('liveAssistantTurn'),_preservedLiveTurn].filter(Boolean);
           const _hasInlineBox=_liveTurns.some(_lt=>{
             const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;

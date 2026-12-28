@@ -15005,24 +15005,42 @@ def _install_webui_steer_hooks(agent, put, session_id):
         agent._drain_leftover_steer = _webui_drain_leftover_with_capture
         agent._webui_steer_leftover_wrapped = True
 
-    agent._webui_steer_emit = lambda _steer_text, phase='drain': put(
-        'steer_delivered', {'text': _steer_text, 'session_id': session_id, 'phase': phase}
+    agent._webui_steer_emit = lambda _steer_text, phase='drain', steer_id=None: put(
+        'steer_delivered', {
+            'text': _steer_text, 'session_id': session_id, 'phase': phase,
+            **({'steer_id': str(steer_id)} if steer_id else {}),
+        }
     )
     agent._webui_steer_emitted = set()
     agent._webui_steer_unpromoted = []
     agent._webui_steer_leftover_results = []
+    if not isinstance(getattr(agent, '_webui_steer_acceptance_records', None), list):
+        agent._webui_steer_acceptance_records = []
 
     def _webui_steer_activated(_steer_text):
         if not _steer_text:
             return
         _emit = getattr(agent, '_webui_steer_emit', None)
         _emitted = getattr(agent, '_webui_steer_emitted', None)
-        if not callable(_emit) or (isinstance(_emitted, set) and _steer_text in _emitted):
+        _record = None
+        for _rec in getattr(agent, '_webui_steer_acceptance_records', []):
+            if (_rec.get('accepted') and not _rec.get('drained')
+                    and _steer_deleted_identity(_rec.get('text', ''))
+                    == _steer_deleted_identity(_steer_text)):
+                _rec['drained'] = True
+                _record = _rec
+                break
+        _steer_id = _record.get('steer_id') if _record else None
+        _event_key = (_steer_text, _steer_id) if _steer_id else _steer_text
+        if not callable(_emit) or (isinstance(_emitted, set) and _event_key in _emitted):
             return
         try:
-            _emit(_steer_text, phase='drain')
+            if _steer_id:
+                _emit(_steer_text, phase='drain', steer_id=_steer_id)
+            else:
+                _emit(_steer_text, phase='drain')
             if isinstance(_emitted, set):
-                _emitted.add(_steer_text)
+                _emitted.add(_event_key)
         except Exception:
             logger.debug('[webui] steer activation emit failed for session %s', session_id, exc_info=True)
 
@@ -20232,7 +20250,7 @@ def _run_agent_streaming(
 _LOCAL_STEERABLE_PHASES = frozenset({"starting", "running"})
 
 
-def _emit_acceptance(agent, text: str) -> None:
+def _emit_acceptance(agent, text: str, steer_id=None) -> None:
     """Acknowledge that the agent accepted a steer into its pending queue.
 
     Acceptance is not handling. The steer remains in the browser's pending area
@@ -20246,13 +20264,27 @@ def _emit_acceptance(agent, text: str) -> None:
     _t = str(text or '').strip()
     if not _t:
         return
+    _steer_id = str(steer_id).strip() if steer_id else None
+    if _steer_id:
+        _records = getattr(agent, '_webui_steer_acceptance_records', None)
+        if not isinstance(_records, list):
+            _records = []
+            agent._webui_steer_acceptance_records = _records
+        if not any(r.get('steer_id') == _steer_id
+                   and _steer_deleted_identity(r.get('text', '')) == _steer_deleted_identity(_t)
+                   for r in _records):
+            _records.append({'text': _t, 'steer_id': _steer_id,
+                             'accepted': True, 'drained': False})
     try:
-        _emit(_t, phase='acceptance')
+        if _steer_id:
+            _emit(_t, phase='acceptance', steer_id=_steer_id)
+        else:
+            _emit(_t, phase='acceptance')
     except Exception:
         logger.debug('[webui] acceptance steer_delivered emit failed', exc_info=True)
 
 
-def _steer_bound_stream(sid: str, stream_id: str, text: str) -> dict | None:
+def _steer_bound_stream(sid: str, stream_id: str, text: str, steer_id=None) -> dict | None:
     """Deliver to a verified live worker; None retains cache-only compatibility.
 
     Never perform HTTP writes or cache/database teardown under stream locks.
@@ -20302,7 +20334,7 @@ def _steer_bound_stream(sid: str, stream_id: str, text: str) -> dict | None:
         # Greptile P1: _emit_acceptance() calls put() (journal writes) —
         # publishing under STREAMS_LOCK delays Stop across chats. Defer
         # the emission until after the lock is released.
-        _pending_acceptance = (agent, text) if accepted else None
+        _pending_acceptance = (agent, text, steer_id) if accepted else None
         result = {"accepted": accepted, "fallback": None, "stream_id": stream_id}
     if _pending_acceptance:
         _emit_acceptance(*_pending_acceptance)
@@ -20447,7 +20479,7 @@ def _handle_chat_steer(handler, body: dict) -> bool:
         session = None
     stream_id = getattr(session, "active_stream_id", None) or None
     if stream_id:
-        result = _steer_bound_stream(sid, stream_id, text)
+        result = _steer_bound_stream(sid, stream_id, text, steer_id)
         if result is not None:
             return j(handler, _deliver_steer_with_tombstone(sid, result, text, steer_id))
 
@@ -20548,7 +20580,7 @@ def _handle_chat_steer(handler, body: dict) -> bool:
                     else:
                         # Greptile P1: defer _emit_acceptance() until after
                         # STREAMS_LOCK is released (put() does journal writes).
-                        _pending_acceptance = (agent, text) if accepted else None
+                        _pending_acceptance = (agent, text, steer_id) if accepted else None
                         result = {"accepted": accepted, "fallback": None,
                                   "stream_id": active_stream_id}
     if _pending_acceptance:

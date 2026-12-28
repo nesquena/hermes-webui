@@ -155,9 +155,10 @@ class TestSteerDeleteDeterminism:
 
     def test_delete_tombstones_the_key(self, driver_path):
         out = _run(driver_path)
-        # P1 fix (#5): the tombstone key is scoped by the owning session so a
-        # delete in one chat cannot suppress the same text in another chat.
-        assert out["tombstonesAfterDelete"] == ["sess1|steer 1"], out
+        # P1 fix (#5): deletion records both the legacy text key and the
+        # composite attempt key so late acceptance stays suppressed without
+        # hiding a different same-text attempt.
+        assert set(out["tombstonesAfterDelete"]) == {"sess1|steer 1", "sess1|sess1:1"}, out
 
     def test_delete_removes_from_transcript(self, driver_path):
         out = _run(driver_path)

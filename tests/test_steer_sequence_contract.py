@@ -114,6 +114,34 @@ def test_real_agent_and_webui_activate_one_steer_per_boundary():
     ]
 
 
+def test_steer_events_carry_attempt_id_through_acceptance_and_drain():
+    events = []
+    agent = SimpleNamespace()
+    streaming._install_webui_steer_hooks(
+        agent, lambda event, data: events.append((event, data)), "session-1"
+    )
+    text = "inspect\n\n[Attached files: /uploads/a.txt]"
+    streaming._emit_acceptance(agent, text, steer_id="41")
+    agent._webui_steer_activated(text)
+    assert [data.get("steer_id") for event, data in events] == ["41", "41"], events
+    assert [data["phase"] for event, data in events] == ["acceptance", "drain"], events
+
+
+def test_same_text_steer_activations_use_distinct_attempt_ids():
+    events = []
+    agent = SimpleNamespace()
+    streaming._install_webui_steer_hooks(
+        agent, lambda event, data: events.append((event, data)), "session-1"
+    )
+    streaming._emit_acceptance(agent, "inspect", steer_id="1")
+    streaming._emit_acceptance(agent, "inspect", steer_id="2")
+    agent._webui_steer_activated("inspect")
+    agent._webui_steer_activated("inspect")
+    assert [data.get("steer_id") for event, data in events if data["phase"] == "drain"] == [
+        "1", "2"
+    ], events
+
+
 def test_completion_returns_never_drained_steer_as_leftover(worker_scene):
     scene = worker_scene
 

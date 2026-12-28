@@ -1876,8 +1876,8 @@ async function send(){
         // Do NOT clear pendingFiles yet — _trySteer uploads with clearPending=false,
         // and a failed steer must keep staged files available for the user's next explicit action.
         // Show the steer in the composer immediately (optimistic), then deliver in background.
-        if(typeof _showSteerIndicator==='function') _showSteerIndicator(_steerIndicatorText(text,S.pendingFiles));
-        _trySteer(text, /*explicitSteer=*/false);
+        const _steerAttempt=(typeof _showSteerIndicator==='function')?_showSteerIndicator(_steerIndicatorText(text,S.pendingFiles),{freshSend:true}):null;
+        _trySteer(text, /*explicitSteer=*/false, _steerAttempt?_steerAttempt.id:null);
         // _trySteer clears staged files only after /api/chat/steer accepts, and
         // only when the visible session still matches the captured owner sid.
       } else if(defaultMessageMode==='interrupt'){
@@ -7173,6 +7173,7 @@ function _snapToTailIfPinned(snapshot){
           _box.className='msg-row steer-inline-box';
           _box.dataset.role='user';
           _box.dataset.steerInline=k;
+          if(boxes[k].steerId)_box.dataset.steerId=boxes[k].steerId;
           if(boxes[k].orderIndex!==null&&boxes[k].orderIndex!==undefined&&Number.isFinite(Number(boxes[k].orderIndex))) _box.setAttribute('data-steer-order-index',String(boxes[k].orderIndex));
           const _badge=document.createElement('span');
           _badge.className='steer-row-badge';
@@ -8121,6 +8122,7 @@ function _snapToTailIfPinned(snapshot){
         const d=JSON.parse(e.data||'{}');
         const sid=d.session_id||activeSid;
         const txt=String(d.text||'').trim();
+        const _steerId=d.steer_id?String(d.steer_id):null;
         if(!txt||sid!==activeSid) return;
         _applyToAnchor('pending_steer_leftover',d,e);
         try{
@@ -8128,7 +8130,7 @@ function _snapToTailIfPinned(snapshot){
           // not resurrect on Stop — fromAcceptance keeps the tombstone check.
           // Pass the payload's own session/stream so the entry lands in the
           // originating chat, not the visible one.
-          if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true});
+          if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true,steerId:_steerId});
         }catch(_){}
         if(typeof _steerReconcileLeftover==='function') _steerReconcileLeftover(sid,txt);
       }catch(_){}
@@ -8143,16 +8145,17 @@ function _snapToTailIfPinned(snapshot){
         const d=JSON.parse(e.data||'{}');
         const sid=d.session_id||activeSid;
         const txt=String(d.text||'').trim();
+        const _steerId=d.steer_id?String(d.steer_id):null;
         if(!txt||sid!==activeSid) return;
-        if(typeof _steerIsDeleted==='function'&&_steerIsDeleted(sid,txt)) return;
+        if(typeof _steerIsDeleted==='function'&&_steerIsDeleted(sid,txt,_steerId)) return;
         const _phase=d.phase||'drain';
         if(_phase==='acceptance'){
           // Acceptance is a pending-queue acknowledgement, not handling. Keep
           // the steer in the composer and return without stream promotion;
           // the agent's post-append activation callback emits phase='drain'.
           try{
-            if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId});
-            if(typeof _markSteerDelivered==='function') _markSteerDelivered(txt,sid);
+            if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId,steerId:_steerId});
+            if(typeof _markSteerDelivered==='function') _markSteerDelivered(txt,sid,_steerId);
           }catch(_){}
           return;
         }
@@ -8178,15 +8181,17 @@ function _snapToTailIfPinned(snapshot){
         if(!Array.isArray(S.messages)) S.messages=[];
         // Dedupe: a steer already rendered as a user row (e.g. a mid-turn reload
         // pulled the persisted row into the window) must not be pushed twice.
-        const alreadyRendered=(typeof _steerIsRendered==='function')&&_steerIsRendered({text:txt});
-        const _hadPendingEntry=(window._steerPending||[]).some(s=>s&&!s.permanent&&(!s.sessionId||s.sessionId===sid)&&String(s.text||'').trim().toLowerCase()===txt.toLowerCase());
+        const alreadyRendered=(typeof _steerIsRendered==='function')&&_steerIsRendered({text:txt},_steerId);
+        const _hadPendingEntry=(window._steerPending||[]).some(s=>s&&!s.permanent&&(!s.sessionId||s.sessionId===sid)&&(
+          _steerId?String(s.id)===_steerId:String(s.text||'').trim().toLowerCase()===txt.toLowerCase()
+        ));
         let _steerRowAppended=false;
         if(!alreadyRendered){
           // Push the steer as a committed user row. display_kind='steer' makes
           // _isSteerRow() attach the yellow "Steer" marker; the text head match
           // flips _steerIsRendered() so _reappendSteerIndicator() promotes it out
           // of the pending composer area.
-          S.messages.push({role:'user',content:txt,display_kind:'steer',_ts:Date.now()/1000});
+          S.messages.push({role:'user',content:txt,display_kind:'steer',_ts:Date.now()/1000,...(_steerId?{steer_id:_steerId}:{})});
           _steerRowAppended=true;
         }
         // Joe steer bug #2 (2026-12-21): the steer's box must land at the CURRENT
@@ -8204,7 +8209,8 @@ function _snapToTailIfPinned(snapshot){
           const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
           _steerInlineKey='';
           if(_blocks){
-            const _key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'+txt.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
+            const _normalized=txt.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
+            const _key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'+( _steerId ? 'id:'+String(_steerId).replace(/[^a-z0-9]/gi,'') : _normalized);
             _steerInlineKey=_key;
             if(_key&&!_blocks.querySelector('[data-steer-inline="'+_key+'"]')){
               // Record the box's position as the count of .assistant-segment
@@ -8222,7 +8228,7 @@ function _snapToTailIfPinned(snapshot){
                 const _orders=(_scene&&Array.isArray(_scene.activity_rows))?_scene.activity_rows.map(r=>Number(r.order_index)).filter(Number.isFinite):[];
                 if(_orders.length) _steerOrderIndex=Math.max(..._orders);
               }catch(_){}
-              window._steerInlineBoxes[_key]={text:txt,segCount:_blocks.querySelectorAll('.assistant-segment').length,textLen:(typeof assistantText==='string'?assistantText.length:0),streamId:(typeof S!=='undefined'&&S.activeStreamId)||null,orderIndex:_steerOrderIndex};
+              window._steerInlineBoxes[_key]={text:txt,segCount:_blocks.querySelectorAll('.assistant-segment').length,textLen:(typeof assistantText==='string'?assistantText.length:0),streamId:(typeof S!=='undefined'&&S.activeStreamId)||null,orderIndex:_steerOrderIndex,steerId:_steerId||null};
               // Render exactly like a normal user prompt row (msg-row +
               // msg-body + the small yellow Steer badge) — not a distinct
               // bordered box (Joe: steers must show in the stream the same
@@ -8231,6 +8237,7 @@ function _snapToTailIfPinned(snapshot){
               _box.className='msg-row steer-inline-box';
               _box.dataset.role='user';
               _box.dataset.steerInline=_key;
+              if(_steerId)_box.dataset.steerId=_steerId;
               if(_steerOrderIndex!==null) _box.setAttribute('data-steer-order-index',String(_steerOrderIndex));
               const _badge=document.createElement('span');
               _badge.className='steer-row-badge';
@@ -8260,7 +8267,12 @@ function _snapToTailIfPinned(snapshot){
           if(!window._steerDrainPromoted) window._steerDrainPromoted=new Set();
           // Scope by session (AGENTS.md: caches scoped by complete identity)
           // so a drain in one chat cannot mark another chat's matching steer.
-          window._steerDrainPromoted.add((typeof activeSid!=='undefined'&&activeSid?activeSid:'')+'|'+String(txt||'').trim().toLowerCase());
+          const _drainSid=(typeof activeSid!=='undefined'&&activeSid?activeSid:'');
+          if(_steerId){
+            if(!window._steerDrainPromotedIds) window._steerDrainPromotedIds=new Set();
+            window._steerDrainPromotedIds.add(_drainSid+'|'+_steerId);
+          }
+          window._steerDrainPromoted.add(_drainSid+'|'+String(txt||'').trim().toLowerCase());
         }catch(_){}
         if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
         else if(typeof renderMessages==='function'){ try{ renderMessages({preserveScroll:true}); }catch(_e){} }

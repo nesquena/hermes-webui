@@ -217,7 +217,7 @@ def test_steer_delivered_promotes_out_of_pending():
     assert "source.addEventListener('steer_delivered'" in messages_js, "steer_delivered handler missing in messages.js"
     assert "display_kind:'steer'" in messages_js, "steer_delivered row not marked display_kind='steer' (no yellow marker)"
     assert "_reappendSteerIndicator()" in messages_js, "steer_delivered handler does not promote out of pending"
-    assert "_steerIsRendered({text:txt})" in messages_js, "steer_delivered push lacks the already-rendered dedupe guard"
+    assert "_steerIsRendered({text:txt}" in messages_js, "steer_delivered push lacks the already-rendered dedupe guard"
 
 
 def test_steer_acceptance_emits_delivered():
@@ -238,11 +238,11 @@ def test_steer_acceptance_emits_delivered():
     from pathlib import Path
     streaming_py = (Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
 
-    assert "def _emit_acceptance(agent, text: str)" in streaming_py, "acceptance emitter helper missing"
+    assert "def _emit_acceptance(agent, text: str" in streaming_py, "acceptance emitter helper missing"
     assert "_webui_steer_emitted" in streaming_py, "acceptance/drain dedupe set missing"
     # Stream-bound and cache-only paths emit on acceptance, deferred
     # until after STREAMS_LOCK is released (put() does journal writes).
-    assert streaming_py.count("_pending_acceptance = (agent, text) if accepted else None") == 2, \
+    assert streaming_py.count("_pending_acceptance = (agent, text, steer_id) if accepted else None") == 2, \
         "both steer paths must defer acceptance emission past the lock"
     assert streaming_py.count("if _pending_acceptance:\n        _emit_acceptance(*_pending_acceptance)") == 2, \
         "deferred acceptance emission must fire after lock release"
@@ -446,7 +446,7 @@ def test_steer_choreography_acceptance_vs_drain_phase():
     assert "_phase==='acceptance'" in msgs, \
         "handler must branch on the acceptance phase"
     # On acceptance: mark delivered in the pending box, no stream promotion.
-    assert "_markSteerDelivered(txt,sid)" in msgs, \
+    assert "_markSteerDelivered(txt,sid" in msgs, \
         "acceptance must mark the originating session's steer delivered in the pending box"
     # The acceptance branch returns before the stream promotion (S.messages push),
     # so an accepted steer is NOT pushed into the stream.
@@ -570,7 +570,7 @@ def test_leftover_per_steer_and_pending_restore():
     # Frontend restores each leftover into the pending box.
     leftover_idx = msgs.index("source.addEventListener('pending_steer_leftover'")
     handler = msgs[leftover_idx:leftover_idx + 1500]
-    assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true})" in handler, \
+    assert "fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true" in handler, \
         "leftover handler must restore the steer into the pending box"
 
 
@@ -806,9 +806,9 @@ def test_settle_gap_restore_and_drain_promotion_and_immediate_steer_line():
         "marker strip must require both markers (complete frame only)"
     # Greptile 0/5 #29: slash steers create a pending row before delivery
     # (with the attachment label for file-only steers).
-    assert "if(typeof _showSteerIndicator==='function') _showSteerIndicator(_steerIndicatorText(msg,_filesSnap));" in cmds, \
-        "cmdSteer must create the pending entry before _trySteer"
-    assert "_showSteerIndicator(_steerIndicatorText(text,S.pendingFiles))" in msgs, \
+    assert "_showSteerIndicator(_steerIndicatorText(msg,_filesSnap),{freshSend:true})" in cmds, \
+        "cmdSteer must create a fresh pending attempt before _trySteer"
+    assert "_showSteerIndicator(_steerIndicatorText(text,S.pendingFiles),{freshSend:true})" in msgs, \
         "busy-mode steers must use the same attachment label as cmdSteer"
     assert "streamId:(typeof S!=='undefined'&&S.activeStreamId)||null" in msgs, \
         "inline boxes must record their run's stream id"
@@ -922,7 +922,7 @@ def test_settle_completion_drains_cancel_restores():
     # Frontend: leftover = prompt box restore only, never auto-queue.
     leftover = msgs[msgs.index("source.addEventListener('pending_steer_leftover'"):]
     leftover = leftover[:leftover.index("source.addEventListener('steer_delivered'")]
-    assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true})" in leftover, \
+    assert "fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true" in leftover, \
         "cancel leftovers must restore into the prompt box"
     assert "queueSessionMessage" not in leftover, \
         "cancel leftovers must not auto-queue as next-turn messages"
