@@ -34,9 +34,9 @@ import pytest
 ROOT = pathlib.Path(__file__).parent.parent
 UI_JS_PATH = ROOT / "static" / "ui.js"
 UI_JS = UI_JS_PATH.read_text(encoding="utf-8")
-NODE = node_config()[0]
+NODE, NODE_AVAILABLE = node_config()
 
-pytestmark = pytest.mark.skipif(NODE is None, reason="node not on PATH")
+pytestmark = pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 
 
 def _function_body(src: str, name: str) -> str:

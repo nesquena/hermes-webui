@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from tests._jsfn import node_config
+
 ROOT = Path(__file__).resolve().parent.parent
-NODE = shutil.which("node")
+NODE, NODE_AVAILABLE = node_config()
 
 
 def _listener_script(before_emit: str = "", after_emit: str = "") -> str:
@@ -52,7 +53,7 @@ console.log(JSON.stringify({{ moves: moves.length, scrollTop: el.scrollTop }}));
 
 
 def _run(before_emit: str = "", after_emit: str = "") -> dict:
-    if not NODE:
+    if not NODE_AVAILABLE:
         pytest.skip("node is required for the steer listener harness")
     result = subprocess.run(
         [NODE, "-e", _listener_script(before_emit, after_emit)],

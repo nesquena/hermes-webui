@@ -23,9 +23,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 MESSAGES_JS = (ROOT / "static" / "messages.js").read_text(encoding="utf-8")
-NODE = node_config()[0]
+NODE, NODE_AVAILABLE = node_config()
 
-pytestmark = pytest.mark.skipif(NODE is None, reason="node not available")
+pytestmark = pytest.mark.skipif(not NODE_AVAILABLE, reason="node not available")
 
 
 def _cut(start_marker: str, end_marker: str) -> str:

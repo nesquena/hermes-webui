@@ -15,7 +15,7 @@ SESSIONS_JS = (ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
 ROUTES_PY = (ROOT / "api" / "routes.py").read_text(encoding="utf-8")
 STYLE_CSS = (ROOT / "static" / "style.css").read_text(encoding="utf-8")
 I18N_JS = (ROOT / "static" / "i18n.js").read_text(encoding="utf-8")
-NODE = node_config()[0]
+NODE, NODE_AVAILABLE = node_config()
 
 
 from tests._jsfn import function_body as _function_body
@@ -41,6 +41,8 @@ def _event_listener_body(src, event_name):
 
 
 def _run_node_script(script):
+    if not NODE_AVAILABLE:
+        pytest.skip("node not available")
     assert NODE, "node is required for DOM-executed anchor render tests"
     result = subprocess.run([NODE, "-e", script], text=True, capture_output=True, check=False)
     assert result.returncode == 0, result.stderr
@@ -178,7 +180,7 @@ process.stdout.write(JSON.stringify({{
     return _run_node_script(script)
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_dom_render_live_compression_row_transitions_to_settled_scene():
     script = f"""
 const fs = require('fs');
@@ -548,7 +550,7 @@ def test_scene_renderer_coalesces_row_updates_and_renders_in_scene_order():
     assert "el.hidden=true" in live
 
 
-@pytest.mark.skipif(NODE is None, reason="node is required for anchor row normalization tests")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node is required for anchor row normalization tests")
 def test_live_anchor_scene_dedupes_exact_duplicate_process_prose_only_live():
     script = f"""
 const fs = require('fs');
@@ -837,6 +839,7 @@ def test_application_error_settlement_attaches_projected_anchor_scene_before_ren
     assert synthetic_push_idx < synthetic_attach_idx < render_idx
 
 
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not available")
 def test_deferred_application_error_retry_is_owner_fenced_and_idempotent():
     attach = _function_body(MESSAGES_JS, "_attachProjectedAnchorSceneToLastAssistant")
     message_ref = _function_body(MESSAGES_JS, "_anchorSceneMessageRef")
@@ -1195,7 +1198,7 @@ def test_live_anchor_scene_snapshot_renders_transparent_rows_before_compact_gate
     assert "if(settled) node.setAttribute('data-anchor-settled-scene-row','1')" in row
 
 
-@pytest.mark.skipif(NODE is None, reason="node is required for DOM-executed anchor render tests")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node is required for DOM-executed anchor render tests")
 def test_live_anchor_scene_transparent_snapshot_render_is_idempotent_and_hides_legacy_rows():
     script = f"""
 const assert = require('assert');
@@ -1657,7 +1660,7 @@ def test_live_processed_anchor_is_clickable_while_streaming():
     assert ".tool-worklog-group[data-live-tool-call-group=\"1\"][data-live-activity-current=\"1\"] .tool-call-group-chevron" not in STYLE_CSS
 
 
-@pytest.mark.skipif(NODE is None, reason="node is required for live disclosure behavior tests")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node is required for live disclosure behavior tests")
 def test_live_processed_anchor_toggle_collapses_current_worklog_group():
     script = f"""
 const assert = require('assert');
@@ -1792,7 +1795,7 @@ def test_runtime_journal_anchor_scene_seeds_live_registry_before_new_events():
     assert "_hydrateAnchorRegistryFromActivityScene(INFLIGHT[activeSid]&&INFLIGHT[activeSid].anchorActivityScene);" in MESSAGES_JS
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_live_anchor_height_guard_releases_in_first_frame():
     fn = _function_body(UI_JS, "_restoreLiveAnchorScrollSnapshotAfterRebuild")
     script = f"""

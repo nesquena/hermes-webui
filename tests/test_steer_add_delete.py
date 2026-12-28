@@ -23,11 +23,11 @@ from tests._jsfn import function_body, node_config
 
 REPO = Path(__file__).resolve().parents[1]
 CMDS_JS = (REPO / "static" / "commands.js").read_text(encoding="utf-8")
-NODE = node_config()[0]
+NODE, NODE_AVAILABLE = node_config()
 
 
 def _run_node(source: str) -> dict:
-    if NODE is None:
+    if not NODE_AVAILABLE:
         pytest.skip("node not available")
     proc = subprocess.run([NODE, "-e", source], capture_output=True, text=True)
     if proc.returncode != 0:

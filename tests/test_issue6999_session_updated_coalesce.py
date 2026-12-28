@@ -26,10 +26,12 @@ from tests._jsfn import node_config
 import subprocess
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parent.parent
 SESSIONS_JS = (REPO / "static" / "sessions.js").read_text(encoding="utf-8")
 MESSAGES_JS = (REPO / "static" / "messages.js").read_text(encoding="utf-8")
-NODE = node_config()[0]
+NODE, NODE_AVAILABLE = node_config()
 
 
 def _function_source(src: str, name: str) -> str:
@@ -90,6 +92,8 @@ def test_messages_handler_latches_instead_of_dropping_when_guard_held():
 
 
 def _run_node(script: str) -> dict:
+    if not NODE_AVAILABLE:
+        pytest.skip("node not available")
     assert NODE, "node is required for the coalesce harness"
     result = subprocess.run([NODE, "-e", script], text=True, capture_output=True, check=False)
     assert result.returncode == 0, result.stderr

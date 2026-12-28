@@ -28,9 +28,9 @@ from tests._jsfn import function_body as _extract_js_function
 
 ROOT = pathlib.Path(__file__).parent.parent
 UI_JS_PATH = ROOT / "static" / "ui.js"
-NODE = node_config()[0]
+NODE, NODE_AVAILABLE = node_config()
 
-pytestmark = pytest.mark.skipif(NODE is None, reason="node not on PATH")
+pytestmark = pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 
 
 def _run_node(source: str) -> str:

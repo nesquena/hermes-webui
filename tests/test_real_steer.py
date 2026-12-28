@@ -26,7 +26,7 @@ import pytest
 from tests._jsfn import node_config
 from tests.helpers import source_between as _source_between
 
-node = node_config()[0]
+node, node_available = node_config()
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
@@ -524,7 +524,7 @@ class TestFrontendWiring:
         import subprocess
         import textwrap
 
-        if not node:  # pragma: no cover
+        if not node_available:  # pragma: no cover
             pytest.skip("node not available")
         assert node is not None
 
@@ -572,7 +572,7 @@ class TestFrontendWiring:
         import subprocess
         import textwrap
 
-        if not node:  # pragma: no cover
+        if not node_available:  # pragma: no cover
             pytest.skip("node not available")
         assert node is not None
 
@@ -619,7 +619,7 @@ class TestFrontendWiring:
         import subprocess
         import textwrap
 
-        if not node:  # pragma: no cover
+        if not node_available:  # pragma: no cover
             pytest.skip("node not available")
         assert node is not None
 
@@ -685,7 +685,7 @@ class TestFrontendWiring:
         import subprocess
         import textwrap
 
-        if not node:  # pragma: no cover
+        if not node_available:  # pragma: no cover
             pytest.skip("node not available")
         assert node is not None
 
@@ -991,7 +991,7 @@ class TestFrontendWiring:
         import subprocess
         import textwrap
 
-        if not node:  # pragma: no cover
+        if not node_available:  # pragma: no cover
             pytest.skip("node not available")
         assert node is not None
 
@@ -1145,7 +1145,7 @@ class TestFrontendWiring:
         import subprocess
         import textwrap
 
-        if not node:  # pragma: no cover
+        if not node_available:  # pragma: no cover
             pytest.skip("node not available")
         assert node is not None
 

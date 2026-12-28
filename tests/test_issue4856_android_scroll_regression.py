@@ -142,7 +142,7 @@ import subprocess  # noqa: E402
 
 import pytest  # noqa: E402
 
-NODE = node_config()[0]
+NODE, NODE_AVAILABLE = node_config()
 
 
 def _balanced_block(src: str, brace_start: int) -> str:
@@ -276,7 +276,7 @@ console.log(JSON.stringify(state));
     return json.loads(result.stdout.strip())
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 class TestPostRenderWheelIntentScope:
     # A small upward scrollTop delta (800 -> 760) is `movedUp`. We hold the
     # render artifact window OPEN for all cases so the only variable is whether
@@ -456,7 +456,7 @@ def test_keyboard_scroll_intent_tracked_and_gated():
     assert "button,a[href],select,summary" in UI_JS
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_space_on_transcript_button_does_not_stamp_key_scroll_intent():
     # Maintainer MUST-FIX: Space on a focused transcript control activates the
     # control; it is NOT a scroll. Because the handler is capture-phase, it must
@@ -518,7 +518,7 @@ console.log(JSON.stringify({afterSpace, afterPageUp}));
     assert state["afterPageUp"] == 1234
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_keyboard_scroll_body_focus_hover_transcript_captures_tail():
     # #7494 re-gate must-fix: with focus on <body> but the pointer hovering the
     # transcript (el.matches(':hover')), the branch admits the keydown, but the
@@ -596,7 +596,7 @@ console.log(JSON.stringify({afterBodyHover, afterInside, afterBodyNoHover}));
     )
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_keyboard_scroll_from_nested_pane_boundary_gets_direction():
     # #7494 re-gate (Codex): the keydown gate called the targeting helper with
     # NO direction, so the nested-pane boundary check stayed strictly consumed
@@ -693,7 +693,7 @@ console.log(JSON.stringify({afterPageDown, afterPageUp, afterHome, afterArrowDow
     )
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_nested_tool_key_up_does_not_unpin_transcript():
     start = UI_JS.index("const _MESSAGE_SCROLL_KEYS=new Set")
     end = UI_JS.index("  let _scrollRaf=0;", start)
@@ -1013,7 +1013,7 @@ def _run_anchor_harness() -> dict:
     return json.loads(result.stdout.strip())
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_behavioral_rearm_extends_suppression_window():
     """Consecutive _fixMobileScrollJank() calls must EXTEND the window.
 
@@ -1039,7 +1039,7 @@ def test_behavioral_rearm_extends_suppression_window():
     )
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_behavioral_hard_cap_releases_when_transitionend_missed():
     """A missed transitionend must NOT pin overflow-anchor:none forever.
 

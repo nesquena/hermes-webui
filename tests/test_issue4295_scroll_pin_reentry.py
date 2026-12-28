@@ -9,7 +9,7 @@ import pytest
 
 
 ROOT = Path(__file__).parent.parent
-NODE = node_config()[0]
+NODE, NODE_AVAILABLE = node_config()
 
 
 def _ui_js() -> str:
@@ -44,7 +44,7 @@ def _record_non_message_scroll_intent() -> str:
     return src[start:end]
 
 
-pytestmark = pytest.mark.skipif(NODE is None, reason="node not on PATH")
+pytestmark = pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 
 
 def _run_scroll_listener(samples: list[dict[str, int]]) -> dict[str, int | bool | None]:

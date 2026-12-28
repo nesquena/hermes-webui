@@ -34,7 +34,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 UI_JS = (ROOT / "static" / "ui.js").read_text(encoding="utf-8")
 MESSAGES_JS = (ROOT / "static" / "messages.js").read_text(encoding="utf-8")
-NODE = node_config()[0]
+NODE, NODE_AVAILABLE = node_config()
 
 
 def _function_body(src: str, name: str) -> str:
@@ -89,7 +89,7 @@ def test_helper_and_token_threaded_through_render():
     assert "_disarmKeepSettledWorklogOpen()" in MESSAGES_JS
 
 
-@pytest.mark.skipif(NODE is None, reason="node required for behavioral test")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node required for behavioral test")
 def test_just_settled_turn_stays_open_for_both_pin_states_history_collapses():
     """Only the just-settled turn stays open; it does so for pinned AND unpinned."""
     helper = _extract("_shouldKeepSettledWorklogOpenForStreamSettle")
@@ -255,7 +255,7 @@ def test_in_place_settled_worklog_collapse_defers_rows_without_full_rebuild():
     assert "renderMessages(" not in body
 
 
-@pytest.mark.skipif(NODE is None, reason="node required for behavioral test")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node required for behavioral test")
 def test_done_defers_live_dom_removal_but_other_terminal_paths_still_clear():
     """The normal done handoff must not expose an empty live-worklog frame.
 
@@ -306,7 +306,7 @@ def test_done_defers_live_dom_removal_but_other_terminal_paths_still_clear():
     )
 
 
-@pytest.mark.skipif(NODE is None, reason="node required for behavioral test")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node required for behavioral test")
 def test_in_place_collapse_preserves_detail_disclosure_for_deferred_materialize():
     """A just-settled in-place collapse must preserve nested detail open state.
 
@@ -480,7 +480,7 @@ def test_in_place_collapse_preserves_detail_disclosure_for_deferred_materialize(
     assert json.loads(res.stdout.strip()) == {"ok": True}
 
 
-@pytest.mark.skipif(NODE is None, reason="node required for behavioral test")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node required for behavioral test")
 def test_prescroll_snapshot_bypasses_capture_no_option_fallback_still_captures():
     """Sentinel _prescrollSnapshot reaches restore without re-capture.
 

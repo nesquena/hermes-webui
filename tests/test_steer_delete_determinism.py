@@ -13,18 +13,19 @@ the assertions exercise the live implementation rather than a Python mirror that
 can drift (the drift this catches: PR #1073 commits 94d63d0 / 04e7b53).
 """
 import json
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from tests._jsfn import node_config
+
 REPO_ROOT = Path(__file__).parent.parent.resolve()
 COMMANDS_JS_PATH = REPO_ROOT / "static" / "commands.js"
 
-NODE = shutil.which("node")
+NODE, NODE_AVAILABLE = node_config()
 
-pytestmark = pytest.mark.skipif(NODE is None, reason="node not on PATH")
+pytestmark = pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 
 _DRIVER_SRC = r"""
 const fs = require('fs');

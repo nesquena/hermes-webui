@@ -2,19 +2,18 @@
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from tests._jsfn import function_body
+from tests._jsfn import function_body, node_config
 
 ROOT = Path(__file__).resolve().parent.parent
-NODE = shutil.which("node")
+NODE, NODE_AVAILABLE = node_config()
 
 
-@pytest.mark.skipif(NODE is None, reason="node not available")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not available")
 def test_done_removes_only_completed_stream_inline_boxes():
     source = (ROOT / "static" / "messages.js").read_text(encoding="utf-8")
     if "try{ document.querySelectorAll('.steer-inline-box')" in source:

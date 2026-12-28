@@ -14,7 +14,7 @@ from tests import test_steer_worker_boundaries as boundaries
 
 worker_scene = boundaries.worker_scene
 REPO_ROOT = Path(__file__).resolve().parent.parent
-NODE = node_config()[0]
+NODE, NODE_AVAILABLE = node_config()
 
 
 def test_acceptance_is_not_a_drain_promotion():
@@ -165,7 +165,7 @@ def _javascript_function(source, name):
     return source[start:end if end >= 0 else len(source)]
 
 
-@pytest.mark.skipif(NODE is None, reason="node not available")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not available")
 def test_leftover_cannot_be_promoted_by_stale_drain_flag():
     commands = (REPO_ROOT / "static" / "commands.js").read_text(encoding="utf-8")
     names = [
@@ -217,7 +217,7 @@ process.stdout.write(JSON.stringify({
     assert output["drainFlags"] == [], output
 
 
-@pytest.mark.skipif(NODE is None, reason="node not available")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not available")
 def test_leftover_reconciliation_preserves_owned_draft():
     commands = (REPO_ROOT / "static" / "commands.js").read_text(encoding="utf-8")
     function = _javascript_function(commands, "_steerReconcileLeftover")

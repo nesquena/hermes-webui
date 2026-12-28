@@ -3,14 +3,15 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from tests._jsfn import node_config
+
 ROOT = Path(__file__).resolve().parent.parent
-NODE = shutil.which("node")
+NODE, NODE_AVAILABLE = node_config()
 
 
 def _script() -> str:
@@ -51,7 +52,7 @@ console.log(JSON.stringify({{
 """
 
 
-@pytest.mark.skipif(NODE is None, reason="node not available")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not available")
 def test_expired_race_tombstone_does_not_hide_row_but_database_tombstone_does():
     result = subprocess.run([NODE, "-e", _script()], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
