@@ -392,6 +392,27 @@ def test_a_named_profiles_config_reference_ignores_the_live_environment(tmp_path
     assert profiles.turn_terminal_env(work, {})["TERMINAL_DOCKER_IMAGE"] == "${WEBUI_TEST_LIVE}"
 
 
+@pytest.mark.parametrize("key,name", [
+    ("local_persistent", "TERMINAL_LOCAL_PERSISTENT"),
+    ("ssh_persistent", "TERMINAL_SSH_PERSISTENT"),
+    ("singularity_image", "TERMINAL_SINGULARITY_IMAGE"),
+])
+@pytest.mark.parametrize("in_dotenv", [False, True])
+@pytest.mark.parametrize("server_runs_as_it", [True, False])
+def test_a_setting_only_webui_passes_on_is_kept(tmp_path, monkeypatch, server_runs_as_it, in_dotenv, key, name):
+    pytest.importorskip("hermes_cli.terminal_env")
+    dotenv, value = (f"{name}=from-dotenv\n", "from-dotenv") if in_dotenv else (None, "from-config")
+    home = _profile_home(tmp_path, "work", config=f"terminal:\n  {key}: from-config\n", dotenv=dotenv)
+    other = tmp_path / "server"
+    monkeypatch.setattr(profiles, "_server_profile_home", lambda: home if server_runs_as_it else other)
+    server = {**profiles.server_terminal_env(), name: "from-server"}
+    values = profiles.turn_terminal_env(home, server)  # the profile's own setting goes over the server's
+    assert values[name] == value
+    if server_runs_as_it:  # another profile's chat doesn't start from its config.yaml's, as on master
+        values = profiles.turn_terminal_env(_profile_home(tmp_path, "third"), profiles.server_terminal_env())
+        assert values.get(name) == (value if in_dotenv else None)
+
+
 @pytest.mark.parametrize("older,backend", [("docker", "local"), ("local", "docker")])
 def test_a_named_profiles_older_env_type_wins_over_backend(tmp_path, monkeypatch, older, backend):
     # As on master (get_profile_runtime_env).

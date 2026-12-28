@@ -1670,12 +1670,14 @@ def turn_terminal_env(home: Path, server: dict[str, str]) -> dict[str, str]:
     administrator sets. A setting left blank counts: it clears the server's value.
     """
     home = Path(home).expanduser()
+    # WebUI also passes on settings the Agent's own function doesn't, such as local_persistent.
+    start = {**server, **_profile_config_terminal_env(home, _read_profile_dotenv(home))}
     if home.resolve() == _server_profile_home().resolve():
-        values = _with_agent_env_load({**operator_env(), **server}, home)
+        values = _with_agent_env_load({**operator_env(), **start}, home)
         values = _with_agent_config_bridge(values, home, values)
         return {k: v for k, v in values.items() if k.startswith('TERMINAL_')}
     own, _managed, refs = _agent_dotenv_layers(home)
-    values = _with_agent_config_bridge(server, home, refs, own_only=True)
+    values = _with_agent_config_bridge(start, home, refs, own_only=True)
     values.update({k: v for k, v in _read_profile_dotenv(home).items() if '${' not in v})
     values = _with_agent_env_load(values, home)
     image = values.get('TERMINAL_DOCKER_IMAGE')
