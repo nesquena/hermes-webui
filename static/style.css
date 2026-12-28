@@ -2513,7 +2513,7 @@
   .steer-pending-area{display:flex;flex-direction:column;gap:4px;padding:6px 10px;border-bottom:1px solid var(--border);}
   .steer-pending-row,.steer-permanent-box{display:flex;align-items:baseline;gap:8px;padding:4px 10px;font-size:0.8rem;min-width:0;}
   .steer-pending-row .steer-body{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;}
-  .steer-permanent-box .steer-body{white-space:normal;min-width:0;}
+  .steer-permanent-box .steer-body{white-space:normal;overflow-wrap:anywhere;min-width:0;}
   .steer-permanent-box .steer-line{display:block;}
   .steer-pending-row{opacity:.72;color:var(--text);}
   .steer-permanent-box{background:var(--accent-bg);border:1px solid var(--accent-bg-strong);border-left:3px solid var(--accent-text);border-radius:6px;margin:6px 0;color:var(--text);}

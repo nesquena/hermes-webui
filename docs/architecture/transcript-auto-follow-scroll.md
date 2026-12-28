@@ -3,7 +3,10 @@
 - **Status:** Implemented
 - **Applies to:** `static/ui.js` scroll-follow state machine, `static/style.css`
   `.messages` scroller, and the queued live-render restore paths.
-- **Regression coverage:** `tests/test_fast_stream_shrink_clamp_unpin.py`,
+- **Regression coverage:** `tests/test_basic_composer_flow.py`,
+  `tests/test_reader_direction_gate.py`,
+  `tests/test_streaming_vibration_clamp_recovery.py`,
+  `tests/test_fast_stream_shrink_clamp_unpin.py`,
   `tests/test_issue5637_stale_anchor_guard.py`,
   `tests/test_issue3319_pinned_scroll_jump.py`,
   `tests/test_pinned_restore_stale_bottom_gap.py`,
@@ -20,8 +23,10 @@ all consult this same state, so a change here must keep all three consistent.
 
 Three pieces of state own the outcome, all inside `static/ui.js`:
 
-- `_scrollPinned` — the live-tail follow latch. While true, every streamed
-  write re-anchors the viewport to the bottom.
+- `_scrollPinned` — the live-tail follow latch. While true, streamed writes arm
+  or continue a gradual chase toward the live tail; they do not re-anchor the
+  viewport on every write. Ordinary growth is left to the active chase, while
+  displaced or clamped rebuilds still schedule post-layout recovery.
 - `_messageUserUnpinned` — the sticky reader-takeover flag. Reader input sets
   it; only a genuine return to the tail (or the bottom jump control) clears it.
 - `_messageScrollInputGeneration` — a monotonic ownership token bumped by every
@@ -74,7 +79,8 @@ The contract that closes that race:
 3. **Arrive → re-pin.** If a downward scroll carries the viewport to within
    80px of the INPUT-CAPTURED tail, that arrival is decisive re-pin intent: the
    reader re-pins immediately (no debounce — at fast stream rates a second
-   qualifying event may never come) and the tail snaps to bottom.
+   qualifying event may never come). The settle/chase path then follows the tail
+   gradually rather than hard-snapping on every streamed write.
 4. **Resume auto-follow.** Re-pinning clears `_messageUserUnpinned` and sets
    `_scrollPinned=true`, so the next streamed write follows again. A reader who
    does not reach the captured tail stays unpinned; proximity inside the
@@ -116,9 +122,11 @@ stale. The pinned restore helper then has an explicit hybrid contract:
 
 - `contain` prevents scroll chaining but deliberately keeps the platform's
   elastic overscroll effect at the boundary.
-- While live-tail follow writes the hard bottom on every streamed update, that
-  elastic transform is repeatedly cancelled and re-started, which reads as a
-  bottom-edge vibration on touch devices during streaming.
+- While live-tail follow is active, the chase and restore writers move the
+  viewport as content grows instead of hard-writing the bottom on every streamed
+  update; that gradual motion avoids repeatedly cancelling and restarting the
+  platform's elastic transform, which reads as a bottom-edge vibration on touch
+  devices during streaming.
 - `none` preserves the isolated scroll surface (gestures still do not chain
   into the app body) while also suppressing the boundary effect, so the follow
   writer and the platform rubber-band never fight for the same pixels.

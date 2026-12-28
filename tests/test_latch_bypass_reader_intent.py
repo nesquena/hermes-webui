@@ -21,12 +21,13 @@ blanket bail ate the reader's scroll event and nothing unpinned.
 """
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from tests._jsfn import node_config
+from tests._jsfn import function_body, node_config
 
 REPO = Path(__file__).resolve().parents[1]
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
@@ -215,3 +216,97 @@ def test_bail_expression_carries_all_three_intent_terms():
         )
     # And the bail must run before the rAF scheduling, per #1731.
     assert listener.index("requestAnimationFrame") > bail_idx
+
+
+def _offscreen_toolcall_chase_source() -> str:
+    """Build a real chase + real scroll-listener harness for Joe's toolcall burst."""
+    registration = _scroll_listener_registration()
+    prelude = _HARNESS_PRELUDE.replace(
+        "function _freshProgrammaticScrollActive() { return true; }",
+        function_body(UI_JS, "_freshProgrammaticScrollActive"),
+    ).replace(
+        "function _scheduleMessageVirtualizedRender() {}",
+        "function _scheduleMessageVirtualizedRender() { virtualizedRedraws++; }",
+    )
+    glide_consts = "\n".join(
+        re.findall(
+            r"^(?:const GLIDE_[A-Z_]+|const READER_DIRECTION_WINDOW_MS)=[\d.]+;",
+            UI_JS,
+            re.M,
+        )
+    )
+    return f"""
+    let now=0;
+    global.performance={{now:()=>now}};
+    let _programmaticScroll=true;
+    let _programmaticScrollSetAt=0;
+    const PROGRAMMATIC_SCROLL_VALID_MS=150;
+    let virtualizedRedraws=0;
+    var window={{_autoScrollFollow:true}};
+    var document={{getElementById(){{return null;}}}};
+    const S={{activeStreamId:'stream-1',busy:true,session:{{session_id:'sid-1'}}}};
+    {prelude}
+    let _smoothFollowRAF=0;
+    let _smoothFollowVel=0;
+    let _smoothFollowAccel=0;
+    {glide_consts}
+    {function_body(UI_JS, "_smoothFollowBottom")}
+    {registration}
+    """
+
+
+_OFFSCREEN_TOOLCALL_BODY = """
+el.scrollHeight=12000;
+el.scrollTop=9000;
+_smoothFollowBottom(el);
+if(!scrollHandler) throw new Error('scroll listener not registered');
+let frames=0;
+let growthEvents=0;
+let previousTop=el.scrollTop;
+let maxUpwardJump=0;
+while(frames<24 && rafQ.length){
+  now += 16;
+  const cb=rafQ.shift();
+  if(cb) cb();
+  if(frames===4 || frames===9 || frames===14){
+    el.scrollHeight += 300;
+    growthEvents++;
+  }
+  scrollHandler();
+  if(el.scrollTop<previousTop) maxUpwardJump=Math.max(maxUpwardJump,previousTop-el.scrollTop);
+  previousTop=el.scrollTop;
+  frames++;
+}
+console.log(JSON.stringify({
+  frames,
+  growthEvents,
+  virtualizedRedraws,
+  moved:el.scrollTop>9000,
+  maxUpwardJump,
+  scrollTop:el.scrollTop,
+  scrollHeight:el.scrollHeight,
+  fresh:_freshProgrammaticScrollActive(),
+  chaseActive:!!_smoothFollowRAF
+}));
+"""
+
+
+@_node_tests
+def test_offscreen_paragraph_toolcall_burst_does_not_schedule_virtualized_redraw():
+    """An off-screen paragraph followed by three close toolcalls must not turn
+    chase-generated scroll events into virtualized transcript rebuilds.
+
+    The harness drives the real chase and real scroll listener with a fake clock.
+    It proves the sequence moves for 24 frames and injects three growth events;
+    the assertion is specifically on virtualized redraw scheduling, not pixels.
+    """
+    metrics = _run_node(_offscreen_toolcall_chase_source() + _OFFSCREEN_TOOLCALL_BODY)
+    assert metrics["growthEvents"] == 3, metrics
+    assert metrics["frames"] == 24, f"the chase must remain active for the full burst: {metrics}"
+    assert metrics["moved"], f"the chase must move the off-screen viewport: {metrics}"
+    assert metrics["chaseActive"], f"the harness must exercise an active chase: {metrics}"
+    assert metrics["maxUpwardJump"] <= 1, f"the chase must not jump upward: {metrics}"
+    assert metrics["virtualizedRedraws"] == 0, (
+        "A chase-generated scroll event after the initial 150 ms latch window "
+        f"scheduled a virtualized redraw: {metrics}"
+    )

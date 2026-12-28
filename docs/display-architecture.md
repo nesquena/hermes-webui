@@ -63,6 +63,10 @@ window._steerPending = []  // steers waiting in the composer
 
 `S.messages` is the single source of truth for what's displayed. The render function reads it and builds DOM rows.
 
+### Send ownership across awaits
+
+`send()` captures the issuing session ID and owner snapshots for the transcript, model, workspace, and profile before any upload or paint await. After `_yieldToPaint()`, it rechecks whether that session is still on screen. If the reader switched chats, composer, provisional-row, cache, polling, and other pane writes are skipped; `INFLIGHT[activeSid]` and `POST /api/chat/start` still use the originating chat's messages and payload context. The post-start UI path applies the same ownership check again. Regression: `tests/test_issue9237_send_pane_owner.py::test_switch_during_paint_keeps_b_pane_and_owner_payload`.
+
 ## The Render Pipeline
 
 ```
@@ -78,8 +82,7 @@ For each message {m, rawIdx}:
   │   2. OOB marker stripping: [OUT-OF-BAND USER MESSAGE...] header/footer,
   │      {STEER_MARKER...} wrappers → clean text
   │   3. Strip attached-files marker, workspace prefix
-  │   4. Steer combining: if previous row was also a steer →
-  │      merge texts (prevText + '\n' + curText), hide previous row
+  │   4. Steer separation: each activated steer keeps its own row and response boundary;
   │   5. Build msg-user-{rawIdx} div with body + footer
   │
   └─ ASSISTANT TURN (ui.js:23412+)
@@ -94,6 +97,20 @@ Scroll management (pinned/follow/chase)
 
 While a matching `[data-steer-inline]` box exists in either the current or preserved live turn, the persisted `S.messages` copy must remain hidden regardless of `S.busy`. A render can observe `busy=false` during a live-turn handoff; showing both copies then paints the saved row before the live turn for one frame and the inline box is restored afterward. Terminal settlement removes the inline boxes before rebuilding, so the persisted row takes over there. Regression: `tests/test_steer_transient_order.py`.
 
+### Steer pending and permanent states
+
+A pending steer appears immediately in `#steerPendingArea`, above the composer
+textarea, and remains non-permanent while it is waiting for an agent handling
+attempt. After the standalone row is appended and `_webui_steer_activated`
+emits `phase='drain'`, that steer is promoted into the live transcript with its
+inline box and response boundary; settlement leaves the durable displayed row.
+An unhandled steer returns through `pending_steer_leftover` to the composer at
+terminal settlement. Short-lived in-flight race deletion markers expire after
+30 seconds, while database-backed/server-confirmed deletion markers remain
+authoritative for the page lifecycle. Regressions are in
+`tests/test_steer_tombstone_ttl.py`, `tests/test_steer_transient_order.py`, and
+`tests/test_steer_terminal_settlement.py`.
+
 ### Steer-created live segments
 
 At `steer_delivered` activation, the inline box is appended at the current live-stream end, then `_resetAssistantSegment()` sets `segmentStart` to the current `assistantText.length` and `ensureAssistantRow(true)` eagerly creates the fresh segment after the box. The box records that segment as `data-steer-segment-seq`; later response tokens fill that segment rather than waiting for a rebuild to create it.
@@ -102,7 +119,63 @@ Compact Worklog rendering must preserve this boundary. `_liveSteerCompactSection
 
 ### Live tool-card status updates
 
-In the live Worklog path, `appendLiveToolCard` keys completion by `data-live-tid` and must keep the existing `.tool-card-row` attached while it updates the card. Replacing that row with `replaceWith` detaches and reinserts the layout unit, producing a blank/redraw around `Reading a file` → `Read {n} files` and the other single-row `Running`/`Ran`/`Updated` transitions. Update the row's contents, dataset, attributes, and `_tcData` in place, preserve its open state, and return early when `_syncToolRowsContainer` already has the desired direct layout. The branch-level regression is `tests/test_live_tool_card_status_redraw.py`.
+In the live Worklog path, `appendLiveToolCard` keys completion by `data-live-tid` and must keep the existing `.tool-card-row` attached while it updates the card. Replacing that row with `replaceWith` detaches and reinserts the layout unit, producing a blank/redraw around `Reading a file` → `Read {n} files` and the other single-row `Running`/`Ran`/`Updated` transitions. Update the row's contents, dataset, attributes, and `_tcData` in place, preserve its open state, and return early when `_syncToolRowsContainer` already has the desired direct layout. For same-shaped card markup, `_refreshToolCardRowInPlace` reconciles text and attributes node-by-node instead of assigning the row's whole `innerHTML`; the legacy write remains only as a fallback for structural changes and extracted-function harnesses. The branch-level regression is `tests/test_live_tool_card_status_redraw.py`.
+
+### Transparent-stream tool completion
+
+`appendLiveToolCard` must not use `existing.replaceWith(replacement)` in the
+transparent-stream branch. For same-shaped card markup it uses
+`_refreshToolCardRowInPlace` to reconcile text and attributes node-by-node; the
+legacy whole-row `innerHTML` write is only a fallback for structural changes and
+extracted-function harnesses. It then updates dataset, attributes, and `_tcData`,
+restores open state and detail mode, and rebinds controls. Regressions:
+`tests/test_live_tool_card_status_redraw.py::test_transparent_tool_completion_updates_row_without_detaching_it`
+and `test_transparent_live_completion_reconciles_before_legacy_html_fallback`.
+
+### Compact anchor tool row identity
+
+When `_renderAnchorSceneRowsIntoWorklog` receives the same keyed tool row with a
+changed payload, refresh the existing row's dataset and `_tcData` in place and
+preserve its open state. For same-shaped card markup, use
+`_refreshToolCardRowInPlace` to update text and attributes node-by-node rather
+than replacing the row's whole `innerHTML`; structural changes still use the
+legacy fallback. Do not build a replacement and then detach the old row during
+`_anchorScenePlaceChildren`. Mark the row set non-stable after an in-place
+refresh so `_syncToolRowsContainer` still recalculates the group summary; rows
+that are genuinely added, removed, reordered, or structurally changed still
+follow the rebuild path. Regressions:
+`tests/test_anchor_tool_status_reuse.py::test_compact_tool_status_update_reuses_row_without_detaching`
+and `test_compact_anchor_status_update_reconciles_before_legacy_html_fallback`.
+
+Unchanged prose in a live compact scene is also retained. The renderer stores
+exact text and status on each prose node and reuses it only for `opts.live &&
+!opts.settled`; changed text, status changes, and settled renders still use the
+full build. This prevents a tool-only status update from detaching surrounding
+prose. The first regression above covers both the tool row and prose identity.
+
+### Live thinking row identity
+
+`_renderAnchorSceneRowsIntoWorklog` must use the same stream scope for existing
+DOM rows and incoming activity rows. A row carrying `data-anchor-stream-id`
+must not miss the cache merely because the incoming key used an empty scope;
+that forced detach/reappend on every reasoning delta and caused the up/down
+vibration. Reuse compatible rows in place, refresh thinking text without
+replacing the node, and never reuse a row explicitly owned by another stream.
+Regression: `tests/test_issue5720_reasoning_owner.py::test_compact_reasoning_reuses_row_with_stream_attribute`.
+
+### Same-session external refresh
+
+`session-updated`, visibility, and focus recovery use `keepStaleUntilLoaded` so the
+current `S.messages` and transcript remain mounted while the new transcript is
+fetched. For a settled idle refresh, `renderMessages({_swapInPlace:true})` builds
+the new rows in a detached container and `_commitMessageRenderSwap` replaces
+`#msgInner` children once, before scroll restoration and post-processing. Normal
+renders and live-turn preservation keep their existing paths; `poll` and
+`idle-reconcile` do not enable this recovery mode.
+
+Regression coverage: `tests/test_session_updated_atomic_swap.py`,
+`tests/test_issue6999_session_updated_coalesce.py`, and
+`tests/test_issue5177_hidden_tab_blank_gap.py`.
 
 ## The Steer Lifecycle
 
@@ -234,17 +307,141 @@ is available.
 - `_messageUserUnpinned` — reader scrolled up, follow suspended
 - `_nearBottomCount` — consecutive frames near bottom (re-pin trigger)
 
+### Live-anchor height guard
+
+A rebuild's temporary `#msgInner` min-height is released in the first animation
+frame, with the scroll snapshot restored in the same callback. The restore reads
+the resulting layout before paint; no second-frame hold leaves a blank-height
+paint or a stale chase target. Regression:
+`tests/test_live_to_final_anchor_visible_order.py::test_live_anchor_height_guard_releases_in_first_frame`.
+
+### Live append versus render-window expansion
+
+`_restorePinnedMessageScrollSnapshot` treats large growth as render-window
+expansion only when no live stream owns the viewport. During live streaming,
+even an append larger than 200 px preserves the current position for the chase;
+non-live expansion retains the bottom-relative tail correction. Regressions:
+`tests/test_pinned_restore_stale_bottom_gap.py::test_large_live_append_preserves_position_instead_of_expansion_snap` and
+`test_nonlive_expansion_keeps_tail_relative_correction`.
+
+### Pinned idle-render late layout
+
+After a pinned, no-active-stream rebuild, `_scrollAfterMessageRender` arms the
+existing `_settleMessageScrollToBottom(false,false)` observer for both the
+near-tail snap and mid-glide restore. The settle's `chase:true` move preserves an
+active glide, while later image/deferred-row growth continues to follow without
+a hard snap. Regression:
+`tests/test_wipe_rows0_streaming_unpinned_restore.py::test_pinned_idle_render_arms_late_layout_settle_without_losing_chase`.
+
+### Android viewport anchor ownership
+
+`_isTouchLikeMessageViewport` probes the resting stylesheet `overflow-anchor`
+value when a realign has temporarily written inline `none`, then restores that
+inline value synchronously. A CSS-declared `none` therefore disables the native
+hold assumption on Android/coarse pointers, while an inline `none` over a resting
+`auto` still counts as touch-like. Regression:
+`tests/test_issue5637_stale_anchor_guard.py::test_predicate_false_on_android_css_none_even_with_inline_clobber`.
+
+### Creep accumulator ownership
+
+The live-stream creep reconciles `__smoothFollowPos` with an externally restored
+`scrollTop` when drift exceeds browser rounding (`0.5 px`), preventing a stale
+accumulator from undoing the restore. Smaller rounding-only differences preserve
+the fractional accumulator. Regression:
+`tests/test_streaming_vibration_clamp_recovery.py::test_creep_reconciles_external_restore_and_preserves_rounding_fraction`.
+
+### Direction watchdog expiry and ownership
+
+`_watchScrollDirection` uses the reader direction only while its timestamp is
+inside `READER_DIRECTION_WINDOW_MS`; expired direction produces no warnings.
+Session switches clear `_readerScrollDir`, `_readerScrollDirMs`, and
+`_watchLastTop`, preventing cross-chat comparisons. Regression:
+`tests/test_reader_direction_gate.py::test_watchdog_expires_direction_and_resets_on_session_switch`.
+
+### Manual-intent chase retry
+
+When wheel, touch, or keyboard intent pauses `_smoothFollowBottom`, the chase is
+stopped and a deduplicated retry is scheduled after the intent window. The retry
+rechecks pin state, session/element ownership, still-recent intent, and
+`_autoScrollFollow`; an explicit unpin suppresses it. A tap therefore cannot
+leave a pinned reader stranded after release. Regression:
+`tests/test_reader_direction_gate.py::test_touch_intent_stops_chase_then_schedules_guarded_retry`.
+
+### Keyboard scroll ownership
+
+Keyboard transcript scrolling is admitted only when `_isTranscriptScrollTarget`
+accepts the key target in the key's direction. A nested tool/code pane that
+consumes `PageUp`, arrows, Home, or Space must not cancel settle, stamp keyboard
+or tail intent, capture re-pin authority, or unpin the transcript. Direction-aware
+boundary chaining still allows a key that actually reaches the transcript to
+retain its normal intent and unpin behavior. Regression:
+`tests/test_issue4856_android_scroll_regression.py::test_nested_tool_key_up_does_not_unpin_transcript`.
+
 ### Smooth Chase (rAF loop)
 
 ```
-omega = 2              — velocity constant
-maxAccel = 200         — inertia cap (prevents instant snap on big dumps)
-Each frame:
-  vel += (target - current) * omega
-  vel = clamp(vel, -maxAccel, maxAccel)
-  scrollTop += vel
-Converges when |diff| <= 1 and |vel| < 1
+dt = (ts - lastTs) / 1000; if non-finite or <= 0, use 1/60; cap dt at 0.1
+diff = target - current
+targetVel = diff * GLIDE_OMEGA
+accel = (targetVel - velocity) * GLIDE_OMEGA
+accel = clamp(accel, -accelCap, accelCap)       // gap-dependent cap
+jerk = (accel - previousAccel) * GLIDE_OMEGA
+jerk = clamp(jerk, -jerkCap, jerkCap)           // jerkCap = accelCap/GLIDE_ACCEL_RAMP
+accel += jerk * dt
+velocity += accel * dt
+velocity = clamp(velocity, -GLIDE_MAX_VEL, GLIDE_MAX_VEL)
+if diff >= 0: velocity = min(velocity, max(0, diff) / dt)
+else:          velocity = max(velocity, diff / dt)
+scrollTop = current + velocity * dt
 ```
+The small-gap live-stream creep path uses its constant velocity instead; fixed-target
+glides may move upward, while the live-tail chase never pulls backward.
+Converges when the target/diff and velocity stability checks pass.
+
+### Off-screen paragraph/toolcall blank-redraw regressions
+
+Every actual viewport write in `_smoothFollowBottom` must refresh the shared
+programmatic-scroll ownership timestamp. The real scroll listener is then driven
+after each chase frame while three toolcall growth events arrive close together;
+a chase event must not schedule a virtualized transcript rebuild after the initial
+150 ms latch window. Regression:
+`tests/test_latch_bypass_reader_intent.py::test_offscreen_paragraph_toolcall_burst_does_not_schedule_virtualized_redraw`.
+
+The compact live-scene renderer has a separate blank-shell boundary: during an
+empty tool gap it keeps previous scene rows and the turn's temporary footprint;
+when real rows arrive, any shrink is transferred into an `aria-hidden`
+off-screen sibling reserve immediately before the live turn. The reserve plus
+the current turn floor preserves the old total footprint, preventing the browser
+from clamping `scrollTop` upward while the normal downward chase can continue
+as real rows grow. When a newly created live turn follows a prior turn removal,
+a tail-floor spacer can sit between that reserve and the turn; the local lookup
+skips those spacers only for the new turn so the orphan reserve is included in
+the footprint and transferred into the new content. Existing-turn renders keep
+the immediate-sibling behavior. Regression:
+`tests/test_live_anchor_blank_shell_hold.py::test_shorter_rows_transfer_shrink_to_offscreen_reserve` and
+`tests/browser_offscreen_toolcall_jump.py` (three cumulative bursts plus a
+20-row expanded handoff: latest row fully visible, reserve reaches zero, content
+bottom stays anchored, and no upward jump). A second painted regression,
+`tests/browser_short_paragraph_reserve.py`, covers the spacer-separated orphan
+reserve and verifies that the next short paragraph is fully visible promptly. These are behavioral regressions, not
+visual closure; Joe's live observation remains required.
+
+### Snapshot restore during live turns
+
+In `_restorePinnedMessageScrollSnapshot`'s mid-stream GREW branch, never replay
+an older `snapshot.top` above the current live `scrollTop`, even when the chase
+is temporarily idle. This prevents an upward write followed by the next chase
+write from reading as a damped bounce after a tool/search status settles. If the
+live position is behind the snapshot, the existing downward correction remains
+available. Regression:
+`tests/test_reader_direction_gate.py::test_live_stream_idle_chase_does_not_replay_stale_snapshot_top`.
+
+Post-layout recovery is scheduled only when the rebuild actually displaced the
+viewport: the live top clamped below the pre-rebuild top, or the pre-rebuild top
+is above the effective tail. Ordinary GREW growth leaves the current position to
+the active chase instead of scheduling a second full-gap snap. Both recovery
+callers use this displacement guard. Regression:
+`tests/test_reader_direction_gate.py::test_restore_schedules_layout_recovery_only_for_displacement`.
 
 ### Done-Event Scroll
 

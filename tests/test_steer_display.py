@@ -8,269 +8,165 @@ These tests detect the issues we've been fixing:
 - Steer disappearing
 - Adjacent steer separation
 """
+import json
 from pathlib import Path
+
+from tests._jsfn import function_body
+from tests.test_steer_add_delete import CMDS_JS, _steer_harness, _run_node
 
 
 def test_steer_dedupe_no_double_display():
-    """Steer shown optimistically + by _trySteer should not double-display.
-    
-    Bug: _showSteerIndicator was called twice for the same steer:
-    1. Optimistically in messages.js:1780 (immediate show on enter)
-    2. Again by _trySteer's success path in commands.js
-    
-    Fix: _showSteerIndicator dedupes by text (case-insensitive, trimmed).
-    If a non-permanent steer with the same text is already pending, the second
-    call returns without pushing.
-    """
-    # Simulate the dedupe logic
-    pending = []
-    
-    def show_steer(text):
-        cleaned = text.strip()
-        key = cleaned.lower()
-        # Dedupe: if a steer with the same text is already pending, don't push again
-        existing = next((s for s in pending if not s['permanent'] and s['text'].strip().lower() == key), None)
-        if existing:
-            return  # Already pending, don't add duplicate
-        pending.append({'text': cleaned, 'permanent': False})
-    
-    # First call (optimistic)
-    show_steer("Steer 1")
-    assert len(pending) == 1
-    
-    # Second call (by _trySteer success path) — should be deduped
-    show_steer("Steer 1")
-    assert len(pending) == 1  # Still 1, not 2
-    
-    # Different steer — should add
-    show_steer("Steer 2")
-    assert len(pending) == 2
+    result = _run_node(_steer_harness("""
+      _showSteerIndicator('Steer 1');
+      _showSteerIndicator('Steer 1');
+      _showSteerIndicator('Steer 2');
+    """))
+    assert [s["text"] for s in result["pending"]] == ["Steer 1", "Steer 2"], result
 
 
 def test_steer_hide_while_pending():
-    """Stream rows should be hidden while steer is pending in composer.
-    
-    Bug: Steer appeared in two places: composer (pending area) AND stream (user row).
-    The transitional element above the prompt box was the stream row rendering
-    immediately when the steer was persisted, while the steer was still pending.
-    
-    Fix: In the user-row render path, if a steer row matches a non-permanent
-    entry in _steerPending (by text head), hide the stream row (display:none).
-    Check ALL user rows, not just rows with display_kind='steer'.
+    ui_js = (Path(__file__).resolve().parent.parent / "static" / "ui.js").read_text(encoding="utf-8")
+    row_start = ui_js.index("const _isSteerRow=")
+    row_end = ui_js.index("// Hide steer rows in the stream", row_start)
+    row_predicate = ui_js[row_start:row_end]
+    pending_start = ui_js.index("const _rawC", ui_js.index("if(typeof window._steerPendingList"))
+    pending_line = ui_js.index("let isPending=", pending_start)
+    pending_end = ui_js.index("\n", pending_line) + 1
+    pending_predicate = ui_js[pending_start:pending_end]
+    pending_list = function_body(CMDS_JS, "_steerPendingList")
+    script = f"""
+    const window = {{ _steerPending: [], _steerDrainPromoted: new Set() }};
+    const S = {{ session: {{ session_id: 'sess' }}, activeStreamId: null }};
+    function _currentSessionId() {{ return 'sess'; }}
+    {pending_list}
+    window._steerPendingList=_steerPendingList;
+    {row_predicate}
+    function evaluate(m) {{
+      const pending=window._steerPendingList();
+      {pending_predicate}
+      return isPending;
+    }}
+    window._steerPending = [{{ text:'Steer 1', sessionId:'sess', permanent:false }}];
+    const steerRow = {{ role:'user', content:'Steer 1', display_kind:'steer' }};
+    const ordinaryRow = {{ role:'user', content:'Steer 1' }};
+    const results = [evaluate(steerRow), evaluate(ordinaryRow)];
+    window._steerPending[0].permanent = true;
+    results.push(evaluate(steerRow));
+    window._steerPending[0].permanent = false;
+    window._steerPending[0].text = 'Different';
+    results.push(evaluate(steerRow));
+    console.log(JSON.stringify(results));
     """
-    pending = [{'text': 'Steer 1', 'permanent': False}]
-    
-    def should_hide_stream_row(row_text, row_display_kind=None, row_content=None):
-        """Simulate the hide-while-pending logic from ui.js"""
-        content_text = row_text.strip()
-        content_head = content_text[:60].lower()
-        is_pending = any(
-            not s['permanent'] and s['text'].strip().lower()[:60] == content_head
-            for s in pending
-        )
-        return is_pending
-    
-    # Steer row matching pending steer — should hide
-    assert should_hide_stream_row("Steer 1") is True
-    
-    # Steer row with exact same text — should hide
-    assert should_hide_stream_row("Steer 1") is True
-    
-    # Steer row NOT matching pending steer — should not hide
-    assert should_hide_stream_row("Steer 2") is False
-    
-    # Regular user row — should not hide
-    assert should_hide_stream_row("Write a 400 word paragraph about RAM") is False
+    assert _run_node(script) == [True, False, False, False]
 
 
 def test_oob_marker_stripping():
-    """OOB markers should be stripped from user row display.
-    
-    Bug: The raw [OUT-OF-BAND USER MESSAGE ...] wrapper was leaking into the
-    stream display. Both header and footer needed stripping.
-    
-    Fix: _stripOobMarker strips:
-    - Header: [OUT-OF-BAND USER MESSAGE ...]
-    - Footer: [/OUT-OF-BAND USER MESSAGE]
-    - Steer markers: {STEER_MARKER...}
+    ui_js = (Path(__file__).resolve().parent.parent / "static" / "ui.js").read_text(encoding="utf-8")
+    start = ui_js.index("const _stripOobMarker=")
+    end = ui_js.index("const displayContent=", start)
+    strip_fn = ui_js[start:end]
+    inputs = [
+        "[OUT-OF-BAND USER MESSAGE — a direct message from the user] Steer 1 [/OUT-OF-BAND USER MESSAGE]",
+        "[OUT-OF-BAND USER MESSAGE — a direct message from the user]\nSteer 1\nSteer 2\n[/OUT-OF-BAND USER MESSAGE]",
+        "{STEER_MARKER_OPEN} Steer 1 {STEER_MARKER_CLOSE}",
+        "[OUT-OF-BAND USER MESSAGE — malformed] Steer 1",
+        "plain",
+    ]
+    script = f"""
+    const isUser = true;
+    {strip_fn}
+    const inputs = {json.dumps(inputs)};
+    console.log(JSON.stringify(inputs.map(value => _stripOobMarker(value))));
     """
-    def strip_oob_marker(txt):
-        t = txt
-        # Strip [OUT-OF-BAND USER MESSAGE ...] header
-        import re
-        t = re.sub(r'^\[OUT-OF-BAND USER MESSAGE[^\]]*\]\s*', '', t)
-        # Strip [/OUT-OF-BAND USER MESSAGE] footer
-        t = re.sub(r'\s*\[/OUT-OF-BAND USER MESSAGE\]\s*$', '', t)
-        # Strip {STEER_MARKER...} wrappers
-        t = re.sub(r'^\{STEER_MARKER[_A-Z]*\}\s*', '', t)
-        t = re.sub(r'\s*\{STEER_MARKER[_A-Z]*\}$', '', t)
-        return t
-    
-    # Header only
-    raw = "[OUT-OF-BAND USER MESSAGE — a direct message from the user] Steer 1"
-    clean = strip_oob_marker(raw)
-    assert clean == "Steer 1"
-    assert "[OUT-OF-BAND" not in clean
-    
-    # Header + footer
-    raw = "[OUT-OF-BAND USER MESSAGE — a direct message from the user] Steer 1 [/OUT-OF-BAND USER MESSAGE]"
-    clean = strip_oob_marker(raw)
-    assert clean == "Steer 1"
-    assert "[/OUT-OF-BAND" not in clean
-    
-    # Steer markers
-    raw = "{STEER_MARKER_OPEN} Steer 1 {STEER_MARKER_CLOSE}"
-    clean = strip_oob_marker(raw)
-    assert clean == "Steer 1"
-    assert "{STEER_MARKER" not in clean
-    
-    # Multi-line steer with header
-    raw = "[OUT-OF-BAND USER MESSAGE — a direct message from the user]\nSteer 1\nSteer 2\n[/OUT-OF-BAND USER MESSAGE]"
-    clean = strip_oob_marker(raw)
-    assert "Steer 1" in clean
-    assert "Steer 2" in clean
-    assert "[OUT-OF-BAND" not in clean
-    assert "[/OUT-OF-BAND" not in clean
+    assert _run_node(script) == [
+        "Steer 1",
+        "Steer 1\nSteer 2",
+        "Steer 1",
+        inputs[3],
+        "plain",
+    ]
 
 
 def test_adjacent_steers_stay_separate():
-    """Adjacent steers remain separate rows until relatedness classification exists."""
-    rows = [
-        {'text': 'Steer 1', 'is_steer': True},
-        {'text': 'Steer 2', 'is_steer': True},
-        {'text': 'Steer 3', 'is_steer': True},
-    ]
-    assert [row['text'] for row in rows] == ['Steer 1', 'Steer 2', 'Steer 3']
-    assert all(not row.get('hidden_prev', False) for row in rows)
+    result = _run_node(_steer_harness("""
+      _showSteerIndicator('Steer 1');
+      _showSteerIndicator('Steer 2');
+    """))
+    assert [s["text"] for s in result["pending"]] == ["Steer 1", "Steer 2"], result
+    ui_js = (Path(__file__).resolve().parent.parent / "static" / "ui.js").read_text(encoding="utf-8")
+    assert "let steerCombineText=String(displayContent).trim();" in ui_js
+    assert "let steerGroupFirstRawIdx=rawIdx;" in ui_js
 
 
 def test_done_event_scroll_snapshot():
-    """Done-event scroll should capture snapshot AFTER worklog collapse.
-    
-    Bug: Capturing snapshot BEFORE worklog collapse, then restoring it after
-    the DOM shrinks. Result: 575px jump-back to the previous user prompt.
-    
-    Fix: Capture snapshot AFTER the worklog collapse. When DOM shrinks,
-    preserve the fraction of content height. When DOM grows, preserve the
-    bottom-relative gap.
-    """
-    def restore_scroll(pre_sh, pre_top, pre_ch, post_sh, post_ch):
-        """Simulate the scroll restore logic from messages.js"""
-        if post_sh < pre_sh:
-            # DOM shrank — preserve fraction of content height
-            fraction = (pre_top + pre_ch) / pre_sh
-            new_top = fraction * post_sh - post_ch
-            return max(0, new_top)
-        else:
-            # DOM grew — preserve bottom-relative gap
-            pre_bottom = pre_sh - pre_top - pre_ch
-            max_top = post_sh - post_ch
-            return max(0, max_top - pre_bottom)
-    
-    # DOM shrank (worklog collapse): 4592 → 4017
-    pre_sh, pre_top, pre_ch = 4592, 4401, 191
-    post_sh, post_ch = 4017, 191
-    new_top = restore_scroll(pre_sh, pre_top, pre_ch, post_sh, post_ch)
-    
-    # Without the fix: restore pre_top=4401, clamped to maxTop=4017-191=3826
-    # Result: jump from 4401 to 3826 = -575px
-    # With the fix: preserve fraction (4401+191)/4592 = 1.0, new_top = 1.0*4017-191 = 3826
-    # Actually the fraction is (4401+191)/4592 = 1.0, so new_top = 4017-191 = 3826
-    # The jump is still -575px, but the reader's position relative to content is preserved
-    
-    # Better test: reader was at 80% of content
-    pre_sh, pre_top, pre_ch = 4592, 3673, 191  # 80% down
-    post_sh, post_ch = 4017, 191
-    new_top = restore_scroll(pre_sh, pre_top, pre_ch, post_sh, post_ch)
-    fraction = (3673 + 191) / 4592  # 0.84
-    expected = fraction * 4017 - 191  # 3181
-    assert abs(new_top - expected) < 1
-    
-    # DOM grew (render window expand): 1000 → 2000
-    pre_sh, pre_top, pre_ch = 1000, 800, 100  # bottom gap = 100
-    post_sh, post_ch = 2000, 100
-    new_top = restore_scroll(pre_sh, pre_top, pre_ch, post_sh, post_ch)
-    # Preserve bottom gap: maxTop = 2000-100 = 1900, new_top = 1900 - 100 = 1800
-    assert new_top == 1800
+    ui_js = (Path(__file__).resolve().parent.parent / "static" / "ui.js").read_text(encoding="utf-8")
+    restore = function_body(ui_js, "_restorePinnedMessageScrollSnapshot")
+
+    def run(*, current_top, snapshot_top, height, snapshot_height):
+        return _run_node(f"""
+        const el = {{ scrollHeight:{height}, clientHeight:100, scrollTop:{current_top}, isConnected:true }};
+        function $(id) {{ return el; }}
+        let _messageUserUnpinned = false;
+        let _scrollPinned = true;
+        let _nearBottomCount = 0;
+        let _lastScrollTop = null;
+        let _lastMessageClientHeight = null;
+        let _readerScrollDir = 0;
+        let _readerScrollDirMs = 0;
+        let _smoothFollowRAF = 1;
+        let recoveryCalls = 0;
+        const READER_DIRECTION_WINDOW_MS=200, READER_DIRECTION_MS=200;
+        const READER_DIRECTION_DIRECTION_MS=200, MAX_ACCELERATION=200;
+        const MAX_VELOCITY=200, VELOCITY_EPSILON=0.001, CHASE_EPSILON_PX=1;
+        global.performance = {{ now: () => 0 }};
+        function _smoothFollowBottom() {{}}
+        function _reapplyBottomRelativeScrollAfterLayout() {{ recoveryCalls++; }}
+        {restore}
+        const snap = {{ pinned:true, userUnpinned:false, top:{snapshot_top}, bottom:200, scrollHeight:{snapshot_height} }};
+        _restorePinnedMessageScrollSnapshot(snap);
+        console.log(JSON.stringify({{ top:el.scrollTop, recoveryCalls }}));
+        """)
+
+    grown = run(current_top=900, snapshot_top=800, height=2000, snapshot_height=1000)
+    collapsed = run(current_top=0, snapshot_top=800, height=500, snapshot_height=1000)
+    assert grown == {"top": 1700, "recoveryCalls": 0}, grown
+    assert collapsed["recoveryCalls"] == 1, collapsed
 
 
 def test_steer_never_vanishes():
-    """Steer should stay in composer until confirmed rendered in stream.
-    
-    Bug: Promoting a steer from the composer to the stream without confirming
-    it's actually rendered in S.messages. Result: steer disappears.
-    
-    Fix: _steerIsRendered(s) checks if the steer text matches a user row in
-    S.messages (by 60-char head match). Only promote if rendered. Otherwise,
-    steer stays in the composer.
-    """
-    def steer_is_rendered(steer_text, s_messages):
-        """Simulate the _steerIsRendered logic from commands.js"""
-        content_head = steer_text.strip().lower()[:60]
-        return any(
-            m['role'] == 'user' and 
-            str(m.get('content', '')).strip().lower()[:60] == content_head
-            for m in s_messages
-        )
-    
-    s_messages = [
-        {'role': 'user', 'content': 'Steer 1'},
-        {'role': 'assistant', 'content': 'Response to steer 1'},
-    ]
-    
-    # Steer rendered — should promote
-    assert steer_is_rendered("Steer 1", s_messages) is True
-    
-    # Steer NOT rendered — should stay in composer
-    assert steer_is_rendered("Steer 2", s_messages) is False
-    
-    # Partial match (60-char head) — exact match required
-    s_messages_long = [
-        {'role': 'user', 'content': 'Steer 1 with a very long text that goes beyond 60 characters to test the head match'},
-    ]
-    # The head of the message is first 60 chars (lowercase): "steer 1 with a very long text that goes beyond 60 characters"
-    # Use the exact same 60-char prefix as the steer text:
-    steer_prefix = "Steer 1 with a very long text that goes beyond 60 characters"  # exactly 60 chars
-    assert len(steer_prefix) == 60
-    assert steer_is_rendered(steer_prefix, s_messages_long) is True
+    result = _run_node(_steer_harness("""
+      S.messages = [
+        { role:'user', content:'Steer 1' },
+        { role:'assistant', content:'Response to steer 1' }
+      ];
+      const steer = _steerIsRendered({ text:'Steer 1' });
+      const missing = _steerIsRendered({ text:'Steer 2' });
+      S.messages = [{ role:'user', content:[{ text:'Steer 1' }, { text:' extra' }] }];
+      const parts = _steerIsRendered({ text:'Steer 1' });
+      _result = { steer, missing, parts };
+    """))
+    assert result["result"] == {"steer": True, "missing": False, "parts": True}, result
 
 
 def test_immediate_show_before_network():
-    """Steer should show in composer immediately, not wait for network request.
-    
-    Bug: await _trySteer(text) blocked until /api/chat/steer returned,
-    then _showSteerIndicator was called. User saw nothing until the fetch completed.
-    
-    Fix: _showSteerIndicator(text) is called immediately (optimistic), then
-    _trySteer(text) runs in the background. The steer appears in the composer
-    instantly when enter is pressed.
+    cmd_steer = function_body(CMDS_JS, "cmdSteer")
+    ops = f"""
+    let observedPending = null;
+    function _steerIndicatorText(text) {{ return text; }}
+    async function _trySteer(text) {{
+      observedPending = window._steerPending.length;
+      return {{ accepted:true }};
+    }}
+    {cmd_steer}
+    S.busy = true;
+    S.activeStreamId = 'stream-1';
+    S.pendingFiles = [];
+    cmdSteer('Steer 1');
+    _result = {{ observedPending }};
     """
-    pending = []
-    
-    def show_steer(text):
-        """Simulate _showSteerIndicator with dedupe"""
-        cleaned = text.strip()
-        key = cleaned.lower()
-        # Dedupe: if a steer with the same text is already pending, don't push again
-        existing = next((s for s in pending if not s['permanent'] and s['text'].strip().lower() == key), None)
-        if existing:
-            return  # Already pending, don't add duplicate
-        pending.append({'text': cleaned, 'permanent': False})
-    
-    def try_steer(text):
-        """Simulate async network request"""
-        # In real code, this would be async. We simulate immediate success.
-        show_steer(text)  # _trySteer calls _showSteerIndicator on success
-        return {'accepted': True}
-    
-    # Simulate the send() flow
-    text = "Steer 1"
-    show_steer(text)  # Immediate show
-    assert len(pending) == 1  # Steer is in composer immediately
-    
-    try_steer(text)  # Background delivery
-    # Dedupe prevents doubling
-    assert len(pending) == 1  # Still 1, not 2
+    result = _run_node(_steer_harness(ops))
+    assert result["result"]["observedPending"] == 1, result
+    assert len(result["pending"]) == 1, result
 
 
 def test_committed_steer_row_yellow_marker_wired():
@@ -644,8 +540,10 @@ def test_pending_removal_gated_on_drain_promotion():
     cmds = (root / "static" / "commands.js").read_text(encoding="utf-8")
     msgs = (root / "static" / "messages.js").read_text(encoding="utf-8")
     # commands.js gate.
-    assert "window._steerDrainPromoted && window._steerDrainPromoted.has(_k)" in cmds, \
-        "pending removal must require the drain-promoted flag"
+    assert "_drainPromoted(s)" in cmds, \
+        "pending removal must require a session-compatible drain-promoted flag"
+    assert "window._steerDrainPromoted" in cmds, \
+        "promotion must remain gated on drain confirmation"
     # messages.js drain handler sets the flag before _reappendSteerIndicator().
     flag_idx = msgs.index("window._steerDrainPromoted.add")
     reappend_idx = msgs.index("if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();", flag_idx)
@@ -865,8 +763,8 @@ def test_settle_gap_restore_and_drain_promotion_and_immediate_steer_line():
     cmds = (Path(__file__).resolve().parent.parent / "static" / "commands.js").read_text(encoding="utf-8")
     assert "el.scrollTop=(snapshot&&snapshot.pinned===true)?maxTop:Math.max(0,Math.min(Number(snapshot.top)||0,maxTop));" in ui, \
         "pinned fallback must snap to maxTop, not snapshot.top"
-    assert "else if(effMaxTop-preBottom>prevTop+200){" in ui, \
-        "GREW branch must use the bottom-relative gap on window expansion"
+    assert "else if(!streamingActive && effMaxTop-preBottom>prevTop+200){" in ui, \
+        "only non-live render-window expansion may use the bottom-relative gap; live appends preserve the chase"
     assert "if(el.scrollTop < target-200){" in ui, \
         "reapply must only fire when stranded below the gap (never snap a mid-glide reader back up)"
     assert "const _maxTop=(_floor>0 && _rawMaxTop<_floor-(typeof GLIDE_FLOOR_RESET_PX!=='undefined'?GLIDE_FLOOR_RESET_PX:60))?_rawMaxTop:Math.max(_rawMaxTop,_floor);" in msgs, \
@@ -889,8 +787,8 @@ def test_settle_gap_restore_and_drain_promotion_and_immediate_steer_line():
         "both pinned branches must snap to maxTop when near the tail (no gap up-write)"
     assert ui.count("(preBottom<=120)?effMaxTop")==2, \
         "shrink/expansion branches snap to effMaxTop; GREW preserves the chase position"
-    assert "const restoreTop=chaseActive?el.scrollTop:prevTop;" in ui, \
-        "active chase must preserve the live position; non-active mid-stream restores prevTop"
+    assert "const restoreTop=chaseActive?el.scrollTop:Math.max(prevTop,el.scrollTop);" in ui, \
+        "active chase preserves the live position; non-active restore never replays an older top"
     assert "el.scrollTop=Math.min(restoreTop,effMaxTop);" in ui, \
         "GREW branch must clamp the selected restore position to effMaxTop"
     assert "_messageRenderWindowSize=Math.max(typeof _currentMessageRenderWindowSize==='function'?_currentMessageRenderWindowSize():50, _messageRenderableMessageCount());" not in msgs, \
@@ -919,7 +817,7 @@ def test_settle_gap_restore_and_drain_promotion_and_immediate_steer_line():
         "restore must re-run _reappendSteerIndicator after landing boxes"
     assert "function _steerInlineBoxPresent(s){" in cmds, \
         "promotion must accept the DOM inline box, not only S.messages"
-    assert "(_steerIsRendered(s)||_steerInlineBoxPresent(s))" in cmds, \
+    assert "(_rendered||_steerInlineBoxPresent(s))" in cmds, \
         "promotion gate must be rendered OR inline-box present"
     assert "data-steer-inline" in cmds, \
         "inline-box check must query the drain box marker"
@@ -972,7 +870,7 @@ def test_done_promotes_before_settle_render_and_heartbeat_is_dom_line():
     # renderMessages, or the isPending guard hides every steer row at settle
     # and the inline boxes are wiped without a restore.
     done = msgs[msgs.index("source.addEventListener('done'"):]
-    promo = done.index("if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator(); }catch(_){} }")
+    promo = done.index("if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator({settled:true}); }catch(_){} }")
     first_render = done.index("syncTopbar();renderMessages({preserveScroll:true});")
     assert promo < first_render, "done must promote steers before the settle render"
     # Heartbeat must be a buffered DOM line, not assistantText (the rebuild
@@ -988,7 +886,7 @@ def test_midstream_promo_no_rebuild_and_prompt_row_shape():
     msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
     # Bug 1: mid-stream promotion must NOT rebuild the transcript (the wipe
     # destroys the live turn and clamps scrollTop to top — the bounce).
-    reapp = cmds[cmds.index("function _reappendSteerIndicator()"):]
+    reapp = cmds[cmds.index("function _reappendSteerIndicator"):]
     assert "const _streaming=(typeof S!=='undefined'&&S&&(S.busy||S.activeStreamId))" in reapp, \
         "mid-stream promotions must skip the renderMessages rebuild"
     assert "promoted && !window._steerPromoRerenderPending && !_streaming" in reapp
@@ -1073,3 +971,15 @@ def test_processing_prompt_heartbeat_wiring():
         "done handler must stop the per-steer timer"
     assert "_stopSteerProcessing();" in msgs[err_idx:err_idx + 300], \
         "error handler must stop the per-steer timer"
+
+
+def test_permanent_steer_body_wraps_unbroken_text():
+    css = (Path(__file__).resolve().parent.parent / "static" / "style.css").read_text(encoding="utf-8")
+    match = __import__("re").search(
+        r"\.steer-permanent-box \.steer-body\{([^}]*)\}", css
+    )
+    assert match, "missing permanent steer body rule"
+    declarations = match.group(1)
+    assert "white-space:normal" in declarations
+    assert "overflow-wrap:anywhere" in declarations, declarations
+    assert "min-width:0" in declarations

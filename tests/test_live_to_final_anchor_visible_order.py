@@ -1,7 +1,7 @@
 """Visible-order contract for the first anchor-backed Compact Worklog handoff."""
 
 import json
-import shutil
+from tests._jsfn import node_config
 import subprocess
 from pathlib import Path
 
@@ -15,7 +15,7 @@ SESSIONS_JS = (ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
 ROUTES_PY = (ROOT / "api" / "routes.py").read_text(encoding="utf-8")
 STYLE_CSS = (ROOT / "static" / "style.css").read_text(encoding="utf-8")
 I18N_JS = (ROOT / "static" / "i18n.js").read_text(encoding="utf-8")
-NODE = shutil.which("node")
+NODE = node_config()[0]
 
 
 from tests._jsfn import function_body as _function_body
@@ -413,7 +413,7 @@ def test_live_processed_anchor_starts_before_chat_start_returns_stream_id():
     send = _function_body(MESSAGES_JS, "send")
 
     optimistic_idx = send.index("S.messages.push(userMsg);")
-    started_idx = send.index("if(S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;", optimistic_idx)
+    started_idx = send.index("if(_stillOnScreen&&S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;", optimistic_idx)
     ensure_idx = send.index("if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();", optimistic_idx)
     fallback_idx = send.index("else appendThinking('',{pending:true});", ensure_idx)
     chat_start_idx = send.index("const startData=await api('/api/chat/start'")
@@ -647,7 +647,9 @@ def test_scene_renderer_allows_prose_tool_prose_tool_interleaving():
     render = _function_body(UI_JS, "_renderAnchorSceneRowsIntoWorklog")
 
     assert "currentTools=null;" in render
-    assert render.index("if(row.role==='tool')") < render.index("}else{")
+    tool_idx = render.index("if(row.role==='tool')")
+    non_tool_idx = render.index("}else{\n      flushTools();", tool_idx)
+    assert tool_idx < non_tool_idx
     assert render.index("currentTools=null;") < render.index("children.push(node);")
 
 
@@ -790,7 +792,7 @@ def test_stream_end_restore_attaches_projected_anchor_scene_before_render():
     carry_idx = restore.index("const _stagedMessages=_carryForwardEphemeralTurnFields(_currentMessages, _nextMsgs3018);")
     filter_idx = restore.index("S.messages=_filterRecoveryControlMessages(_resolvedMessages || []);")
     attach_idx = restore.index("_attachProjectedAnchorSceneToLastAssistant(S.messages);")
-    render_idx = restore.index("syncTopbar();renderMessages({preserveScroll:true})")
+    render_idx = restore.index("renderMessages({preserveScroll:true});")
     offset_idx = restore.index("_oldestIdx=session._messages_offset||0")
     assert offset_idx < carry_idx < filter_idx < attach_idx < render_idx
     assert "_stagedMatchesCurrentSuffix" in restore
@@ -1743,7 +1745,7 @@ def test_done_follow_scroll_uses_pre_settle_follow_state():
 
     capture_idx = done.index("const shouldFollowOnDone=")
     render_idx = done.index("syncTopbar();renderMessages({preserveScroll:true});")
-    follow_idx = done.index("if(shouldFollowOnDone){")
+    follow_idx = done.index("if((_doneLiveScrollSnapshot&&_doneLiveScrollSnapshot.pinned)||shouldFollowOnDone)")
     assert capture_idx < render_idx < follow_idx
     after_render = done[render_idx:follow_idx]
     assert "_isMessagePaneNearBottom(250)" not in after_render
@@ -1788,3 +1790,27 @@ def test_runtime_journal_anchor_scene_seeds_live_registry_before_new_events():
     assert "applyAssistantTurnAnchorSourceEvent" in hydrate
     assert "_sourceEventTypeForSnapshotAnchorRow" in hydrate
     assert "_hydrateAnchorRegistryFromActivityScene(INFLIGHT[activeSid]&&INFLIGHT[activeSid].anchorActivityScene);" in MESSAGES_JS
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_live_anchor_height_guard_releases_in_first_frame():
+    fn = _function_body(UI_JS, "_restoreLiveAnchorScrollSnapshotAfterRebuild")
+    script = f"""
+    let callbacks = [];
+    let released = 0;
+    let restored = 0;
+    function requestAnimationFrame(cb) {{ callbacks.push(cb); }}
+    const snapshot = {{ pinned:true }};
+    const guard = {{ release:() => {{ released++; }} }};
+    function _restoreMessageScrollSnapshotSameFrame() {{ restored++; }}
+    let _messageUserUnpinned = false;
+    {fn}
+    _restoreLiveAnchorScrollSnapshotAfterRebuild(snapshot, guard);
+    const first = callbacks.shift();
+    first();
+    const afterFirst = {{ callbacks:callbacks.length, released, restored }};
+    while(callbacks.length) {{ callbacks.shift()(); }}
+    console.log(JSON.stringify({{ afterFirst, released, restored }}));
+    """
+    result = _run_node_script(script)
+    assert result["afterFirst"] == {"callbacks": 0, "released": 1, "restored": 1}, result

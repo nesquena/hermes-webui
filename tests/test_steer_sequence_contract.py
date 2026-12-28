@@ -1,8 +1,9 @@
 """Regression tests for the accepted/drained/leftover steer sequence contract."""
 import json
 import re
-import shutil
+from tests._jsfn import node_config
 import subprocess
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,7 +14,7 @@ from tests import test_steer_worker_boundaries as boundaries
 
 worker_scene = boundaries.worker_scene
 REPO_ROOT = Path(__file__).resolve().parent.parent
-NODE = shutil.which("node")
+NODE = node_config()[0]
 
 
 def test_acceptance_is_not_a_drain_promotion():
@@ -55,6 +56,32 @@ def test_activation_is_required_for_stream_promotion():
         ("steer_delivered", "drain")
     ]
     assert events[0][1]["text"] == "guidance"
+
+
+def test_real_agent_row_append_emits_webui_activation():
+    """The installed agent, not a test callback, drives WebUI promotion."""
+    run_agent = pytest.importorskip("run_agent")
+    from agent.agent_runtime_helpers import apply_pending_steer_to_tool_results
+
+    agent = object.__new__(run_agent.AIAgent)
+    agent._pending_steer = None
+    agent._pending_steer_lock = threading.Lock()
+    agent._pending_steer_parts = []
+    agent.steer("applied guidance")
+    events = []
+    streaming._install_webui_steer_hooks(
+        agent, lambda event, data: events.append((event, data)), "integration-session"
+    )
+    messages = [{"role": "tool", "content": "tool output", "tool_call_id": "1"}]
+
+    apply_pending_steer_to_tool_results(agent, messages, num_tool_msgs=1)
+
+    assert messages[-1]["role"] == "user"
+    assert [(event, data["phase"]) for event, data in events] == [
+        ("steer_delivered", "drain")
+    ]
+    assert events[0][1]["text"] == "applied guidance"
+    assert agent._pending_steer is None
 
 
 def test_completion_returns_never_drained_steer_as_leftover(worker_scene):
@@ -159,6 +186,54 @@ process.stdout.write(JSON.stringify({
     assert result.returncode == 0, result.stderr
     output = json.loads(result.stdout)
     assert output == {"leftover": True, "delivered": False, "retired": 0, "remaining": 0}, output
+
+
+def test_repeated_prompt_keeps_previous_steer_in_its_original_turn():
+    from copy import deepcopy
+
+    previous_display = [
+        {"role": "user", "content": "Continue", "id": "old-prompt"},
+        {"role": "assistant", "content": "old response", "id": "old-response"},
+        {"role": "user", "content": "use python", "display_kind": "steer", "id": "old-steer", "timestamp": 3},
+    ]
+    previous_context = deepcopy(previous_display)
+    result_messages = deepcopy(previous_context) + [
+        {"role": "user", "content": "Continue", "id": "new-prompt"},
+        {"role": "assistant", "content": "new response", "id": "new-response"},
+    ]
+
+    merged = streaming._merge_display_messages_after_agent_result(
+        previous_display,
+        previous_context,
+        result_messages,
+        "Continue",
+        deleted_steers=[],
+        steer_ids=[],
+        session_id="session",
+    )
+
+    assert [m.get("id") for m in merged] == [
+        "old-prompt", "old-response", "old-steer", "new-prompt", "new-response"
+    ], [m.get("id") for m in merged]
+
+
+def test_settlement_merge_callers_forward_steer_metadata():
+    import ast
+
+    for relative in ("api/routes.py", "api/gateway_chat.py"):
+        source = (REPO_ROOT / relative).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_merge_display_messages_after_agent_result"
+        ]
+        assert calls, relative
+        keywords = {kw.arg for kw in calls[0].keywords}
+        assert {"deleted_steers", "steer_ids", "session_id"} <= keywords, (
+            relative, keywords
+        )
 
 
 def test_done_does_not_blanket_promote_restored_leftovers():

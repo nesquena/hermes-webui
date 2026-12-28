@@ -73,6 +73,32 @@ _INSPECT = r"""
 """
 
 
+def test_delivered_row_renders_without_local_pending_entry(steer_page):
+    page = steer_page
+    setup = _SETUP.replace(
+        "window._steerPending=[{text:'STEER TEXT',sessionId:'probe'}];",
+        "window._steerPending=[];",
+    )
+    page.evaluate(setup)
+    # Simulate a reload/other-tab handoff where no live inline box can own the row.
+    page.evaluate("""() => {
+      const blocks=document.querySelector('#liveAssistantTurn .assistant-turn-blocks');
+      if(blocks) blocks.remove();
+    }""")
+    _emit(page, "steer_delivered", {
+        "text": "STEER TEXT", "session_id": "probe", "stream_id": "stream-probe", "phase": "drain",
+    })
+    page.wait_for_timeout(300)
+    state = page.evaluate("""() => ({
+      messages:S.messages.map(m=>({role:m.role,content:m.content,kind:m.display_kind||''})),
+      visible:Array.from(document.querySelectorAll('.steer-row-badge'))
+        .map(b=>b.closest('.msg-row')).filter(row=>row&&row.getClientRects().length&&getComputedStyle(row).display!=='none')
+        .map(row=>row.textContent),
+    })""")
+    assert any(m["role"] == "user" and m["content"] == "STEER TEXT" for m in state["messages"]), state
+    assert any("STEER TEXT" in text for text in state["visible"]), state
+
+
 def test_live_rebuild_never_shows_saved_and_inline_steer_rows_together(steer_page):
     page = steer_page
     page.evaluate(_SETUP)

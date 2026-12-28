@@ -18,7 +18,7 @@ and PASS only with the hold.
 """
 import json
 import pathlib
-import shutil
+from tests._jsfn import node_config
 import subprocess
 import tempfile
 
@@ -28,7 +28,7 @@ from tests._jsfn import function_body as _extract_js_function
 
 ROOT = pathlib.Path(__file__).parent.parent
 UI_JS_PATH = ROOT / "static" / "ui.js"
-NODE = shutil.which("node")
+NODE = node_config()[0]
 
 pytestmark = pytest.mark.skipif(NODE is None, reason="node not on PATH")
 
@@ -171,10 +171,11 @@ console.log(JSON.stringify({
 
 _PENDING_STUBS = """
 const sceneBody={__smdParser:{pending:'d'}};
-const makeSceneNode=(body)=>({hidden:false,dataset:{},classList:{add(){}},setAttribute(){},removeAttribute(){},
+const makeSceneNode=(body,rowId='')=>({hidden:false,dataset:{anchorRowId:rowId},classList:{add(){}},setAttribute(){},removeAttribute(){},
+  getAttribute(k){return k==='data-anchor-row-id'?rowId:null;},
   querySelector(sel){return sel==='.msg-body'?body:null;}});
 const completedSceneNode=makeSceneNode({});
-const sceneProseNode=makeSceneNode(sceneBody);
+const sceneProseNode=makeSceneNode(sceneBody,'live-prose:1');
 const originalBlocksQuery=blocks.querySelectorAll;
 blocks.querySelectorAll=function(sel){
   if(sel.indexOf('data-anchor-scene-prose')>=0) return [completedSceneNode,sceneProseNode];
@@ -183,7 +184,7 @@ blocks.querySelectorAll=function(sel){
 """
 
 _PENDING_BODY = """
-rowsValue=[{role:'prose',text:'Before command',status:'running',local_id:'live-prose:1'}];
+rowsValue=[{role:'prose',text:'Before command',status:'running',local_id:'live-prose:1'},{role:'tool',text:'tool',status:'running',local_id:'tool-1'}];
 const rendered=renderLiveAnchorActivityScene('stream-1',{activity_rows:rowsValue},{sessionId:'sid-1'});
 while(callbacks.length) callbacks.shift()();
 const pendingResult={rendered,legacyHidden:!!proseBubble.hidden,sceneHidden:!!sceneProseNode.hidden,completedHidden:!!completedSceneNode.hidden,
@@ -195,12 +196,37 @@ console.log(JSON.stringify({pendingResult,releaseResult:{renderedAgain,legacyHid
   sceneHidden:!!sceneProseNode.hidden,completedHidden:!!completedSceneNode.hidden,placeholder:turn.dataset.anchorBlankPlaceholder||'',minHeight:turn.style.minHeight||''}}));
 """
 
+_NORMAL_PENDING_BODY = """
+rowsValue=[{role:'prose',text:'Before command',status:'running',local_id:'live-prose:1'}];
+const rendered=renderLiveAnchorActivityScene('stream-1',{activity_rows:rowsValue},{sessionId:'sid-1'});
+while(callbacks.length) callbacks.shift()();
+console.log(JSON.stringify({rendered,legacyHidden:!!proseBubble.hidden,sceneHidden:!!sceneProseNode.hidden,
+  completedHidden:!!completedSceneNode.hidden,placeholder:turn.dataset.anchorBlankPlaceholder||'',minHeight:turn.style.minHeight||''}));
+"""
+
+
+_SHRINK_BODY = """
+el.scrollHeight=700; el.clientHeight=200; el._top=600;
+let intrinsicHeight=100;
+Object.defineProperty(turn,'offsetHeight',{get(){return this.style.minHeight?500:intrinsicHeight;}});
+turn.style.minHeight='500px';
+turn.parentNode={insertBefore(node){this.reserve=node;}};
+document={createElement:()=>({style:{},dataset:{},setAttribute(){}}),getElementById(id){return $(id);}};
+rowsValue=[{toolName:'python3',status:'running'}];
+const rendered=renderLiveAnchorActivityScene('stream-1',{activity_rows:[{toolName:'python3'}]},{sessionId:'sid-1'});
+const during={placeholder:turn.dataset.anchorBlankPlaceholder||'',minHeight:turn.style.minHeight||''};
+while(callbacks.length) callbacks.shift()();
+console.log(JSON.stringify({rendered,during,placeholder:turn.dataset.anchorBlankPlaceholder||'',minHeight:turn.style.minHeight||'',reserveHeight:turn.parentNode.reserve?turn.parentNode.reserve.style.height:'',scrollTop:el.scrollTop}));
+"""
+
 
 def _blank_shell_harness(*, mode: str) -> str:
     js = UI_JS_PATH.read_text(encoding="utf-8")
     fn = _extract_js_function(js, "renderLiveAnchorActivityScene")
-    body = {"gap": _GAP_BODY, "fill": _FILL_BODY, "twophase": _TWOPHASE_BODY, "thinking": _THINKING_BODY, "pending": _PENDING_BODY}[mode]
-    stubs = _STUBS + (_PENDING_STUBS if mode == "pending" else "")
+    body = {"gap": _GAP_BODY, "fill": _FILL_BODY, "twophase": _TWOPHASE_BODY, "thinking": _THINKING_BODY, "pending": _PENDING_BODY, "normal_pending": _NORMAL_PENDING_BODY, "burst": _BURST_BODY, "shrink": _SHRINK_BODY}[mode]
+    stubs = _STUBS + (_PENDING_STUBS if mode in ("pending", "normal_pending") else "")
+    if mode == "burst":
+        stubs += _BURST_STUBS
     return fn + stubs + body
 
 
@@ -246,7 +272,20 @@ def test_gap_then_fill_holds_then_releases():
     }
 
 
-def test_running_prose_waits_for_parser_tail_before_folding_legacy_bubble():
+def test_running_prose_folds_without_waiting_for_normal_parser_tail():
+    """An ordinary running prose row folds while smd holds its usual last character."""
+    result = json.loads(_run_node(_blank_shell_harness(mode="normal_pending")))
+    assert result == {
+        "rendered": True,
+        "legacyHidden": True,
+        "sceneHidden": False,
+        "completedHidden": False,
+        "placeholder": "",
+        "minHeight": "",
+    }
+
+
+def test_handoff_prose_waits_for_parser_tail_before_folding_legacy_bubble():
     """A running incremental row can still have a pending parser tail. Keep the
     authoritative legacy bubble visible and hold the fold until that tail clears;
     otherwise the visible text loses its final character at the tool handoff."""
@@ -283,3 +322,87 @@ def test_thinking_row_fold_holds_footprint_during_rebuild():
         "mhDuringRebuild": "500px",
         "proseHidden": True,
     }
+
+
+_BURST_STUBS = """
+let burstSceneNodes=[oldRowA,oldRowB];
+function burstMakeNode(row,index){
+  return {removed:false,hidden:false,dataset:{},classList:{add(){}},setAttribute(){},removeAttribute(){},
+    getAttribute(k){return k==='data-anchor-scene-row'?'1':null;},
+    remove(){this.removed=true;}};
+}
+const originalBurstQuery=blocks.querySelectorAll;
+blocks.querySelectorAll=function(sel){
+  if(sel.indexOf('data-anchor-scene-row')>=0||sel.indexOf('data-anchor-scene-owner')>=0){
+    return burstSceneNodes.filter(node=>!node.removed);
+  }
+  return originalBurstQuery.call(this,sel);
+};
+_renderAnchorSceneRowsIntoWorklog=function(group,sectionRows){
+  burstSceneNodes=sectionRows.map((row,index)=>burstMakeNode(row,index));
+  worklogGroup.removed=false;
+  return true;
+};
+function burstVisibleRows(){
+  return burstSceneNodes.filter(node=>!node.removed&&!node.hidden).length+(proseBubble.hidden?0:1);
+}
+function burstSnapshot(label){
+  return {label,visible:burstVisibleRows(),sceneRows:burstSceneNodes.filter(node=>!node.removed).length,
+    proseHidden:!!proseBubble.hidden,placeholder:turn.dataset.anchorBlankPlaceholder||'',
+    minHeight:turn.style.minHeight||''};
+}
+"""
+
+
+_BURST_BODY = """
+function burstRender(rows,label){
+  rowsValue=rows;
+  const rendered=renderLiveAnchorActivityScene('stream-1',{activity_rows:rows},{sessionId:'sid-1'});
+  const during=burstSnapshot(label+'_during');
+  while(callbacks.length) callbacks.shift()();
+  const after=burstSnapshot(label+'_after');
+  return {rendered,during,after};
+}
+const paragraph=burstRender([{role:'prose',text:'off-screen paragraph',status:'running',local_id:'prose-1'}],'paragraph');
+const gap=burstRender([], 'gap');
+const tool1=burstRender([{role:'tool',text:'first',status:'running',local_id:'tool-1'}],'tool1');
+const tool2=burstRender([{role:'tool',text:'second',status:'running',local_id:'tool-2'}],'tool2');
+const tool3=burstRender([{role:'tool',text:'third',status:'running',local_id:'tool-3'}],'tool3');
+const snapshots=[paragraph,gap,tool1,tool2,tool3];
+let blankFrames=0;
+for(const phase of snapshots){
+  for(const key of ['during','after']){
+    if(phase[key].visible===0) blankFrames++;
+  }
+}
+console.log(JSON.stringify({paragraph,gap,tool1,tool2,tool3,blankFrames}));
+"""
+
+
+def test_offscreen_paragraph_toolcall_burst_never_has_zero_visible_rows():
+    """Paragraph -> empty tool gap -> three close tool rows must never expose
+    a zero-visible-row live scene, including during the rebuild itself.
+    """
+    result = json.loads(_run_node(_blank_shell_harness(mode="burst")))
+    assert result["blankFrames"] == 0, result
+    gap = result["gap"]
+    assert gap["during"]["visible"] > 0, result
+    assert gap["after"]["visible"] > 0, result
+    assert gap["during"]["placeholder"] == "1", result
+    assert gap["during"]["minHeight"] == "500px", result
+    for phase in ("tool1", "tool2", "tool3"):
+        assert result[phase]["after"]["visible"] > 0, result
+
+
+def test_shorter_rows_transfer_shrink_to_offscreen_reserve():
+    """A 500px old footprint with a 100px replacement keeps scrollTop stable
+    by moving 400px into an off-screen sibling reserve, not a visible floor."""
+    result = json.loads(_run_node(_blank_shell_harness(mode="shrink")))
+    assert result == {
+        "rendered": True,
+        "during": {"placeholder": "1", "minHeight": "500px"},
+        "placeholder": "1",
+        "minHeight": "",
+        "reserveHeight": "400px",
+        "scrollTop": 600,
+    }, result

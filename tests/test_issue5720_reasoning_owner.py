@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
+from tests._jsfn import node_config
 import subprocess
 from pathlib import Path
 
@@ -12,7 +12,7 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-NODE = shutil.which("node")
+NODE = node_config()[0]
 
 
 def _run_reasoning_scene(
@@ -94,6 +94,18 @@ def test_compact_reasoning_deltas_keep_same_live_row_owner():
     assert result["second_text"] == "Plan step"
     assert result["same_node"] is True
     assert result["live_reasoning_rows"] == 1
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_compact_reasoning_reuses_row_with_stream_attribute():
+    """Stream-scoped DOM identity must not force a thinking-row rebuild."""
+    result = _run_reasoning_scene()
+
+    assert result["no_stream_attribute_same_node"] is True
+    assert result["stream_attribute_same_node"] is True, (
+        "A stream-scoped existing row must be reused; replacing it on each "
+        "reasoning delta causes the visible vibration."
+    )
 
 
 @pytest.mark.skipif(NODE is None, reason="node not on PATH")
@@ -896,11 +908,33 @@ if(process.env.ISSUE5720_MULTI_SEGMENT_FALLBACK==='1'){
   };
 }
 
+const runProbe=(withStream)=>{
+  const probeTurn=new FakeElement('div');
+  const probeGroup=ensureActivityGroup(probeTurn,{activityKey:'live:probe'});
+  probeGroup.setAttribute('data-live-anchor-scene-owner','1');
+  const probeList=_toolWorklogListEl(probeGroup);
+  const old=global._thinkingActivityNode('Plan');
+  old.setAttribute('data-anchor-scene-row','1');
+  old.setAttribute('data-anchor-row-id','live-reasoning:stream-1:1');
+  old.setAttribute('data-anchor-local-id','live-reasoning:stream-1:1');
+  old.setAttribute('data-anchor-row-role','thinking');
+  old.setAttribute('data-anchor-source-event-type','reasoning');
+  old.setAttribute('data-live-thinking-row','1');
+  if(withStream) old.setAttribute('data-anchor-stream-id','stream-1');
+  probeList.appendChild(old);
+  const input={row_id:'live-reasoning:stream-1:1',local_id:'live-reasoning:stream-1:1',role:'thinking',source_event_type:'reasoning',text:'Plan step'};
+  _renderAnchorSceneRowsIntoWorklog(probeGroup,[input],{live:true,settled:false});
+  return probeList.children[0]===old;
+};
+const probeStreamSame=runProbe(true);
+const probeNoStreamSame=runProbe(false);
 process.stdout.write(JSON.stringify({
   first_text:firstText,
   first_fallback_text:firstFallbackText,
   second_text:secondText,
   same_node:first===second,
+  stream_attribute_same_node:probeStreamSame,
+  no_stream_attribute_same_node:probeNoStreamSame,
   live_reasoning_rows:anchorRowsAfterRecovery.length,
   fallback_rows_after_recovery:fallbackRowsAfterRecovery.length,
   visible_reasoning_owners:anchorRowsAfterRecovery.length+fallbackRowsAfterRecovery.length,

@@ -35,7 +35,7 @@ from pathlib import Path
 
 import pytest
 
-from tests._jsfn import node_config
+from tests._jsfn import function_body, node_config
 
 ROOT = Path(__file__).resolve().parents[1]
 UI_JS = (ROOT / "static" / "ui.js").read_text(encoding="utf-8")
@@ -46,24 +46,6 @@ NODE, _node_available = node_config()
 _node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
 
 
-def _extract_fn(src: str, name: str) -> str:
-    marker = f"function {name}"
-    start = src.find(marker)
-    assert start >= 0, f"{name} not found"
-    brace = src.find("{", start)
-    assert brace >= 0, f"{name} body not found"
-    depth = 0
-    for i in range(brace, len(src)):
-        ch = src[i]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return src[start : i + 1]
-    raise AssertionError(f"{name} body did not close")
-
-
 def _run_chase(setup: str, body: str) -> dict:
     """Run the real _smoothFollowBottom in a node sandbox and return its log.
 
@@ -71,8 +53,8 @@ def _run_chase(setup: str, body: str) -> dict:
     chase function is defined. The chase function body itself is injected by the
     caller via the ``{fn_src}`` placeholder in ``body``.
     """
-    fn_src = _extract_fn(UI_JS, "_smoothFollowBottom")
-    recheck_src = _extract_fn(UI_JS, "_scheduleBottomRecheck")
+    fn_src = function_body(UI_JS, "_smoothFollowBottom")
+    recheck_src = function_body(UI_JS, "_scheduleBottomRecheck")
     # The module-level Glide tuning constants _smoothFollowBottom reads. The
     # extracted function body does not include them, so the harness must declare
     # them — extracted from source so the values stay in sync with ui.js.
@@ -221,23 +203,32 @@ console.log(JSON.stringify({maxDelta, reached:el.scrollTop>=target-1, scrollTop:
 
 @_node_tests
 def test_reader_ends_on_visible_bottom():
-    """At the end of the scroll the reader must be on the ACTUAL bottom, so the
-    last line of the response is visible (not stranded short)."""
+    """Advance the fake clock through the stop window, then exercise the real
+    delayed recheck after the virtualized rows grow the transcript."""
     body = """
+let now=1000;
+global.performance={now:()=>now};
 _smoothFollowBottom(el);
 el.scrollHeight=4200;  // real tail = 3900
 let steps=0;
-while(pending.length && steps<2000){ const cb=pending.shift(); cb(); steps++; }
-// Layout settles further: the virtualized rows grow the transcript after we stop.
+while(pending.length && steps<2000){
+  now += 16;
+  const cb=pending.shift(); cb(); steps++;
+}
+const stopped=_smoothFollowRAF===0;
+const recheckQueued=timers.length>0;
+// Layout settles further only after the chase has stopped and queued its recheck.
 el.scrollHeight=5000;  // real bottom now 4700
 const fired=timers.splice(0);
 fired.forEach(cb=>cb());
 steps=0;
-while(pending.length && steps<2000){ const cb=pending.shift(); cb(); steps++; }
+while(pending.length && steps<2000){ now += 16; const cb=pending.shift(); cb(); steps++; }
 const actualBottom=el.scrollHeight-el.clientHeight;
-console.log(JSON.stringify({landedOnActual:el.scrollTop>=actualBottom-1, scrollTop:el.scrollTop, actualBottom}));
+console.log(JSON.stringify({landedOnActual:el.scrollTop>=actualBottom-1, scrollTop:el.scrollTop, actualBottom, stopped, recheckQueued}));
 """
     out = _run_chase("", body)
+    assert out["stopped"], f"the chase must stop after the fake 500ms guard opens: {out}"
+    assert out["recheckQueued"], f"the stopped chase must queue a bottom recheck: {out}"
     assert out["landedOnActual"], (
         f"the reader must end on the visible bottom: {out}"
     )
@@ -288,4 +279,39 @@ console.log(JSON.stringify({scrollTop:el.scrollTop, moved:el.scrollTop>0}));
     assert not out["moved"], (
         f"the chase must yield to manual scrolling and not move the reader; "
         f"scrollTop={out['scrollTop']}"
+    )
+
+
+@_node_tests
+def test_active_chase_refreshes_programmatic_latch_after_initial_window():
+    """Once the chase is running, its own writes must remain programmatic.
+
+    The initial _moveMessages latch expires after 150 ms, but a long chase can
+    still be moving the viewport. Without refreshing that ownership on each
+    write, the scroll listener can treat those writes as reader scrolling and
+    schedule a virtualized rebuild at exactly the off-screen toolcall boundary.
+    """
+    setup = f"""
+    let now=0;
+    global.performance={{now:()=>now}};
+    let _programmaticScroll=true;
+    let _programmaticScrollSetAt=0;
+    const PROGRAMMATIC_SCROLL_VALID_MS=150;
+    {function_body(UI_JS, "_freshProgrammaticScrollActive")}
+    """
+    body = """
+    _smoothFollowBottom(el);
+    let steps=0;
+    while(pending.length && steps<20){
+      now += 16;
+      const cb=pending.shift(); cb(); steps++;
+    }
+    const freshAfterExpiry=_freshProgrammaticScrollActive();
+    console.log(JSON.stringify({now, steps, freshAfterExpiry, moved:el.scrollTop>0, scrollTop:el.scrollTop}));
+    """
+    out = _run_chase(setup, body)
+    assert out["moved"], f"the chase harness must actually move the viewport: {out}"
+    assert out["freshAfterExpiry"], (
+        "An active chase must refresh the programmatic-scroll latch on every "
+        f"viewport write; after {out['now']} ms it was stale: {out}"
     )

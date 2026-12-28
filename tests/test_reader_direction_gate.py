@@ -161,6 +161,38 @@ def test_scrollifpinned_bails_repin_during_active_scroll_up():
 
 
 @_node_tests
+def test_restore_schedules_layout_recovery_only_for_displacement():
+    restore = function_body(UI_JS, "_restorePinnedMessageScrollSnapshot")
+
+    def harness(*, current_top: int, snapshot_top: int, height: int, snapshot_height: int):
+        return f"""
+    const el = {{ scrollHeight:{height}, clientHeight:300, scrollTop:{current_top}, isConnected:true }};
+    function $(id) {{ return el; }}
+    let _messageUserUnpinned = false;
+    let _scrollPinned = true;
+    let _nearBottomCount = 0;
+    let _lastScrollTop = null;
+    let _lastMessageClientHeight = null;
+    let _readerScrollDir = 0;
+    let _readerScrollDirMs = 0;
+    let _smoothFollowRAF = 1;
+    let recoveryCalls = 0;
+    function _reapplyBottomRelativeScrollAfterLayout(el, preBottom) {{ recoveryCalls++; }}
+    global.performance = {{ now: () => 0 }};
+    {_glide_consts()}
+    {restore}
+    const snap = {{ pinned:true, userUnpinned:false, top:{snapshot_top}, bottom:0, scrollHeight:{snapshot_height} }};
+    _restorePinnedMessageScrollSnapshot(snap);
+    console.log(JSON.stringify({{ recoveryCalls, scrollTop:el.scrollTop }}));
+    """
+
+    normal_growth = _run_node(harness(current_top=900, snapshot_top=899, height=1200, snapshot_height=1200))
+    displaced = _run_node(harness(current_top=0, snapshot_top=900, height=300, snapshot_height=1200))
+    assert normal_growth["recoveryCalls"] == 0, normal_growth
+    assert displaced["recoveryCalls"] == 1, displaced
+
+
+@_node_tests
 def test_restore_snapshot_preserves_position_during_active_scroll_up():
     """When a chunk lands mid-up-scroll, _restorePinnedMessageScrollSnapshot must
     preserve the reader's current position even though _messageUserUnpinned is
@@ -245,3 +277,134 @@ def test_active_chase_restore_does_not_replay_stale_snapshot_top():
         f"Active chase was pulled back to stale snapshot top {m['scrollTop']} instead of 900: {m}"
     )
     assert m["lastScrollTop"] == 900 and m["pinned"] is True, m
+
+
+@_node_tests
+def test_live_stream_idle_chase_does_not_replay_stale_snapshot_top():
+    """A live turn with an idle chase must not restore an older snapshot top.
+
+    This is the delayed-restore window after a tool/search status settles: the
+    reader is already farther down than the snapshot, so replaying that older
+    top moves the viewport up before the next follow writes pull it back down.
+    """
+    restore = function_body(UI_JS, "_restorePinnedMessageScrollSnapshot")
+    script = f"""
+    const el = {{ scrollHeight: 1200, clientHeight: 300, scrollTop: 900 }};
+    function $(id) {{ return el; }}
+    let _messageUserUnpinned = false;
+    let _scrollPinned = true;
+    let _nearBottomCount = 0;
+    let _lastScrollTop = null;
+    let _lastMessageClientHeight = null;
+    let _readerScrollDir = 0;
+    let _readerScrollDirMs = 0;
+    global.performance = {{ now: () => 0 }};
+    let _smoothFollowRAF = 0;
+    const S = {{ activeStreamId: 'stream', busy: true, session: {{session_id: 'sid'}} }};
+    const document = {{ getElementById: (id) => id === 'liveAssistantTurn' ? {{}} : null }};
+    {_glide_consts()}
+    {restore}
+    const snap = {{ pinned: true, userUnpinned: false, top: 850, bottom: 20, scrollHeight: 1180 }};
+    const ret = _restorePinnedMessageScrollSnapshot(snap);
+    console.log(JSON.stringify({{ ret, scrollTop: el.scrollTop, lastScrollTop: _lastScrollTop, pinned: _scrollPinned }}));
+    """
+    m = _run_node(script)
+    assert m["ret"] is True, m
+    assert m["scrollTop"] == 900, (
+        f"Idle-chase live-stream restore replayed stale snapshot top 850 instead of preserving 900: {m}"
+    )
+    assert m["lastScrollTop"] == 900 and m["pinned"] is True, m
+
+
+@_node_tests
+def test_touch_intent_stops_chase_then_schedules_guarded_retry():
+    chase = function_body(UI_JS, "_smoothFollowBottom")
+    script = f"""
+    let frames = [];
+    let timers = [];
+    let _smoothFollowRAF = 0;
+    let _smoothFollowVel = 0;
+    let _smoothFollowAccel = 0;
+    let _messageUserUnpinned = false;
+    let _scrollPinned = true;
+    let _recentMessageTouchScrollIntent = () => true;
+    let _recentMessageWheelIntent = () => false;
+    let _recentMessageKeyScrollIntent = () => false;
+    const performance = {{ now: () => 0 }};
+    function requestAnimationFrame(cb) {{ frames.push(cb); return frames.length; }}
+    function cancelAnimationFrame() {{}}
+    function setTimeout(cb, delay) {{ timers.push({{ cb, delay }}); return timers.length; }}
+    function clearTimeout() {{}}
+    const el = {{ scrollTop:0, scrollHeight:1000, clientHeight:300, offsetHeight:1000 }};
+    {chase}
+    function reset(pinned) {{
+      _smoothFollowRAF = 0;
+      _smoothFollowVel = 0;
+      _smoothFollowAccel = 0;
+      _messageUserUnpinned = !pinned;
+      _scrollPinned = pinned;
+      frames = [];
+      timers = [];
+      _recentMessageTouchScrollIntent = () => true;
+    }}
+    reset(true);
+    _smoothFollowBottom(el);
+    frames.shift()(0);
+    const tapStopped = {{ raf:_smoothFollowRAF, timerCount:timers.length, frameCount:frames.length }};
+    _recentMessageTouchScrollIntent = () => false;
+    if(timers.length) {{ timers.shift().cb(); }}
+    const tapRestarted = {{ raf:_smoothFollowRAF, frameCount:frames.length }};
+    reset(false);
+    _smoothFollowBottom(el);
+    frames.shift()(0);
+    const unpinned = {{ raf:_smoothFollowRAF, timerCount:timers.length }};
+    console.log(JSON.stringify({{ tapStopped, tapRestarted, unpinned }}));
+    """
+    result = _run_node(script)
+    assert result["tapStopped"]["timerCount"] == 1, result
+    assert result["tapRestarted"]["frameCount"] == 1, result
+    assert result["unpinned"]["timerCount"] == 0, result
+
+
+@_node_tests
+def test_watchdog_expires_direction_and_resets_on_session_switch():
+    watch = function_body(UI_JS, "_watchScrollDirection")
+    reset = function_body(UI_JS, "_resetScrollDirectionTracker")
+    script = f"""
+    let now = 1000;
+    const performance = {{ now:()=>now }};
+    const el = {{ scrollTop:100 }};
+    const document = {{ getElementById:(id)=>id==='messages'?el:null }};
+    const window = {{}};
+    function requestAnimationFrame() {{}}
+    function clearTimeout() {{}}
+    function _cancelMessageJumpScroll() {{}}
+    function _clearNewMessageScrollCue() {{}}
+    let _readerScrollDir = -1;
+    let _readerScrollDirMs = 1000;
+    {_glide_consts()}
+    let _watchLastTop = null;
+    const _scrollDirWatch = [];
+    let _lastScrollTop = null, _lastMessageClientHeight = null, _lastMessageScrollHeight = null;
+    let _messageScrollInputTailHeight = null;
+    let _messageScrollInputTailConsumedGeneration = 0, _messageScrollInputTailGeneration = 0;
+    let _messageUserUnpinned = false, _scrollPinned = true, _nearBottomCount = 0;
+    let _touchStartY = null, _messageTouchScrollActive = false, _lastMessageTouchScrollIntentMs = -Infinity;
+    let _lastMessageWheelIntentMs = -Infinity, _lastMessageScrollIntentMs = -Infinity, _lastMessageKeyScrollIntentMs = -Infinity;
+    let _deferredOlderMessagesTimer = 0;
+    {watch}
+    {reset}
+    _watchScrollDirection();
+    now = 1700;
+    el.scrollTop = 200;
+    _watchScrollDirection();
+    const expiredWarnings = _scrollDirWatch.length;
+    _readerScrollDir = -1;
+    _readerScrollDirMs = 1000;
+    _watchLastTop = 200;
+    _resetScrollDirectionTracker();
+    console.log(JSON.stringify({{ expiredWarnings, dir:_readerScrollDir, dirMs:_readerScrollDirMs, watchLastTop:_watchLastTop }}));
+    """
+    result = _run_node(script)
+    assert result["expiredWarnings"] == 0, result
+    assert result["dir"] == 0 and result["dirMs"] is None and result["watchLastTop"] is None, result

@@ -1,38 +1,14 @@
 from pathlib import Path
 
+from tests._jsfn import function_body as _shared_function_body
+
 REPO = Path(__file__).resolve().parents[1]
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
 SESSIONS_JS = (REPO / "static" / "sessions.js").read_text(encoding="utf-8")
 
 
 def _function_body(src: str, signature: str) -> str:
-    start = src.index(signature)
-    brace = src.index("{", start)
-    depth = 0
-    for i in range(brace, len(src)):
-        if src[i] == "{":
-            depth += 1
-        elif src[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return src[start : i + 1]
-    raise AssertionError(f"function body not found: {signature}")
-
-
-def _function_body_top_level(src: str, signature: str) -> str:
-    """Extract a top-level function's body by cutting at the next top-level
-    ``function`` declaration.
-
-    The brace-walk ``_function_body`` miscounts braces inside string/template
-    literals (e.g. renderMessages, whose body drifted past depth 0), so large
-    functions need the column-0 boundary instead. Top-level functions in the
-    static JS files all start at column 0, so ``\\nfunction `` is a safe cut.
-    """
-    start = src.index(signature)
-    nxt = src.find("\nfunction ", start + len(signature))
-    if nxt < 0:
-        raise AssertionError(f"no top-level boundary after: {signature}")
-    return src[start:nxt]
+    return _shared_function_body(src, signature.split()[-1])
 
 
 def _scroll_listener_block() -> str:
@@ -188,16 +164,16 @@ def test_scroll_to_bottom_flushes_deferred_active_refresh_after_explicit_repin()
 
 
 def test_preserve_scroll_restores_unpinned_viewport_after_dom_rebuild():
-    # renderMessages is huge and its body contains braces inside string/template
-    # literals, so the brace-walk extractor drifts; use the top-level boundary.
-    render = _function_body_top_level(UI_JS, "function renderMessages")
+    # renderMessages is huge and contains braces inside string/template
+    # literals, so use the shared state-aware extractor rather than a naive walk.
+    render = _function_body(UI_JS, "function renderMessages")
     after_render = _function_body(UI_JS, "function _scrollAfterMessageRender")
     follow = _function_body(UI_JS, "function _followMessagesAfterDomReplace")
     capture = _function_body(UI_JS, "function _captureMessageScrollSnapshot")
     restore = _function_body(UI_JS, "function _restoreMessageScrollSnapshot")
 
     snapshot_idx = render.index("const scrollSnapshot=(preserveScroll||_messageUserUnpinned||_scrollPinned)?_captureMessageScrollSnapshot():null")
-    inner_idx = render.index("const inner=$('msgInner')")
+    inner_idx = render.index("const _msgInnerHost=$('msgInner')")
     final_scroll_idx = render.rindex("_scrollAfterMessageRender(preserveScroll, scrollSnapshot)")
 
     assert snapshot_idx < inner_idx < final_scroll_idx, (
@@ -249,11 +225,11 @@ def test_pinned_preserve_scroll_uses_bottom_distance_before_viewport_anchor():
     # effMaxTop; farther-behind readers preserve the bottom-relative gap.
     assert "const preBottom=Number(snapshot.bottom)||0;" in helper
     assert "if(prevTop>effMaxTop){" in helper
-    assert "else if(effMaxTop-preBottom>prevTop+200){" in helper
+    assert "else if(!streamingActive && effMaxTop-preBottom>prevTop+200){" in helper
     assert helper.count("el.scrollTop=(preBottom<=120)?effMaxTop:Math.max(0,Math.min(effMaxTop-preBottom,effMaxTop));")==2
-    # Ordinary GREW motion preserves the live chase position. Without an active
-    # chase, the mid-stream fallback retains the snapshot's previous position.
-    assert "const restoreTop=chaseActive?el.scrollTop:prevTop;" in helper
+    # Ordinary GREW motion never replays a stale snapshot top above the live
+    # position, even when the chase is temporarily idle.
+    assert "const restoreTop=chaseActive?el.scrollTop:Math.max(prevTop,el.scrollTop);" in helper
     assert "el.scrollTop=Math.min(restoreTop,effMaxTop);" in helper
     assert "const effMaxTop=Math.max(maxTop,snapMaxTop,tailFloor);" in helper
     # Pin state kept + near-bottom counter seeded so the first near-bottom scroll

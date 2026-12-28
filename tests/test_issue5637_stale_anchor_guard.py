@@ -21,7 +21,7 @@ regression suites.
 """
 import json
 import pathlib
-import shutil
+from tests._jsfn import node_config
 import subprocess
 import tempfile
 
@@ -29,7 +29,7 @@ import pytest
 
 ROOT = pathlib.Path(__file__).parent.parent
 UI_JS_PATH = ROOT / "static" / "ui.js"
-NODE = shutil.which("node")
+NODE = node_config()[0]
 
 pytestmark = pytest.mark.skipif(NODE is None, reason="node not on PATH")
 
@@ -759,6 +759,17 @@ def test_predicate_stays_true_on_touch_when_inline_anchor_clobbered_to_none():
     )))
     assert m["touchLike"] is True
 
+
+
+def test_predicate_false_on_android_css_none_even_with_inline_clobber():
+    """A resting CSS overflow-anchor:none must disable the touch hold even when
+    a realign also writes inline none. Clearing the inline probe must reveal the
+    stylesheet value rather than assuming native anchoring from the coarse pointer."""
+    m = json.loads(_run_node(_predicate_harness(
+        pointer_coarse=True, computed_overflow_anchor="none",
+        inline_overflow_anchor="none",
+    )))
+    assert m["touchLike"] is False
 
 
 def test_predicate_false_on_desktop_fine_pointer():

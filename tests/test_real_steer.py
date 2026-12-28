@@ -23,7 +23,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests._jsfn import node_config
 from tests.helpers import source_between as _source_between
+
+node = node_config()[0]
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
@@ -199,6 +202,24 @@ class TestHandleChatSteerTombstoneClear:
         # Accepted delivery drops the tombstone so the settlement merge keeps the row.
         assert sess.deleted_steers == []
         sess.save.assert_called_once()
+
+    def test_resend_preserves_previous_deleted_steer_id(self, monkeypatch):
+        from api.streaming import _clear_steer_tombstone
+
+        class _Sess:
+            def __init__(self):
+                self.deleted_steers = ["sid_resend:1", "same text"]
+                self.steer_ids = [{"steer_id": "1", "text": "same text"}]
+                self.saved = 0
+
+            def save(self):
+                self.saved += 1
+
+        sess = _Sess()
+        monkeypatch.setattr("api.streaming.get_session", lambda _sid: sess)
+        _clear_steer_tombstone("sid_resend", "same text", steer_id="2")
+        assert sess.deleted_steers == ["sid_resend:1", "same text"]
+        assert sess.saved == 0
 
     def test_concurrent_delete_tombstone_is_not_clobbered(self, _clear_caches, monkeypatch):
         """#4995311054: the clear re-reads deleted_steers under the per-session
@@ -500,11 +521,9 @@ class TestFrontendWiring:
 
     def test_file_steer_indicator_omits_attachment_tool_note(self):
         import json
-        import shutil
         import subprocess
         import textwrap
 
-        node = shutil.which("node")
         if not node:  # pragma: no cover
             pytest.skip("node not available")
         assert node is not None
@@ -550,11 +569,9 @@ class TestFrontendWiring:
 
     def test_attachment_only_steer_indicator_uses_file_label(self):
         import json
-        import shutil
         import subprocess
         import textwrap
 
-        node = shutil.which("node")
         if not node:  # pragma: no cover
             pytest.skip("node not available")
         assert node is not None
@@ -599,11 +616,9 @@ class TestFrontendWiring:
 
     def test_file_steer_targets_captured_session_when_user_switches_mid_upload(self):
         import json
-        import shutil
         import subprocess
         import textwrap
 
-        node = shutil.which("node")
         if not node:  # pragma: no cover
             pytest.skip("node not available")
         assert node is not None
@@ -667,11 +682,9 @@ class TestFrontendWiring:
 
     def test_dead_steer_fallback_clears_busy_state_and_recovery_sends_normally(self):
         import json
-        import shutil
         import subprocess
         import textwrap
 
-        node = shutil.which("node")
         if not node:  # pragma: no cover
             pytest.skip("node not available")
         assert node is not None
@@ -975,11 +988,9 @@ class TestFrontendWiring:
 
     def test_old_owner_steer_recovery_persistence_rejection_is_consumed(self):
         import json
-        import shutil
         import subprocess
         import textwrap
 
-        node = shutil.which("node")
         if not node:  # pragma: no cover
             pytest.skip("node not available")
         assert node is not None
@@ -1131,11 +1142,9 @@ class TestFrontendWiring:
 
     def test_upload_progress_bar_hides_on_switch_and_reappears_on_owner_return(self):
         import json
-        import shutil
         import subprocess
         import textwrap
 
-        node = shutil.which("node")
         if not node:  # pragma: no cover
             pytest.skip("node not available")
         assert node is not None

@@ -326,3 +326,32 @@ console.log(JSON.stringify({{ floorAfter, topAfter, spacerH }}));
         f"The spacer must shrink to nothing once the floor resets to real content, "
         f"got {m['spacerH']}. A stuck floor would hold a 200px spacer — blank space."
     )
+
+
+@_node_tests
+def test_creep_reconciles_external_restore_and_preserves_rounding_fraction():
+    fn_src = function_body(UI_JS, "_smoothFollowBottom")
+    script = f"""
+    {_PROLOGUE}
+    {_glide_consts()}
+    {fn_src}
+    const el={{
+      scrollHeight:1000, clientHeight:300, scrollTop:690,
+      __smoothTailFloor:0, __smoothTailFloorSid:'', children:[],
+      querySelector(sel){{ return null; }}
+    }};
+    _smoothFollowBottom(el);
+    // An external bottom-relative restore moves the DOM position forward.
+    el.scrollTop=695;
+    frame();
+    const afterRestore=el.scrollTop;
+    // Simulate browser rounding of a fractional accumulator to an integer.
+    el.__smoothFollowPos=695.25;
+    el.scrollTop=695;
+    frame();
+    const afterRounding=el.scrollTop;
+    console.log(JSON.stringify({{ afterRestore, afterRounding }}));
+    """
+    m = _run_node(script)
+    assert m["afterRestore"] == 695.25, m
+    assert m["afterRounding"] == 695.5, m

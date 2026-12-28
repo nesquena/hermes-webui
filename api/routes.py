@@ -33804,6 +33804,9 @@ def _handle_chat_sync(handler, body):
             verification_nudge_provenance={
                 "active_turn_identity": _active_turn_identity,
             },
+            deleted_steers=getattr(s, "deleted_steers", None),
+            steer_ids=getattr(s, "steer_ids", None),
+            session_id=getattr(s, "session_id", None),
         )
         _compact_session_image_parts_for_persistence(s)
         # Only auto-generate title when still default; preserves user renames

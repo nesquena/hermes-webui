@@ -3592,7 +3592,7 @@ async function loadSession(sid){
       setStatus('');
       setComposerStatus('');
       updateQueueBadge(sid);
-      syncTopbar();renderMessages(sameSessionForceReload?{preserveScroll:true}:undefined);
+      syncTopbar();renderMessages(sameSessionForceReload?{preserveScroll:true,_swapInPlace:_keepStaleUntilLoaded}:undefined);
       startApprovalPolling(sid);
       // #9101: idle installs (switch, boot restore, reload, same-session
       // refresh) read the YOLO flag too, not only streaming ones. Not awaited.
@@ -8437,12 +8437,13 @@ async function refreshActiveSessionIfExternallyUpdated(reason){
       // gap that #5061 (metadata-only) and #5122 (SSE 4-probe) DO NOT cover
       // (#5177). Pass keepStaleUntilLoaded so the destructive clear is
       // deferred to swap-in-place when the new transcript actually arrives.
-      // Restrict to the recovery reasons that produced the field repro; the
-      // post-stream idle reconcile and external/imported-session polls keep
+      // Restrict to recovery reasons that produced the field repro; include
+      // coalesced session-updated frames because they use this same follow-up.
+      // The post-stream idle reconcile and external/imported-session polls keep
       // the original behaviour (no DOM is on-screen long enough for the gap
       // to matter, and any change there would have to re-verify their own
       // tradeoffs).
-      const _recoveryReasons = {visible:true, focus:true};
+      const _recoveryReasons = {visible:true, focus:true, 'session-updated':true};
       const _keepStaleUntilLoaded = !!_recoveryReasons[String(reason||'')];
       // #5409: skip force-reload while a different session's loadSession()
       // is in flight — avoids overwriting _loadingSessionId and silently

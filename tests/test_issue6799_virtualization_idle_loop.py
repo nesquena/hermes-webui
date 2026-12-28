@@ -28,25 +28,19 @@ def test_programmatic_scroll_cannot_schedule_virtualized_rerender():
 
 def test_settled_full_window_is_restored_to_default_after_render():
     assert "function _restoreMessageRenderWindowAfterSettledRender()" in UI_JS
+    restore_fn = UI_JS[UI_JS.index("function _restoreMessageRenderWindowAfterSettledRender()"):]
+    assert "_messageRenderWindowSize=MESSAGE_RENDER_WINDOW_DEFAULT;" in restore_fn
 
-    first_expand = MESSAGES_JS.index(
-        "_messageRenderWindowSize=Math.max(",
-        MESSAGES_JS.index("// Expand render window to cover all messages"),
-    )
-    first_restore = MESSAGES_JS.index(
-        "_restoreMessageRenderWindowAfterSettledRender();",
-        first_expand,
-    )
-    first_block_end = MESSAGES_JS.index("loadDir('.', { preservePreview: true });", first_expand)
-    assert first_expand < first_restore < first_block_end
+    # #8989 keeps terminal renders bounded. Both terminal paths paint first and
+    # then restore the default window; neither expands to the full transcript.
+    done = MESSAGES_JS[MESSAGES_JS.index("source.addEventListener('done'"):]
+    done_render = done.index("renderMessages({preserveScroll:true});")
+    done_restore = done.index("_restoreMessageRenderWindowAfterSettledRender();")
+    assert done_render < done_restore
+    assert "_messageRenderWindowSize=Math.max(" not in done[:done_restore]
 
-    second_expand = MESSAGES_JS.index(
-        "_messageRenderWindowSize=Math.max(",
-        MESSAGES_JS.index("// Expand render window so the settled render"),
-    )
-    second_render = MESSAGES_JS.index("renderMessages({preserveScroll:true});", second_expand)
-    second_restore = MESSAGES_JS.index(
-        "_restoreMessageRenderWindowAfterSettledRender();",
-        second_render,
-    )
-    assert second_expand < second_render < second_restore
+    recovery = MESSAGES_JS[MESSAGES_JS.index("source.addEventListener('stream_end'"):]
+    recovery_render = recovery.index("renderMessages({preserveScroll:true});")
+    recovery_restore = recovery.index("_restoreMessageRenderWindowAfterSettledRender();")
+    assert recovery_render < recovery_restore
+    assert "_messageRenderWindowSize=Math.max(" not in recovery[:recovery_restore]

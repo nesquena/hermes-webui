@@ -22,14 +22,14 @@ the old SID -> no follow-up), duplicate events (max latched -> ONE follow-up).
 from __future__ import annotations
 
 import json
-import shutil
+from tests._jsfn import node_config
 import subprocess
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 SESSIONS_JS = (REPO / "static" / "sessions.js").read_text(encoding="utf-8")
 MESSAGES_JS = (REPO / "static" / "messages.js").read_text(encoding="utf-8")
-NODE = shutil.which("node")
+NODE = node_config()[0]
 
 
 def _function_source(src: str, name: str) -> str:
@@ -246,3 +246,33 @@ console.log(JSON.stringify({{afterHeld, full: record}}));
         ["latch", "s1", 9],
         ["load", "s1", {"force": True, "externalRefreshReason": "session-updated", "keepStaleUntilLoaded": True}],
     ], out["full"]
+
+
+def test_guarded_session_updated_followup_uses_stale_swap():
+    """A coalesced update must not take the destructive clear-and-refetch path."""
+    owner = "async " + _function_source(SESSIONS_JS, "refreshActiveSessionIfExternallyUpdated")
+    script = f"""
+const record = [];
+const S = {{session: {{session_id: 's1', message_count: 3, active: false}}, messages: [{{role: 'user', content: 'old'}}], busy: false, activeStreamId: null}};
+let _activeSessionExternalRefreshInFlight = false;
+let _loadingSessionId = null;
+const _isMessageReaderUnpinned = () => false;
+const _drainSessionUpdatedPendingCount = () => {{}};
+const _isExternalSession = () => false;
+const _isDelegatedSubagentRow = () => false;
+const api = async () => ({{session: {{session_id: 's1', message_count: 5, last_message_at: 2, updated_at: 2, active: false}}}});
+const loadSession = async (sid, opts) => {{ record.push({{sid, opts}}); }};
+const renderSessionList = async () => {{}};
+{owner}
+(async () => {{
+  const result = await refreshActiveSessionIfExternallyUpdated('session-updated');
+  console.log(JSON.stringify({{result, record}}));
+}})();
+"""
+    out = _run_node(script)
+    assert out["record"], out
+    assert out["record"][0]["opts"] == {
+        "force": True,
+        "externalRefreshReason": "session-updated",
+        "keepStaleUntilLoaded": True,
+    }, out

@@ -137,12 +137,12 @@ def test_recent_render_scroll_artifact_window_suppresses_upward_unpin():
 
 # ── #4970 low-delta wheel intent: behavioral node-harness ────────────────────
 import json  # noqa: E402
-import shutil  # noqa: E402
+from tests._jsfn import node_config  # noqa: E402
 import subprocess  # noqa: E402
 
 import pytest  # noqa: E402
 
-NODE = shutil.which("node")
+NODE = node_config()[0]
 
 
 def _balanced_block(src: str, brace_start: int) -> str:
@@ -691,6 +691,75 @@ console.log(JSON.stringify({afterPageDown, afterPageUp, afterHome, afterArrowDow
     assert state["afterHome"] == 1, (
         "Home at the bottom boundary must also be consumed (dir -1)."
     )
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_nested_tool_key_up_does_not_unpin_transcript():
+    start = UI_JS.index("const _MESSAGE_SCROLL_KEYS=new Set")
+    end = UI_JS.index("  let _scrollRaf=0;", start)
+    region = UI_JS[start:end]
+    script = (
+        "const region = " + json.dumps(region) + ";\n"
+        + r"""
+const state = { gate:false, captured:0, cancelled:0 };
+const performance = { now: () => 1234 };
+const el = {
+  scrollHeight:1000, clientHeight:300, scrollTop:100, inMessages:true,
+  contains(node){ return !!(node && node.inMessages); },
+  matches(sel){ return false; },
+};
+const document = {
+  activeElement: null,
+  _handler: null,
+  addEventListener(type, fn){ if(type === 'keydown') this._handler = fn; },
+};
+const getComputedStyle = () => ({ overflowY:'visible' });
+function _isTranscriptScrollTarget(node, pane, dir){ return state.gate; }
+const _captureMessageScrollInputTail = () => { state.captured += 1; };
+const _cancelBottomSettle = () => { state.cancelled += 1; };
+const nestedPane = {
+  tagName:'DIV', inMessages:true, isContentEditable:false,
+  parentElement:el, closest(){ return null; },
+};
+const env = Function(
+  'el','document','performance','_isTranscriptScrollTarget',
+  '_captureMessageScrollInputTail','_cancelBottomSettle','state',
+  `let _lastMessageKeyScrollIntentMs=-Infinity;
+   let _lastMessageScrollIntentMs=-Infinity;
+   let _scrollPinned=true;
+   let _messageUserUnpinned=false;
+   let _messageExplicitDetach=false;
+   let _nearBottomCount=2;
+   ${region}
+   return { handler:document._handler, get:()=>({
+     pinned:_scrollPinned, unpinned:_messageUserUnpinned,
+     explicit:_messageExplicitDetach, key:_lastMessageKeyScrollIntentMs,
+     scroll:_lastMessageScrollIntentMs, near:_nearBottomCount,
+     captured:state.captured, cancelled:state.cancelled
+   })};`
+)(el, document, performance, _isTranscriptScrollTarget,
+  _captureMessageScrollInputTail, _cancelBottomSettle, state);
+document.activeElement = nestedPane;
+env.handler({ key:'PageUp', target:nestedPane });
+const nested = env.get();
+state.gate = true;
+document.activeElement = el;
+env.handler({ key:'PageUp', target:el });
+const transcript = env.get();
+console.log(JSON.stringify({ nested, transcript }));
+"""
+    )
+    result = subprocess.run([NODE, "-e", script], check=True, capture_output=True, text=True, timeout=30)
+    state = json.loads(result.stdout.strip())
+    assert state["nested"] == {
+        "pinned": True, "unpinned": False, "explicit": False,
+        "key": None, "scroll": None, "near": 2, "captured": 0, "cancelled": 0,
+    }, state["nested"]
+    assert state["transcript"]["pinned"] is False
+    assert state["transcript"]["unpinned"] is True
+    assert state["transcript"]["explicit"] is True
+    assert state["transcript"]["key"] == 1234
+    assert state["transcript"]["captured"] == 1
 
 
 def test_streaming_tick_calls_fix_before_dom_writes():

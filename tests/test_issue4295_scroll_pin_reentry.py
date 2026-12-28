@@ -1,7 +1,7 @@
 """Behavioral regression locks for #4295 scroll re-pin handling."""
 
 import json
-import shutil
+from tests._jsfn import node_config
 import subprocess
 from pathlib import Path
 
@@ -9,7 +9,7 @@ import pytest
 
 
 ROOT = Path(__file__).parent.parent
-NODE = shutil.which("node")
+NODE = node_config()[0]
 
 
 def _ui_js() -> str:
@@ -71,6 +71,9 @@ const step = new Function(
   '_isSessionEndlessScrollEnabled',
   '_messagesTruncated',
   '_loadOlderMessages',
+  '_readerScrollDir',
+  '_readerScrollDirMs',
+  '_messageExplicitDetach',
   payload.body + `
 return {
   _lastScrollTop,
@@ -78,6 +81,9 @@ return {
   _nearBottomCount,
   _scrollPinned,
   _messageUserUnpinned,
+  _readerScrollDir,
+  _readerScrollDirMs,
+  _messageExplicitDetach,
 };
 `
 );
@@ -88,6 +94,9 @@ let state = {
   _nearBottomCount: 0,
   _scrollPinned: true,
   _messageUserUnpinned: false,
+  _readerScrollDir: 0,
+  _readerScrollDirMs: 0,
+  _messageExplicitDetach: false,
 };
 
 const noop = () => {};
@@ -107,7 +116,10 @@ for (const sample of payload.samples) {
     noop,
     () => false,
     false,
-    noop
+    noop,
+    state._readerScrollDir,
+    state._readerScrollDirMs,
+    state._messageExplicitDetach
   );
 }
 

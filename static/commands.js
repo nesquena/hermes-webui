@@ -1842,7 +1842,7 @@ function _seedSteerTombstonesFromSession(){
     if(Array.isArray(ds)){
       // P1 fix (#5): scope the tombstone key by session. A delete in chat A must
       // not hide a steer with the same text in chat B.
-      for(const k of ds){ const tk=sid+'|'+k; if(k&&!_steerDeletedTombstones.has(tk)) _steerDeletedTombstones.set(tk,Date.now()); }
+      for(const k of ds){ const tk=sid+'|'+k; if(k) _steerDeletedTombstones.set(tk,Infinity); }
     }
     // Seed the per-session steer_id counter from the acceptance records so
     // a new steer never reuses an id whose deletion is still recorded —
@@ -1863,7 +1863,15 @@ function _steerPendingList(){
   // A drain flag is useful only while its matching pending entry exists.
   // Pruning here covers deletion, reload, and other-tab sends in one place.
   if(window._steerDrainPromoted){
-    const keys=new Set(window._steerPending.filter(s=>s&&!s.permanent).map(s=>(s.sessionId||'')+'|'+String(s.text||'').trim().toLowerCase()));
+    const curSid=_currentSessionId();
+    const keys=new Set();
+    for(const s of window._steerPending.filter(s=>s&&!s.permanent)){
+      const text=String(s.text||'').trim().toLowerCase();
+      keys.add((s.sessionId||'')+'|'+text);
+      // Legacy entries have no sessionId, while drain events are keyed by
+      // the active session. Keep that alias until the entry is promoted or deleted.
+      if(!s.sessionId&&curSid) keys.add(curSid+'|'+text);
+    }
     for(const key of [...window._steerDrainPromoted]){
       if(!keys.has(key)) window._steerDrainPromoted.delete(key);
     }
@@ -1916,8 +1924,10 @@ function _renderPendingSteerArea(){
   // test would keep the badge on for every pending steer). Only a
   // drain-promoted steer still pending counts.
   const _actedOn=(s)=>{ try{
-    const _k=(s.sessionId||'')+'|'+String(s.text||'').trim().toLowerCase();
-    return !!(window._steerDrainPromoted && window._steerDrainPromoted.has(_k));
+    const _text=String(s.text||'').trim().toLowerCase();
+    const _k=(s.sessionId||'')+'|'+_text;
+    const _cur=_currentSessionId();
+    return !!(window._steerDrainPromoted && (window._steerDrainPromoted.has(_k)||(_cur&&window._steerDrainPromoted.has(_cur+'|'+_text))));
   }catch(_e){ return false; } };
   const _beingActedOn=pending.some(_actedOn);
   if(_beingActedOn){
@@ -1988,12 +1998,22 @@ function _setupSteerResponseWatch(){
   });
   mo.observe(document.body,{childList:true,subtree:true});
 }
+function _purgeSteerTombstones(){
+  const now=Date.now();
+  for(const [key,when] of _steerDeletedTombstones){
+    // Infinity marks a database-backed deletion; only the short-lived
+    // in-flight race cache expires.
+    if(when!==Infinity&&now-when>_STEER_TOMBSTONE_TTL_MS) _steerDeletedTombstones.delete(key);
+  }
+}
 function _steerIsDeleted(sessionId,text){
+  if(typeof _purgeSteerTombstones==='function') _purgeSteerTombstones();
   const cleaned=_stripSteerOobWrapper(text);
   const key=String(cleaned||'').trim().toLowerCase().replace(/\s+/g,' ').slice(0,500);
   return _steerDeletedTombstones.has((sessionId||'')+'|'+key);
 }
 function _showSteerIndicator(text,opts){
+  if(typeof _purgeSteerTombstones==='function') _purgeSteerTombstones();
   const cleaned=_stripSteerOobWrapper(text);
   const key=String(cleaned||'').trim().toLowerCase();
   // P1 fix (#5): scope the tombstone key by session so a delete in one chat does
@@ -2078,6 +2098,7 @@ function _removeSteerFromStreamMessages(key){
 // repopulates S.messages from the backend. Keyed by normalized steer text.
 window._applySteerDeleteFilter=function(){
   if(typeof S==='undefined'||!Array.isArray(S.messages)) return false;
+  if(typeof _purgeSteerTombstones==='function') _purgeSteerTombstones();
   if(!_steerDeletedTombstones||!_steerDeletedTombstones.size) return false;
   // P1 fix (#5): only this session's tombstones apply to the current transcript.
   const curSid=(S.session&&S.session.session_id)||'';
@@ -2170,7 +2191,7 @@ function _removePendingSteerById(id, sessionId){
             // the filter stays in sync even if the server added other entries.
             data.deleted_steers.forEach(k=>{
               const tk=(sid||'')+'|'+k;
-              if(k&&!_steerDeletedTombstones.has(tk)) _steerDeletedTombstones.set(tk,Date.now());
+              if(k) _steerDeletedTombstones.set(tk,Infinity);
             });
             // Re-apply the filter in case the server removed rows the local
             // window still shows (e.g. duplicates the merge hadn't collapsed yet).
@@ -2222,6 +2243,21 @@ function _steerIsRendered(s){
     return c.includes(head)||head.includes(c.slice(0,60));
   });
 }
+function _steerSavedSteerRowMatches(s){
+  if(typeof S==='undefined'||!Array.isArray(S.messages)) return false;
+  const target=String(s.text||'').trim();
+  const head=target.slice(0,60);
+  if(!head) return false;
+  const raw=(m)=>Array.isArray(m.content)?m.content.map(p=>typeof p==='string'?p:(p&&p.text)||'').join(''):String(m.content||'');
+  return S.messages.some(m=>{
+    if(!m||m.role!=='user') return false;
+    const text=raw(m);
+    if(m.display_kind!=='steer'&&!text.includes('[OUT-OF-BAND USER MESSAGE')) return false;
+    let c=text.replace(/^\[Workspace::v1:[^\]]*\]\s*/,'').trim();
+    if(typeof _stripSteerOobWrapper==='function') c=String(_stripSteerOobWrapper(c)||'');
+    return c.includes(head)||head.includes(c.slice(0,60));
+  });
+}
 // Drain promotion is DOM-only (the inline box lands in the live turn and
 // persists at settle) — S.messages may not carry the row yet, so a
 // drain-flagged steer whose inline box is in the DOM IS in the stream
@@ -2249,26 +2285,34 @@ function _steerInlineBoxPresent(s){
 // entire point of a steer. _steerIsRendered() is the real safety guard: it only
 // promotes once the steer's row is actually in S.messages, so a steer can never be
 // yanked out of the composer without a stream row to land in.
-function _reappendSteerIndicator(){
+function _reappendSteerIndicator(options={}){
+  const _settledSavedRow=!!(options&&options.settled);
   const pending=_steerPendingList();
+  const curSession=_currentSessionId();
+  const _drainKeys=(s)=>{
+    const text=String(s.text||'').trim().toLowerCase();
+    return [(s.sessionId||'')+'|'+text,(curSession||'')+'|'+text];
+  };
+  const _drainPromoted=(s)=>{
+    const flags=window._steerDrainPromoted;
+    return !!flags&&_drainKeys(s).some(k=>flags.has(k));
+  };
   // A leftover is pending input, not a committed stream row. Remove any stale
   // drain flag before the processing/promotion logic looks at it.
   if(window._steerDrainPromoted){
     for(const s of pending){
       if(s&&s.leftover){
-        const _k=(s.sessionId||'')+'|'+String(s.text||'').trim().toLowerCase();
-        window._steerDrainPromoted.delete(_k);
+        for(const k of _drainKeys(s)) window._steerDrainPromoted.delete(k);
       }
     }
   }
-  const curSession=_currentSessionId();
   const segs=_steerSegCount();
   let promoted=false;
   // Greptile P2: track work-start separately from promotion — set
   // 'processing' BEFORE marking entries permanent, so the pending
   // render sees the processing state and the delete lock; promotion
   // then flips it to 'delivered'.
-  if(pending.some(s=>!s.permanent&&(!s.sessionId||s.sessionId===curSession)&&window._steerDrainPromoted&&window._steerDrainPromoted.has((s.sessionId||'')+'|'+String(s.text||'').trim().toLowerCase()))){
+  if(pending.some(s=>!s.permanent&&(!s.sessionId||s.sessionId===curSession)&&_drainPromoted(s))){
     window._steerBadgeState='processing';
     if(window._steerBadgeClearTimer){ clearTimeout(window._steerBadgeClearTimer); window._steerBadgeClearTimer=null; }
     // Render the processing state (with the delete lock) BEFORE
@@ -2286,8 +2330,12 @@ function _reappendSteerIndicator(){
     // it, so promoting on match alone yanks it out of the pending box with
     // nothing visible (s2/s3 vanished). Only a steer the drain handler
     // flagged (window._steerDrainPromoted) may leave the pending box.
-    const _k=(s.sessionId||'')+'|'+String(s.text||'').trim().toLowerCase();
-    if(!s.permanent && window._steerDrainPromoted && window._steerDrainPromoted.has(_k) && (_steerIsRendered(s)||_steerInlineBoxPresent(s))){ s.permanent=true; s.permSegs=segs; promoted=true; window._steerDrainPromoted.delete(_k); }
+    const _rendered=_steerIsRendered(s);
+    const _savedAtSettlement=_settledSavedRow&&typeof _steerSavedSteerRowMatches==='function'&&_steerSavedSteerRowMatches(s);
+    // `done` plus a persisted row is proof of delivery even when a Gateway
+    // consumed the steer without emitting steer_delivered. Explicit leftovers
+    // were skipped above and remain editable pending input.
+    if(!s.permanent && (_drainPromoted(s)||_savedAtSettlement) && (_rendered||_steerInlineBoxPresent(s))){ s.permanent=true; s.permSegs=segs; promoted=true; if(window._steerDrainPromoted){ for(const k of _drainKeys(s)) window._steerDrainPromoted.delete(k); } }
   });
   // Drop promoted entries from the pending list — permanent entries pile
   // up across turns/sessions otherwise, and _setupSteerResponseWatch

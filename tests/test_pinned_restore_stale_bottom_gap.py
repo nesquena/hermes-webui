@@ -128,6 +128,40 @@ def test_grew_branch_preserves_prevtop_for_chase_glide():
     assert m["restored"] is True
 
 @_node_tests
+def test_large_live_append_preserves_position_instead_of_expansion_snap():
+    """A large append below a live reader is still GREW, not render-window
+    expansion. Preserve the current position and let the active chase glide."""
+    m = _run_pinned_restore_streaming(
+        snapshot_bottom=0, snapshot_scroll_height=10000,
+        live_scroll_height=10300, client_height=1040,
+        snapshot_top=9000, initial_top=9000,
+    )
+    assert m["writes"] == [9000], (
+        f"live append must not snap to the new tail; got {m['writes']}"
+    )
+
+@_node_tests
+def test_nonlive_expansion_keeps_tail_relative_correction():
+    """With no live stream but a chase still active, a large render-window
+    expansion must retain the existing tail-relative correction."""
+    source = _PINNED_RESTORE_HARNESS.format(
+        fn_source=_extract_fn(UI_JS, "_restorePinnedMessageScrollSnapshot"),
+        snapshot_bottom=0, snapshot_scroll_height=10000,
+        live_scroll_height=10300, client_height=1040,
+        snapshot_top=9000, initial_top=9000,
+    ).replace(
+        "const performance = { now(){ return 1234; } };",
+        "const S = { busy:false, activeStreamId:null };\n"
+        "let _smoothFollowRAF=1;\n"
+        "const performance = { now(){ return 1234; } };",
+    )
+    result = subprocess.run([NODE_BIN, "-e", source], capture_output=True, text=True, timeout=30)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr)
+    m = json.loads(result.stdout.strip())
+    assert m["writes"] == [9260], m
+
+@_node_tests
 def test_pinned_restore_targets_post_rebuild_tail_not_stale_gap():
     """snapshot.bottom=40 captured pre-rebuild is stale. The cold-path restore
     must land at the monotonic tail floor effMaxTop = max(live tail 10290-1040

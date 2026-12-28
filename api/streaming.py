@@ -12724,11 +12724,19 @@ def _merge_display_messages_after_agent_result(
     }
     _cur_idx = next(
         (i for i, m in enumerate(_deduped)
-         if isinstance(m, dict) and m.get('role') == 'user'
-         and (_message_identity(m) == current_user_key
-              or _looks_like_current_user_turn(m, msg_text))),
+         if _active_turn_token_matches(m, _active_turn_identity)),
         None,
     )
+    if _cur_idx is None:
+        # Repeated prompts must anchor on the ACTIVE turn, not the first
+        # historical row with the same text.
+        _cur_idx = _looks_like_current_user_turn_scan(_deduped, msg_text)
+    if _cur_idx is None and current_user_key is not None:
+        _cur_idx = next(
+            (i for i in range(len(_deduped) - 1, -1, -1)
+             if _message_identity(_deduped[i]) == current_user_key),
+            None,
+        )
     if _cur_idx is not None and _prev_steer_keys:
         _moved = []
         _kept = []
@@ -20333,26 +20341,18 @@ def _deliver_gateway_steer(sid: str, result: dict, text: str) -> dict:
 
 
 def _clear_steer_tombstone(sid: str, text: str, steer_id=None) -> None:
-    """Drop delete tombstones for PREVIOUS attempts of this text — never the
-    marker for this attempt's own steer_id. A delete recorded after this
-    attempt's acceptance must survive (the user dismissed it); clearing its
-    own marker would let a later settlement or state sync resurrect the
-    instruction. Runs under the per-session lock — the same one
-    /api/session/delete-steer holds — and re-reads the CURRENT deleted_steers
-    list before changing it, so a concurrent delete from another tab is not
-    clobbered (greptile P1 #4995311054)."""
-    _norm = _steer_deleted_identity(text)
-    _prev_ids = []
+    """Clear only a legacy text-only tombstone for callers without an ID.
+
+    An ID-scoped resend must never remove an earlier attempt's deletion marker:
+    the agent can still return that deleted row when the turn settles. In
+    particular, previous ``session:steer_id`` markers are not cleared here.
+    Legacy callers without an ID retain the old normalized-text behavior, and
+    the per-session lock still prevents concurrent deletes from being clobbered.
+    """
     if steer_id:
-        try:
-            _prevsession = get_session(sid)
-            for _r in (getattr(_prevsession, 'steer_ids', None) or []):
-                if isinstance(_r, dict) and _r.get('steer_id') != str(steer_id) \
-                        and _steer_deleted_identity(_r.get('text')) == _norm:
-                    _prev_ids.append(str(_r.get('steer_id')))
-        except Exception:
-            pass
-    if not _norm and not _prev_ids:
+        return
+    _norm = _steer_deleted_identity(text)
+    if not _norm:
         return
     try:
         with _get_session_agent_lock(sid):
@@ -20361,30 +20361,22 @@ def _clear_steer_tombstone(sid: str, text: str, steer_id=None) -> None:
             except KeyError:
                 return
             _ds = list(getattr(_tsession, "deleted_steers", None) or [])
-            _changed = False
-            if _norm and _norm in _ds:
-                _ds = [d for d in _ds if d != _norm]
-                _changed = True
-            # Clear only previous-attempt dual markers, never this attempt's.
-            for _pid in _prev_ids:
-                _dual = f"{sid}:{_pid}"
-                if _dual in _ds:
-                    _ds = [d for d in _ds if d != _dual]
-                    _changed = True
-            if _changed:
-                _tsession.deleted_steers = _ds
+            if _norm in _ds:
+                _tsession.deleted_steers = [d for d in _ds if d != _norm]
                 _tsession.save()
     except Exception:
         logger.debug("steer tombstone clear failed for session %s", sid, exc_info=True)
 
 
 def _deliver_steer_with_tombstone(sid: str, result: dict, text: str, steer_id=None) -> dict:
-    """Deliver the steer, then clear its delete tombstone ONLY when delivery is
-    accepted. Clearing it up front (the old behavior) meant a re-sent steer that
+    """Deliver the steer, then clear a legacy text-only tombstone ONLY when
+    delivery is accepted. ID-scoped deletion markers are preserved: a resend
+    must not revive an earlier deleted row that the agent may still return.
+    Clearing a tombstone up front (the old behavior) meant a re-sent steer that
     was rejected — no_cached_agent / not_running / stream_dead — still dropped its
     tombstone, so a later settlement merge could resurrect the deleted row
-    (greptile P1 #4995311046). Keeping the deletion until acceptance is what the
-    user expects: a rejected re-send leaves the steer deleted."""
+    (greptile P1 #4995311046). Keeping legacy deletion until acceptance is what
+    the user expects: a rejected re-send leaves the steer deleted."""
     delivered = _deliver_gateway_steer(sid, result, text)
     if isinstance(delivered, dict) and delivered.get("accepted"):
         if steer_id:
@@ -20440,11 +20432,11 @@ def _handle_chat_steer(handler, body: dict) -> bool:
     if not text:
         return bad(handler, "text required")
 
-    # The delete tombstone for this text is cleared ONLY after the steer is
-    # accepted (see _deliver_steer_with_tombstone / _clear_steer_tombstone), so a
-    # rejected re-send keeps its deletion and a concurrent delete from another tab
-    # is not clobbered. The frontend already clears its own browser tombstone on a
-    # fresh send.
+    # Legacy text-only tombstones are cleared ONLY after accepted delivery;
+    # ID-scoped deletion markers are preserved so a resend cannot revive an
+    # earlier deleted row. A rejected re-send and a concurrent delete from
+    # another tab therefore keep their deletion. The frontend already clears
+    # its own browser tombstone on a fresh send.
 
     # A compression rotates agent.session_id without replacing the running
     # worker. Resolve the stream-bound instance BEFORE consulting the reusable

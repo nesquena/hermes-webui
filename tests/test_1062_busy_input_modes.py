@@ -116,7 +116,7 @@ class TestSlashCommandHandlers:
         assert gateway_fallback_idx >= 0
         assert gateway_queue_idx > gateway_fallback_idx
         assert "inp.value" in helper_body
-        assert "if(result&&result.accepted)" in helper_body
+        assert "if(result&&result.accepted&&!inflight.leftover)" in helper_body
         assert "S.pendingFiles=_remaining" in helper_body
         # Toast should differ from interrupt to signal it's the steer path
         assert "_steerFailureMessageKey" in helper_body or "steer_fail_" in helper_body
@@ -149,7 +149,12 @@ class TestSlashCommandHandlers:
         # by identity so files staged during the upload await are preserved. The
         # fallback path restores the draft and keeps staged files available.
         try_body = _source_between(COMMANDS_JS, "async function _trySteer(", "\nasync function cmdTitle")
-        accepted_idx = try_body.find("if(result&&result.accepted)")
+        claim_idx = try_body.find("claim this request's staged files NOW")
+        upload_idx = try_body.find("await _steerTextWithPendingFiles")
+        assert 0 <= claim_idx < upload_idx, (
+            "staged files must be claimed before the slow upload await"
+        )
+        accepted_idx = try_body.find("if(result&&result.accepted&&!inflight.leftover)")
         failure_idx = try_body.find("// Do not fall back to interrupt")
         # Identity-based removal of the delivered snapshot on accepted steer.
         clear_idx = try_body.find("S.pendingFiles=_remaining", accepted_idx)
@@ -344,7 +349,7 @@ class TestSendBusyBranchDispatch:
         assert "_trySteer clears staged files only after /api/chat/steer accepts" in branch
         assert "_clearComposerDraft(S.session.session_id,text" not in branch
         try_body = _source_between(COMMANDS_JS, "async function _trySteer(", "\nasync function cmdTitle")
-        accepted_idx = try_body.find("if(result&&result.accepted)")
+        accepted_idx = try_body.find("if(result&&result.accepted&&!inflight.leftover)")
         failure_idx = try_body.find("// Do not fall back to interrupt")
         clear_idx = try_body.find("S.pendingFiles=_remaining", accepted_idx)
         assert accepted_idx >= 0 and clear_idx > accepted_idx

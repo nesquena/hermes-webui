@@ -1534,20 +1534,31 @@ function _isTouchLikeMessageViewport(el){
   // iOS WebKit is touch (pointer:coarse) but overflow-anchor is inert there, so the
   // refusal's premise fails — treat it like desktop (keep the semantic realign).
   if(_isIOSWebKit()) return false;
-  // Greptile P1: .messages sets overflow-anchor:none in the stylesheet,
-  // so native anchoring is OFF on Android too — a coarse pointer must
-  // not skip the correction assuming native anchoring. A transient
-  // inline 'none' (the realign's own scroll-write, restored next
-  // frame) is NOT permanent — only the CSS-declared value counts.
+  // A realign can temporarily write inline overflowAnchor='none'. Probe the
+  // resting stylesheet value rather than letting that transient inline value
+  // decide whether native anchoring will hold the reader. Restore the inline
+  // value synchronously so the realign's own scroll write is unchanged.
+  let restingActive=null;
   try{
-    if(typeof _browserOverflowAnchorActive==='function'
-       && el.style && el.style.overflowAnchor!=='none'
-       && !_browserOverflowAnchorActive(el)) return false;
-  }catch(_){}
+    if(el&&el.style&&el.style.overflowAnchor==='none'){
+      const inline=el.style.overflowAnchor||'';
+      try{
+        el.style.overflowAnchor='';
+        restingActive=_browserOverflowAnchorActive(el);
+      }finally{
+        el.style.overflowAnchor=inline;
+      }
+    }else{
+      restingActive=_browserOverflowAnchorActive(el);
+    }
+  }catch(_){ restingActive=null; }
+  // The stylesheet's declared none disables native anchoring on Android too;
+  // do not skip the explicit correction merely because the pointer is coarse.
+  if(restingActive===false) return false;
   try{
     if(typeof matchMedia==='function' && matchMedia('(pointer:coarse)').matches) return true;
   }catch(_){}
-  return _browserOverflowAnchorActive(el);
+  return restingActive===null?_browserOverflowAnchorActive(el):restingActive;
 }
 function _suppressBrowserOverflowAnchor(container){
   if(!container||!container.style) return null;
@@ -9126,7 +9137,8 @@ function _watchScrollDirection(){
   const el=(typeof document!=='undefined')?document.getElementById('messages'):null;
   if(el){
     const top=el.scrollTop;
-    const dir=(typeof _readerScrollDir==='number')?_readerScrollDir:0;
+    const directionActive=(typeof _readerScrollDir==='number'&&_readerScrollDir!==0&&performance.now()-_readerScrollDirMs<READER_DIRECTION_WINDOW_MS);
+    const dir=directionActive?_readerScrollDir:0;
     if(_watchLastTop!==null&&dir!==0){
       const delta=top-_watchLastTop;
       // Wrong direction: reader going up but scrollTop moved down, or vice versa.
@@ -9366,6 +9378,9 @@ function _resetScrollDirectionTracker(){
   _scrollPinned=true;
   _nearBottomCount=0;
   _touchStartY=null;
+  _readerScrollDir=0;
+  _readerScrollDirMs=-Infinity;
+  _watchLastTop=null;
   _messageTouchScrollActive=false;
   _lastMessageTouchScrollIntentMs=-Infinity;
   // #4970 review: also clear low-delta wheel intent on session switch, else a
@@ -9529,10 +9544,6 @@ if(typeof window!=='undefined'){
     // Count only when the message pane itself is the scroll target: it is focused,
     // contains the focus, or the pointer is over it (keyboard scroll w/o focus).
     if(a===el||el.contains(a)||el.matches(':hover')){
-      if(typeof _cancelBottomSettle==='function') _cancelBottomSettle();
-      const now=performance.now();
-      // Nested-pane focus (tool output, code block) consumes scroll keys —
-      // such a keydown must not mint transcript re-pin authority (#7494).
       // Resolve the key target first: when focus is on <body> but the pointer
       // hovers the transcript, walking `a` starts outside `el` and never
       // reaches it, so the gate would return false and a queued live-render
@@ -9547,21 +9558,27 @@ if(typeof window!=='undefined'){
       // (#7494 re-gate: PageDown from a nested pane's boundary was undone by
       // the queued live-render restore).
       const keyDir=(e.key==='PageUp'||e.key==='ArrowUp'||e.key==='Home'||((e.key===' '||e.key==='Spacebar')&&e.shiftKey))?-1:1;
-      if(_isTranscriptScrollTarget(keyTarget,el,keyDir)) _captureMessageScrollInputTail(el);
-      _lastMessageKeyScrollIntentMs=now;
-      const bottomDistance=el.scrollHeight-el.scrollTop-el.clientHeight;
-      if(bottomDistance>120) _lastMessageScrollIntentMs=now;
-      // P1 fix: Keyboard scroll-up must cancel the chase and unpin the reader.
-      // Without this, the chase keeps pulling toward the bottom while the reader
-      // is trying to scroll up with the keyboard.
-      if(keyDir===-1 && bottomDistance>1){
-        _cancelBottomSettle();
-        _nearBottomCount=0;
-        _scrollPinned=false;
-        _messageUserUnpinned=true;
-        _messageExplicitDetach=true;
+      // A nested tool/code pane consumes the key. It must not cancel settlement,
+      // mint transcript intent, capture tail authority, or unpin the transcript.
+      const transcriptScrollTarget=_isTranscriptScrollTarget(keyTarget,el,keyDir);
+      if(transcriptScrollTarget){
+        if(typeof _cancelBottomSettle==='function') _cancelBottomSettle();
+        const now=performance.now();
+        _captureMessageScrollInputTail(el);
+        _lastMessageKeyScrollIntentMs=now;
+        const bottomDistance=el.scrollHeight-el.scrollTop-el.clientHeight;
+        if(bottomDistance>120) _lastMessageScrollIntentMs=now;
+        // P1 fix: Keyboard scroll-up must cancel the chase and unpin the reader.
+        // Without this, the chase keeps pulling toward the bottom while the reader
+        // is trying to scroll up with the keyboard.
+        if(keyDir===-1 && bottomDistance>1){
+          _nearBottomCount=0;
+          _scrollPinned=false;
+          _messageUserUnpinned=true;
+          _messageExplicitDetach=true;
+        }
       }
-      }
+    }
   },{capture:true,passive:true});
   let _scrollRaf=0;
   el.addEventListener('scroll',()=>{
@@ -10533,6 +10550,15 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
   // the frame timer and stutters the glide on every token. The velocity persists
   // across frames, so the reader keeps moving smoothly as text streams in.
   if(_smoothFollowRAF) return;
+  // The chase can outlive the initial 150ms programmatic-scroll latch. Stamp
+  // every actual viewport write so its scroll events are not mistaken for
+  // reader scrolling and used to trigger virtualized transcript rebuilds.
+  const stampChaseScrollWrite=()=>{
+    if(typeof _programmaticScroll!=='undefined'&&typeof _programmaticScrollSetAt!=='undefined'){
+      _programmaticScroll=true;
+      _programmaticScrollSetAt=performance.now();
+    }
+  };
   // The momentum floor (GLIDE_MIN_FOLLOW_VELOCITY) keeps the re-arm glide from
   // creeping at ~0 after a small-gap settle, so the catch-up reads as one
   // continuous motion instead of scroll -> pause -> scroll.
@@ -10558,7 +10584,34 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
     if((typeof _recentMessageWheelIntent==='function'&&_recentMessageWheelIntent())
       ||(typeof _recentMessageTouchScrollIntent==='function'&&_recentMessageTouchScrollIntent())
       ||(typeof _recentMessageKeyScrollIntent==='function'&&_recentMessageKeyScrollIntent())){
-      _smoothFollowRAF=0; return;
+      _smoothFollowRAF=0;
+      // A tap is intent too, but releasing it must not strand the reader. Pause
+      // the chase and retry once after the intent window; a fresh chase age is
+      // required so the restarted glide gets its normal minimum run time.
+      el.__smoothChaseStart=0;
+      const retrySid=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||'';
+      const retryDelay=(typeof MESSAGE_TOUCH_SCROLL_SUPPRESS_MS==='number'?MESSAGE_TOUCH_SCROLL_SUPPRESS_MS:1200)+50;
+      if(typeof setTimeout==='function'&&!el.__smoothIntentRetryPending){
+        el.__smoothIntentRetryPending=true;
+        const retry=()=>{
+          el.__smoothIntentRetryPending=false;
+          if(_smoothFollowRAF||_messageUserUnpinned||!_scrollPinned) return;
+          const currentSid=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||'';
+          if(retrySid&&currentSid!==retrySid) return;
+          if(typeof document!=='undefined'&&document.getElementById('messages')!==el) return;
+          if((typeof _recentMessageWheelIntent==='function'&&_recentMessageWheelIntent())
+            ||(typeof _recentMessageTouchScrollIntent==='function'&&_recentMessageTouchScrollIntent())
+            ||(typeof _recentMessageKeyScrollIntent==='function'&&_recentMessageKeyScrollIntent())){
+            el.__smoothIntentRetryPending=true;
+            setTimeout(retry,retryDelay);
+            return;
+          }
+          if(typeof window!=='undefined'&&window._autoScrollFollow===false) return;
+          _smoothFollowBottom(el);
+        };
+        setTimeout(retry,retryDelay);
+      }
+      return;
     }
     if(!_last)_last=ts;
     let dt=(ts-_last)/1000;
@@ -10690,6 +10743,7 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
         _smoothFollowVel=GLIDE_MIN_FOLLOW_VELOCITY;
         _smoothFollowAccel=0;
         el.scrollTop=_tailFloor;
+        stampChaseScrollWrite();
         _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
         _smoothFollowRAF=requestAnimationFrame(step);
         return;
@@ -10735,6 +10789,7 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
       }
       cur=el.__smoothFollowPos;
       el.scrollTop=cur;
+      stampChaseScrollWrite();
       _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
       _smoothFollowRAF=requestAnimationFrame(step);
       return;
@@ -10756,7 +10811,10 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
       if(_isLiveTail && _rawTarget>_tailFloor){
         el.__smoothTailFloor=_rawTarget; el.__smoothTailFloorSid=_floorSid; _tailFloor=_rawTarget;
       }
-      if(target>cur) el.scrollTop=target;
+      if(target>cur){
+        el.scrollTop=target;
+        stampChaseScrollWrite();
+      }
       el.__smoothFollowPos=el.scrollTop;
       // P1 fix: Don't reset velocity to 0 when the chase finishes. Keep the
       // velocity so the next chase (when scrollIfPinned is called again) starts
@@ -10905,6 +10963,7 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
     if(stopOnConverge && diff<0 && _smoothFollowVel < diff*GLIDE_OMEGA) _smoothFollowVel = diff*GLIDE_OMEGA;
     if(!stopOnConverge && _smoothFollowVel<0) _smoothFollowVel=0;
     el.scrollTop = cur + _smoothFollowVel*dt;
+    stampChaseScrollWrite();
     el.__smoothFollowPos=el.scrollTop;
     _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
     _smoothFollowRAF=requestAnimationFrame(step);
@@ -19331,15 +19390,14 @@ function _anchorSceneWorklogGroup(blocks, opts){
 // not the full object: JSON.stringify on a 1109-message row is expensive.
 // Include only the fields that matter for the rebuild decision: role, row_id,
 // content length, tool name, and a content hash for prose rows.
+// The compact live renderer has a separate exact-text/status reuse guard for
+// unchanged prose below; other non-tool rows retain the baseline rebuild path.
 function _anchorSceneToolRenderSignature(row, opts){
   if(!row||row.role!=='tool') return null;
   // Tool rows only: a full-row signature so a changed tool row (corrected result,
   // different args/toolName) is never mistaken for an unchanged one and reused
-  // stale. Non-tool rows (assistant/activity/reasoning) return null and are
-  // rebuilt each render — the shape-signature variant here was an attempt to cut
-  // the per-token worklog rebuild, but it stranded reasoning/prose rows on stale
-  // content and did not measurably reduce the heavy-session typing stall, so it
-  // is reverted to the baseline contract.
+  // stale. Non-tool rows return null here and use the baseline rebuild path,
+  // except for the caller's explicit exact-text/status live-prose guard.
   const lang=(typeof document!=='undefined'&&document.documentElement)?String(document.documentElement.lang||''):'';
   return JSON.stringify([row,opts||{},lang,
     typeof isSimplifiedToolCalling==='function'&&isSimplifiedToolCalling()]);
@@ -19367,26 +19425,34 @@ function _renderAnchorSceneRowsIntoWorklog(group, rows, opts){
   if(!rows || !rows.length) return false;
   const list=_toolWorklogListEl(group);
   if(!group||!list) return false;
+  const streamId=String((opts&&opts.streamId)||group.getAttribute('data-anchor-stream-id')||(typeof S!=='undefined'&&S&&S.activeStreamId)||'').trim();
   const existing=new Map();
   list.querySelectorAll('[data-anchor-scene-row="1"]').forEach(node=>{
-    const key=_transparentLiveRowKey(node,'');
+    const nodeStream=String(node.getAttribute('data-anchor-stream-id')||'').trim();
+    if(streamId&&nodeStream&&nodeStream!==streamId) return;
+    const key=_transparentLiveRowKey(node,streamId);
     if(key) existing.set(key,node);
   });
   const children=[];
   let currentTools=null;
   let toolNodes=[];
+  let toolRowsRefreshed=false;
   const flushTools=()=>{
     if(currentTools){
       const mounted=Array.from(currentTools.querySelectorAll('[data-anchor-row-role="tool"]'));
       const unchanged=mounted.length===toolNodes.length&&mounted.every((node,i)=>node===toolNodes[i]);
       if(!unchanged) _anchorScenePlaceChildren(currentTools,toolNodes);
-      currentTools._anchorSceneToolsStable=unchanged;
+      // A refreshed row keeps its identity but its HTML/status changed. Leave
+      // the stable shortcut off so _syncToolRowsContainer still updates the
+      // derived group label without replacing the unchanged row nodes.
+      currentTools._anchorSceneToolsStable=unchanged&&!toolRowsRefreshed;
     }
     currentTools=null;
     toolNodes=[];
+    toolRowsRefreshed=false;
   };
   for(const row of rows){
-    const key=_anchorSceneDataRowKey(row,'');
+    const key=_anchorSceneDataRowKey(row,streamId);
     const previous=key?existing.get(key):null;
     let node=null;
     let refreshedThinking=false;
@@ -19410,10 +19476,42 @@ function _renderAnchorSceneRowsIntoWorklog(group, rows, opts){
         refreshedThinking=true;
       }
     }
+    if(!node&&row.role==='prose'&&previous&&opts&&opts.live&&!opts.settled&&
+        previous.getAttribute('data-anchor-row-role')==='prose'&&
+        previous._anchorSceneProseText===String(row.text||'')&&
+        previous._anchorSceneRowStatus===String(row.status||'')){
+      // A tool-only status update must not detach unchanged prose. Exact text
+      // and status are the complete inputs to this compact prose renderer.
+      node=previous;
+    }
     if(!node){
       const signature=_anchorSceneToolRenderSignature(row,opts);
-      node=signature&&previous&&previous._anchorToolRenderSignature===signature
-        ? previous : _anchorSceneNodeForRow(row,opts);
+      if(signature&&previous&&row.role==='tool'&&previous._anchorToolRenderSignature!==signature){
+        // A tool completion changes the row payload, not its identity. Refresh
+        // the existing layout unit in place instead of building a replacement
+        // that _anchorScenePlaceChildren will detach on the next reconciliation.
+        const replacement=_anchorSceneNodeForRow(row,opts);
+        if(replacement){
+          const oldCard=previous.querySelector&&previous.querySelector('.tool-card');
+          const wasOpen=!!(oldCard&&oldCard.classList&&oldCard.classList.contains('open'));
+          // Reconcile same-shaped card DOM first; retain the legacy write as a
+          // fallback for structural changes and extracted-function harnesses.
+          if(typeof _refreshToolCardRowInPlace!=='function'||!_refreshToolCardRowInPlace(previous,replacement)){
+            previous.innerHTML=replacement.innerHTML;
+          }
+          if(previous.dataset&&replacement.dataset) Object.assign(previous.dataset,replacement.dataset);
+          previous._tcData=replacement._tcData;
+          const newCard=previous.querySelector&&previous.querySelector('.tool-card');
+          if(wasOpen&&newCard&&newCard.classList) newCard.classList.add('open');
+          node=previous;
+          toolRowsRefreshed=true;
+        }else{
+          node=replacement;
+        }
+      }else{
+        node=signature&&previous&&previous._anchorToolRenderSignature===signature
+          ? previous : _anchorSceneNodeForRow(row,opts);
+      }
       if(signature&&node) node._anchorToolRenderSignature=signature;
     }
     if(refreshedThinking){
@@ -19421,6 +19519,10 @@ function _renderAnchorSceneRowsIntoWorklog(group, rows, opts){
       if(row.local_id) node.setAttribute('data-anchor-local-id',String(row.local_id));
       node.setAttribute('data-anchor-row-role',String(row.role||'activity'));
       node.setAttribute('data-anchor-source-event-type',String(row.source_event_type||''));
+    }
+    if(row.role==='prose'&&node){
+      node._anchorSceneProseText=String(row.text||'');
+      node._anchorSceneRowStatus=String(row.status||'');
     }
     if(!node) continue;
     if(row.role==='tool'){
@@ -19603,21 +19705,18 @@ function _restoreLiveAnchorScrollSnapshotAfterRebuild(scrollSnapshot, scrollRebu
   // queued ownership check: a reader can provide real input before the frame
   // settles, and that input must win over the captured tail position.
   if(!hasHeightGuard&&scrollSnapshot.pinned!==true) return;
-  // First rAF: let the browser lay out the replacement content after the scene
-  // rebuild. Releasing the minHeight pin in this frame would drop it before the
-  // browser has measured the new rows, letting #msgInner collapse and clamping
-  // scrollTop at the reading->thinking flip (the vibration).
+  // The first rAF is the last chance to update layout before paint. Release
+  // the temporary pin and restore synchronously in this callback; the restore
+  // reads the resulting scrollHeight, forcing the new layout instead of
+  // leaving the held min-height visible for a second frame.
   requestAnimationFrame(()=>{
-    // Second rAF: layout is now complete. Release the pin and restore scroll.
-    requestAnimationFrame(()=>{
-      if(hasHeightGuard) scrollRebuildGuard.release();
-      // Only re-restore the unpinned snapshot if the reader is STILL unpinned at
-      // rAF time. If they re-pinned between guard-engage and this frame, the
-      // stale re-restore would yank them back off the bottom (Opus gate finding).
-      if(scrollSnapshot.pinned===true||_messageUserUnpinned){
-        _restoreMessageScrollSnapshotSameFrame(scrollSnapshot);
-      }
-    });
+    if(hasHeightGuard) scrollRebuildGuard.release();
+    // Only re-restore the unpinned snapshot if the reader is STILL unpinned at
+    // rAF time. If they re-pinned between guard-engage and this frame, the
+    // stale re-restore would yank them back off the bottom (Opus gate finding).
+    if(scrollSnapshot.pinned===true||_messageUserUnpinned){
+      _restoreMessageScrollSnapshotSameFrame(scrollSnapshot);
+    }
   });
 }
 function _resetMismatchedLiveAssistantTurnForSession(turn, sessionId){
@@ -19754,6 +19853,16 @@ function _liveSteerCompactSections(blocks, rows, activityKey){
 }
 function renderLiveAnchorActivityScene(streamId, scene, opts){
   opts=opts||{};
+  // A tail-floor spacer is scroll-only layout and can sit between the live turn
+  // and its off-screen shrink reserve. Find the reserve through those spacers so
+  // a new turn does not strand an orphan reserve below the reader's viewport.
+  function reserveBeforeTurn(skipTailFloorSpacers){
+    let prior=turn&&turn.previousElementSibling;
+    while(skipTailFloorSpacers&&prior&&prior.classList&&prior.classList.contains('tail-floor-spacer')){
+      prior=prior.previousElementSibling;
+    }
+    return prior&&prior.dataset&&prior.dataset.anchorScrollReserve==='1'?prior:null;
+  }
   const requestedMode=opts.mode;
   const activeMode=chatActivityMode();
   // The USER's active activity-display mode is authoritative for what gets
@@ -19785,6 +19894,7 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
   const rows=_anchorSceneRowsForRendering(scene,{settled:false});
   $('emptyState').style.display='none';
   let turn=$('liveAssistantTurn');
+  const createdLiveTurn=!turn;
   if(!turn){
     turn=_createAssistantTurn();
     turn.id='liveAssistantTurn';
@@ -19799,7 +19909,12 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
   // #14: capture the turn's current height BEFORE any content removal below, so an
   // empty-scene rebuild holds the real footprint instead of measuring an
   // already-shortened turn after the worklog rows have been wiped.
-  const heldHeight=turn.offsetHeight||0;
+  // Include any off-screen reserve from a previous shrink in the footprint.
+  // The reserve is a sibling before the live turn, so it never becomes a
+  // visible blank shell inside the turn itself.
+  const scrollReserve=reserveBeforeTurn(createdLiveTurn);
+  const reserveHeight=scrollReserve&&scrollReserve.style?Number.parseFloat(scrollReserve.style.height)||0:0;
+  const heldHeight=(turn.offsetHeight||0)+reserveHeight;
   const liveDisclosureState=typeof _captureWorklogDetailDisclosureState==='function'
     ? _captureWorklogDetailDisclosureState(blocks)
     : null;
@@ -19919,7 +20034,9 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
   // is held as a min-height floor until the rAF below confirms real rows painted.
   if(heldHeight>40){
     turn.dataset.anchorBlankPlaceholder='1';
-    turn.style.minHeight=`${heldHeight}px`;
+    // Keep the old total footprint while the rows are wiped: the sibling
+    // reserve plus this turn floor must equal heldHeight, not exceed it.
+    turn.style.minHeight=`${Math.max(0,heldHeight-reserveHeight)}px`;
   }
   _restoreMessageScrollSnapshotSameFrame(scrollSnapshot);
   _restoreLiveAnchorScrollSnapshotAfterRebuild(scrollSnapshot,scrollRebuildGuard);
@@ -19950,7 +20067,34 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
       node.removeAttribute('aria-hidden');
       delete node.dataset.anchorProseFoldPending;
     };
-    const pendingParserNodes=pendingProseNodes.filter(proseNodeHasPendingTail);
+    const handoffProseIds=new Set();
+    rows.forEach((row,index)=>{
+      if(!row)return;
+      const rowId=String(row.local_id||row.row_id||'');
+      if(row.role==='prose'){
+        if(String(row.status||'').toLowerCase()==='completed'&&rowId)handoffProseIds.add(rowId);
+        return;
+      }
+      // A tool/thinking row hands off the immediately preceding prose row.
+      // Only that boundary needs the parser-tail hold; ordinary running prose
+      // must fold incrementally instead of waiting for segment finalization.
+      for(let i=index-1;i>=0;i--){
+        const previous=rows[i];
+        if(previous&&previous.role==='prose'){
+          const previousId=String(previous.local_id||previous.row_id||'');
+          if(previousId)handoffProseIds.add(previousId);
+          break;
+        }
+      }
+    });
+    const pendingParserNodes=pendingProseNodes.filter(node=>{
+      if(!proseNodeHasPendingTail(node))return false;
+      const rowId=node.getAttribute
+        ? (node.getAttribute('data-anchor-row-id')||node.getAttribute('data-anchor-local-id')||'')
+        : (node.dataset&&node.dataset.anchorRowId)||'';
+      // Missing identity is conservatively treated as a handoff.
+      return !rowId||handoffProseIds.has(rowId);
+    });
     // Release caught-up rows even when another row is still pending.
     pendingProseNodes.forEach(node=>{
       if(!proseNodeHasPendingTail(node)) releaseProseFoldNode(node);
@@ -19965,10 +20109,42 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
       return;
     }
     pendingProseNodes.forEach(releaseProseFoldNode);
-    // Real scene rows painted — drop the blank-shell placeholder floor that was
-    // held while the scene had no rows yet.
+    // Real scene rows painted — transfer any shrink into an off-screen
+    // sibling reserve instead of releasing the height and letting the browser
+    // clamp scrollTop upward. The reserve sits before the live turn, outside
+    // the reader's current viewport, and shrinks as real rows grow.
     if(turn.dataset.anchorBlankPlaceholder==='1'){
-      turn.style.minHeight=''; delete turn.dataset.anchorBlankPlaceholder;
+      const messagesEl=$('messages');
+      const readerTop=messagesEl?messagesEl.scrollTop:0;
+      let reserve=reserveBeforeTurn(createdLiveTurn);
+      turn.style.minHeight='';
+      const intrinsicTurnHeight=turn.offsetHeight||0;
+      const desiredReserve=Math.max(0,heldHeight-intrinsicTurnHeight);
+      if(desiredReserve>0){
+        if(!reserve&&turn.parentNode&&typeof turn.parentNode.insertBefore==='function'&&typeof document!=='undefined'&&document.createElement){
+          reserve=document.createElement('div');
+          reserve.dataset.anchorScrollReserve='1';
+          reserve.setAttribute('aria-hidden','true');
+          turn.parentNode.insertBefore(reserve,turn);
+        }
+        if(reserve){
+          reserve.style.height=`${desiredReserve}px`;
+        }else{
+          // Non-DOM harnesses may not have a parent node; retain the old
+          // floor there rather than throwing during a render.
+          turn.style.minHeight=`${desiredReserve}px`;
+        }
+      }else{
+        if(reserve){
+          if(typeof reserve.remove==='function') reserve.remove();
+          else reserve.style.height='0px';
+        }
+        delete turn.dataset.anchorBlankPlaceholder;
+      }
+      if(messagesEl){
+        void messagesEl.scrollHeight;
+        if(messagesEl.scrollTop!==readerTop) messagesEl.scrollTop=readerTop;
+      }
     }
     blocks.querySelectorAll('[data-live-assistant="1"][data-anchor-prose-hide-pending="1"]').forEach(el=>{
       el.classList.add('assistant-segment-worklog-source');
@@ -22908,6 +23084,7 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
   const effMaxTop=Math.max(maxTop,snapMaxTop,tailFloor);
   el.__smoothTailFloor=effMaxTop;
   el.__smoothTailFloorSid=_floorSid;
+  const rebuildDisplaced=prevTop>effMaxTop||el.scrollTop<prevTop-40;
   if(chaseActive||streamingActive){
     // Mid-stream. Two cases, and only one of them needs a write:
     //
@@ -22928,20 +23105,22 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
       // small up that never comes back down). Gap preservation is only
       // for mid-glide readers (>120px behind).
       el.scrollTop=(preBottom<=120)?effMaxTop:Math.max(0,Math.min(effMaxTop-preBottom,effMaxTop));
-    } else if(effMaxTop-preBottom>prevTop+200){
-      // Render-window expansion (done): the pre-expand prevTop maps to the
+    } else if(!streamingActive && effMaxTop-preBottom>prevTop+200){
+      // Non-live render-window expansion (done): the pre-expand prevTop maps to the
       // TOP of the expanded DOM — never restore it. Keep the reader at
       // the tail when near it; gap preservation is only for mid-glide
-      // readers (>120px behind).
+      // readers (>120px behind). A live stream always takes the GREW path
+      // below, even when the append is larger than 200px.
       el.scrollTop=(preBottom<=120)?effMaxTop:Math.max(0,Math.min(effMaxTop-preBottom,effMaxTop));
     } else {
       // GREW: the reader was NOT clamped — preserve the live position and let
       // the chase glide to the new tail. A delayed snapshot can be older than
       // the position the chase has already reached; replaying snapshot.top here
       // moves the reader UP by a pixel and starts the visible vibration.
-      // Without an active chase, retain the existing snapshot restore. With an
-      // active chase, write the live position instead of the older snapshot top.
-      const restoreTop=chaseActive?el.scrollTop:prevTop;
+      // Without an active chase, never replay an older top that is above the
+      // live position. If the live position is behind, the snapshot value is
+      // still available as a downward correction.
+      const restoreTop=chaseActive?el.scrollTop:Math.max(prevTop,el.scrollTop);
       el.scrollTop=Math.min(restoreTop,effMaxTop);
     }
   } else {
@@ -22954,7 +23133,7 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
     if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(el, target);
     else el.scrollTop=target;
   }
-  if(typeof _reapplyBottomRelativeScrollAfterLayout==='function') _reapplyBottomRelativeScrollAfterLayout(el, preBottom);
+  if(rebuildDisplaced&&typeof _reapplyBottomRelativeScrollAfterLayout==='function') _reapplyBottomRelativeScrollAfterLayout(el, preBottom);
   // Sync the tracking vars so sticky-unpin doesn't false-trigger, and keep the pin state.
   _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
   _messageUserUnpinned=false;
@@ -23667,19 +23846,27 @@ function _scrollAfterMessageRender(preserveScroll, scrollSnapshot){
     if(el){
       const preBottom=Number(scrollSnapshot.bottom)||0;
       const maxTop=Math.max(0,el.scrollHeight-el.clientHeight);
+      const preTop=Number(scrollSnapshot.top)||0;
+      const rebuildDisplaced=el.scrollTop<preTop-40;
       // Near the tail, the gap write moves scrollTop UP by preBottom, then
       // the chase glides back down — the bump. Snap to maxTop directly.
       if(preBottom<=120){
         el.scrollTop=maxTop;
         _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
         _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
-        return;
+      } else {
+        el.scrollTop=Math.max(0,Math.min(maxTop-preBottom,maxTop));
+        _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
+        _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
+        if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(el);
+        if(rebuildDisplaced&&typeof _reapplyBottomRelativeScrollAfterLayout==='function') _reapplyBottomRelativeScrollAfterLayout(el, preBottom);
       }
-      el.scrollTop=Math.max(0,Math.min(maxTop-preBottom,maxTop));
-      _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
-      _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
-      if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(el);
-      if(typeof _reapplyBottomRelativeScrollAfterLayout==='function') _reapplyBottomRelativeScrollAfterLayout(el, preBottom);
+      // Keep the existing ResizeObserver settle armed for images/deferred rows
+      // that grow after this render. Its chase:true move preserves an active
+      // glide; explicit=false keeps late-layout writes eased, not hard snaps.
+      if(typeof _settleMessageScrollToBottom==='function'){
+        _settleMessageScrollToBottom(false,false);
+      }
     }
     return;
   }
@@ -23891,6 +24078,14 @@ function _assistantSegmentIsTurnFinal(row, mi){
   const last=segs.length?segs[segs.length-1]:null;
   return !last||String(last.dataset.msgIdx)===String(mi);
 }
+function _commitMessageRenderSwap(host, next){
+  if(!host||!next||host===next) return host||next;
+  // Keep the old transcript mounted until the new rows are ready, then swap
+  // the children in one DOM operation instead of painting an empty container.
+  host.replaceChildren(...Array.from(next.childNodes));
+  return host;
+}
+
 function renderMessages(options){
   _lastMessageRenderAt=performance.now();
   // typeof guard: node harnesses extract renderMessages() without its helpers (#6717).
@@ -23901,7 +24096,13 @@ function renderMessages(options){
   // manually unpinned; both need to restore the reader's position after the DOM
   // rebuild rather than snap to the bottom. (Codex #4006 r3 follow-up.)
   const scrollSnapshot=(preserveScroll||_messageUserUnpinned||_scrollPinned)?_captureMessageScrollSnapshot():null;
-  const inner=$('msgInner');
+  const _msgInnerHost=$('msgInner');
+  const _swapInPlace=!!(options&&options._swapInPlace&&_msgInnerHost&&!S.busy&&!S.activeStreamId&&!_msgNodeRecycleEnabled);
+  let inner=_swapInPlace?document.createElement('div'):_msgInnerHost;
+  const _commitSwapInPlace=()=>{
+    if(!_swapInPlace||inner===_msgInnerHost) return;
+    inner=_commitMessageRenderSwap(_msgInnerHost,inner);
+  };
   const sid=S.session?S.session.session_id:null;
   if(!S.busy&&Array.isArray(S.messages)&&typeof _hydrateIdLinkedHistoricalToolScenes==='function'){
     const activityMode=typeof chatActivityMode==='function'?chatActivityMode():'compact_worklog';
@@ -23968,6 +24169,7 @@ function renderMessages(options){
       }catch(_){ /* fail-safe: a bad block (e.g. _buildTreeDOM overflow) must not abort scroll restore, cache or the caller; the deferred pass keeps the old contained failure */ }
       // #7591: capture ownership before the restore re-arms the latch.
       const recoveryOwnership=_captureMessageRecoveryOwnership();
+      _commitSwapInPlace();
       _scrollAfterMessageRender(preserveScroll, scrollSnapshot);
       if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
       if(_maybeRecoverVirtualizedBlankViewport(options, preserveScroll, virtualWindow, recoveryOwnership)) return;
@@ -24058,10 +24260,10 @@ function renderMessages(options){
   const sessionCompressionSummary=(
     S.session && typeof S.session.compression_anchor_summary==='string'
   ) ? S.session.compression_anchor_summary.trim() : '';
-  const worklogDetailDisclosureState=_captureWorklogDetailDisclosureState(inner);
+  const worklogDetailDisclosureState=_captureWorklogDetailDisclosureState(_msgInnerHost);
   _recycleStash.clear();
   if(_msgNodeRecycleEnabled){
-    for(const child of Array.from(inner.children)){
+    for(const child of Array.from(_msgInnerHost.children)){
       const key=child.dataset&&(child.dataset.recycleKey||child.dataset.msgIdx);
       if(!key) continue;
       if(child.id==='liveAssistantTurn'||child.querySelector&&child.querySelector('#liveAssistantTurn')) continue;
@@ -25874,6 +26076,7 @@ function renderMessages(options){
   // cache-branch call site) so recovery can tell an independent in-flight
   // programmatic write from this render's own.
   const recoveryOwnership=_captureMessageRecoveryOwnership();
+  _commitSwapInPlace();
   _scrollAfterMessageRender(preserveScroll, scrollSnapshot);
   if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
   if(_maybeRecoverVirtualizedBlankViewport(options, preserveScroll, virtualWindow, recoveryOwnership)) return;
@@ -26574,6 +26777,77 @@ function buildToolCard(tc){
   return row;
 }
 
+function _refreshToolCardRowInPlace(existing,replacement){
+  if(existing===replacement) return true;
+  if(!existing||!replacement||!existing.querySelector||!replacement.querySelector||
+     !existing.childNodes||!replacement.childNodes) return false;
+  const oldCard=existing.querySelector('.tool-card');
+  const newCard=replacement.querySelector('.tool-card');
+  const oldHeader=oldCard&&oldCard.querySelector&&oldCard.querySelector('.tool-card-header');
+  const newHeader=newCard&&newCard.querySelector&&newCard.querySelector('.tool-card-header');
+  if(!oldCard||!newCard||!oldHeader||!newHeader||!oldCard.classList) return false;
+  const oldDot=oldHeader.querySelector('.tool-card-running-dot');
+  const newDot=newHeader.querySelector('.tool-card-running-dot');
+  const children=node=>Array.from(node.childNodes||[]).filter(child=>{
+    if(child.nodeType===1&&child.classList&&child.classList.contains('tool-card-running-dot')) return false;
+    return !(child.nodeType===3&&!String(child.nodeValue||'').trim());
+  });
+  const compatible=(a,b)=>{
+    if(a.nodeType!==b.nodeType) return false;
+    if(a.nodeType!==1) return true;
+    if(a.tagName!==b.tagName||!a.getAttribute||!b.getAttribute) return false;
+    if(a!==oldCard&&(a.getAttribute('class')||'')!==(b.getAttribute('class')||'')) return false;
+    if(a===oldCard){
+      const allowed=new Set(['tool-card-running','tool-card-no-detail','tool-card-subagent','tool-card-error','open']);
+      const classes=node=>new Set(String(node.getAttribute('class')||'').split(/\s+/).filter(name=>name&&!allowed.has(name)));
+      const ac=classes(a),bc=classes(b);
+      if(ac.size!==bc.size||!Array.from(ac).every(name=>bc.has(name))) return false;
+    }
+    const ac=children(a),bc=children(b);
+    const aElements=ac.filter(child=>child.nodeType===1),bElements=bc.filter(child=>child.nodeType===1);
+    // A leaf may gain or lose its text node (for example, Running -> empty
+    // transparent status badge). That is a text update, not a structural change.
+    if(aElements.length===0&&bElements.length===0) return true;
+    return ac.length===bc.length&&ac.every((child,i)=>compatible(child,bc[i]));
+  };
+  if(!compatible(oldCard,newCard)) return false;
+  if(oldDot&&!newDot&&typeof oldDot.remove!=='function') return false;
+  if(!oldDot&&newDot&&(typeof newDot.cloneNode!=='function'||typeof oldHeader.insertBefore!=='function')) return false;
+  const wasOpen=oldCard.classList.contains('open');
+  if(oldDot&&!newDot) oldDot.remove();
+  else if(!oldDot&&newDot) oldHeader.insertBefore(newDot.cloneNode(true),oldHeader.querySelector('.tool-card-icon')||null);
+  const preserveAttribute=name=>String(name).startsWith('data-transparent-')||
+    String(name).startsWith('data-live-')||String(name).startsWith('data-anchor-');
+  const sync=(a,b)=>{
+    if(a.nodeType===3){ if(a.nodeValue!==b.nodeValue) a.nodeValue=b.nodeValue; return; }
+    if(a.nodeType!==1) return;
+    for(const attr of Array.from(b.attributes||[])){
+      if(attr.name!=='class') a.setAttribute(attr.name,attr.value);
+    }
+    for(const attr of Array.from(a.attributes||[])){
+      if(attr.name==='class'||preserveAttribute(attr.name)) continue;
+      if(!b.hasAttribute(attr.name)) a.removeAttribute(attr.name);
+    }
+    if(a===oldCard){
+      const nextClasses=new Set(String(b.getAttribute('class')||'').split(/\s+/).filter(Boolean));
+      for(const name of ['tool-card-running','tool-card-no-detail','tool-card-subagent','tool-card-error']){
+        if(nextClasses.has(name)) a.classList.add(name); else a.classList.remove(name);
+      }
+      if(wasOpen) a.classList.add('open');
+    }
+    const ac=children(a),bc=children(b);
+    const aElements=ac.filter(child=>child.nodeType===1),bElements=bc.filter(child=>child.nodeType===1);
+    if(aElements.length===0&&bElements.length===0){
+      const text=String(b.textContent||'');
+      if(a.textContent!==text) a.textContent=text;
+      return;
+    }
+    for(let i=0;i<ac.length;i++) sync(ac[i],bc[i]);
+  };
+  sync(oldCard,newCard);
+  return true;
+}
+
 function _colorDiffLines(text){
   if(typeof text !== 'string') return esc(String(text||''));
   return esc(text).split('\n').map(line=>{
@@ -26803,21 +27077,42 @@ function appendLiveToolCard(tc){
         // snap an expanded row shut and reset its Full/Output tab. The detail-mode
         // is preserved regardless of open state (a user who picked Output then
         // collapsed should still get Output on re-open). (Trifecta O-Bug2 + r2.)
+        let wasOpen=false;
+        let _mode=null;
         try{
           const _oldCard=existing.querySelector('.tool-card,.thinking-card');
-          const _newCard=replacement.querySelector('.tool-card,.thinking-card');
           const _oldDetail=existing.querySelector('.tool-card-detail');
-          const _newDetail=replacement.querySelector('.tool-card-detail');
-          const _mode=_oldDetail&&_oldDetail.getAttribute('data-transparent-detail-mode');
-          if(_newDetail&&_mode){
-            const _tab=_newDetail.querySelector(`.transparent-detail-mode[data-mode="${_mode}"]`);
-            if(_tab) _setTransparentDetailMode(_tab,_mode);
+          wasOpen=!!(_oldCard&&_oldCard.classList&&_oldCard.classList.contains('open'));
+          _mode=_oldDetail&&_oldDetail.getAttribute('data-transparent-detail-mode');
+        }catch(_){ /* state preservation is non-fatal */ }
+        // Keep the transparent row attached while its status/result changes.
+        // replaceWith detaches the layout unit, and whole-row innerHTML also
+        // redraws Running/Ran content. Reconcile same-shaped DOM first; retain
+        // the legacy write only for structural changes and extracted harnesses.
+        if(typeof _refreshToolCardRowInPlace!=='function'||!_refreshToolCardRowInPlace(existing,replacement)){
+          existing.innerHTML=replacement.innerHTML;
+        }
+        if(existing.dataset&&replacement.dataset) Object.assign(existing.dataset,replacement.dataset);
+        existing._tcData=replacement._tcData;
+        if(replacement.attributes&&existing.getAttributeNames){
+          for(const attr of Array.from(replacement.attributes)) existing.setAttribute(attr.name,attr.value);
+          for(const name of existing.getAttributeNames()){
+            if(!replacement.hasAttribute(name)) existing.removeAttribute(name);
           }
-          if(_oldCard&&_newCard&&_oldCard.classList.contains('open')){
-            _setTransparentCardOpen(_newCard,true);
+        }
+        if(existing.dataset) existing.dataset.liveTid=tid;
+        try{
+          const newCard=existing.querySelector&&existing.querySelector('.tool-card,.thinking-card');
+          const newDetail=existing.querySelector&&existing.querySelector('.tool-card-detail');
+          if(newDetail&&_mode){
+            const tab=newDetail.querySelector(`.transparent-detail-mode[data-mode="${_mode}"]`);
+            if(tab) _setTransparentDetailMode(tab,_mode);
           }
-        }catch(_){ /* non-fatal: completion still renders, just collapsed */ }
-        existing.replaceWith(replacement);
+          if(wasOpen&&newCard&&newCard.classList){
+            if(typeof _setTransparentCardOpen==='function') _setTransparentCardOpen(newCard,true);
+            else newCard.classList.add('open');
+          }
+        }catch(_){ /* non-fatal: completion still renders */ }
         _syncTransparentEventControls(turn);
         _moveLiveRunStatusToTurnEnd();
         if(typeof scrollIfPinned==='function') scrollIfPinned();
@@ -26857,10 +27152,11 @@ function appendLiveToolCard(tc){
       replacement.dataset.liveTid=tid;
       const oldCard=existing.querySelector&&existing.querySelector('.tool-card');
       const wasOpen=!!(oldCard&&oldCard.classList&&oldCard.classList.contains('open'));
-      // Keep the row node attached while its status/result changes. Detaching
-      // and re-appending the row creates the blank/redraw around Reading/Read
-      // (and the other single-row Running/Ran/Updated transitions).
-      existing.innerHTML=replacement.innerHTML;
+      // Reconcile the existing card DOM first. Replacing the row's whole
+      // innerHTML preserves its identity but redraws its contents on Running/Ran.
+      if(typeof _refreshToolCardRowInPlace!=='function'||!_refreshToolCardRowInPlace(existing,replacement)){
+        existing.innerHTML=replacement.innerHTML;
+      }
       if(existing.dataset&&replacement.dataset) Object.assign(existing.dataset,replacement.dataset);
       existing._tcData=replacement._tcData;
       if(replacement.attributes&&existing.getAttributeNames){

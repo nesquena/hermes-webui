@@ -17,14 +17,19 @@ import json
 import subprocess
 from pathlib import Path
 
-from tests._jsfn import function_body
+import pytest
+
+from tests._jsfn import function_body, node_config
 
 REPO = Path(__file__).resolve().parents[1]
 CMDS_JS = (REPO / "static" / "commands.js").read_text(encoding="utf-8")
+NODE = node_config()[0]
 
 
 def _run_node(source: str) -> dict:
-    proc = subprocess.run(["node", "-e", source], capture_output=True, text=True)
+    if NODE is None:
+        pytest.skip("node not available")
+    proc = subprocess.run([NODE, "-e", source], capture_output=True, text=True)
     if proc.returncode != 0:
         raise AssertionError(f"node harness failed:\n{proc.stderr}")
     return json.loads(proc.stdout.strip())
@@ -37,6 +42,7 @@ _FUNCS = [
     "_removeSteerIndicator",
     "_markSteerDelivered",
     "_steerIsRendered",
+    "_steerSavedSteerRowMatches",
     "_renderPendingSteerArea",
     "_reappendSteerIndicator",
 ]
@@ -101,6 +107,20 @@ def _steer_harness(ops_js: str) -> str:
 
 
 # --- add / delete lifecycle -------------------------------------------------
+
+def test_legacy_pending_entry_promotes_with_session_scoped_drain_flag():
+    """A legacy pending row has no sessionId; a drain flag keyed by the active
+    session must still promote it instead of leaving its stream row hidden."""
+    m = _run_node(_steer_harness("""
+      window._steerPending.push({text:'Steer 1', permanent:false});
+      window._steerDrainPromoted = new Set(['sess-1|steer 1']);
+      S.messages.push({role:'user', content:'Steer 1', display_kind:'steer'});
+      S.busy = true;
+      _steerIsRendered = () => true;
+      _reappendSteerIndicator();
+    """))
+    assert m["pending"] == [], m
+
 
 def test_steer_add_dedupes_same_text():
     """Adding the same steer text twice must yield ONE pending entry (the
@@ -210,6 +230,34 @@ def test_reappend_does_not_promote_other_session_from_visible_chat():
     assert m["result"]["backFlags"] == [], m["result"]
 
 
+def test_new_processing_cancels_previous_delivered_timer():
+    ops = """
+    _showSteerIndicator('Steer 1');
+    window._steerDrainPromoted = new Set(['sess-1|steer 1']);
+    S.messages = [{ role: 'user', content: 'Steer 1', display_kind: 'steer' }];
+    _reappendSteerIndicator();
+    _showSteerIndicator('Steer 2');
+    window._steerDrainPromoted.add('sess-1|steer 2');
+    _renderPendingSteerArea();
+    _result = { before: window._steerBadgeState, timers: _timers.length };
+    _fireTimers();
+    _result.after = window._steerBadgeState;
+    """
+    m = _run_node(_steer_harness(ops))
+    assert m["result"] == {"before": "processing", "timers": 0, "after": "processing"}, m["result"]
+
+
+def test_delete_last_pending_clears_delivered_badge():
+    ops = """
+    _showSteerIndicator('Steer 1');
+    window._steerBadgeState = 'delivered';
+    _removePendingSteerById(window._steerPending[0].id, 'sess-1');
+    _result = { state: window._steerBadgeState, pending: window._steerPending.length };
+    """
+    m = _run_node(_steer_harness(ops))
+    assert m["result"] == {"state": None, "pending": 0}, m["result"]
+
+
 def test_unmatched_drain_flag_is_pruned_when_pending_entry_is_gone():
     """A deleted or reloaded pending entry must not leave a reusable flag."""
     ops = """
@@ -317,7 +365,7 @@ def test_done_snapshot_captured_before_inline_box_removal():
     src = (pathlib.Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
     done = src[src.index("source.addEventListener('done'"):src.index("source.addEventListener('done'")+12000]
     cap_idx = done.index("const _doneLiveScrollSnapshot")
-    rm_idx = done.index("document.querySelectorAll('.steer-inline-box')")
+    rm_idx = done.index("_removeSteerInlineBoxesForStream(_doneStreamId)")
     assert cap_idx < rm_idx, "snapshot must be captured before inline-box removal"
     assert done.count("const _doneLiveScrollSnapshot") == 1, "single capture, retained through the settled render"
 
@@ -356,16 +404,14 @@ def test_processing_log_retention_cap():
     assert "s.processing_log = log[-200:]" in block, "accumulated log must be capped at 200"
 
 
-def test_clear_steer_tombstone_clears_previous_attempts_only():
-    """Acceptance must clear markers for PREVIOUS attempts of the same text,
-    never the marker for this attempt's own steer_id — a delete recorded
-    after acceptance must survive, or a settlement resurrects the steer."""
+def test_clear_steer_tombstone_preserves_id_scoped_markers():
+    """An ID-scoped resend must not erase an earlier attempt's deletion marker."""
     import pathlib
     src = (pathlib.Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
     clear = src[src.index("def _clear_steer_tombstone"):src.index("def _deliver_steer_with_tombstone")]
-    assert "_r.get('steer_id') != str(steer_id)" in clear, "current attempt's marker must never be cleared"
-    assert "_prev_ids" in clear, "previous-attempt ids must be collected"
-    assert 'f"{sid}:{_pid}"' in clear, "previous-attempt dual markers must be cleared"
+    assert "if steer_id:" in clear
+    assert "_prev_ids" not in clear
+    assert "for _pid in _prev_ids" not in clear
     deliver = src[src.index("def _deliver_steer_with_tombstone"):src.index("def _handle_chat_steer")]
     assert "_clear_steer_tombstone(sid, text, steer_id)" in deliver, "acceptance must pass steer_id"
 
@@ -417,8 +463,11 @@ def test_seed_seeds_steer_counter_and_loadsession_seeds_tombstones():
     assert "window._steerSeqBySid" in seed, "counter must seed from session.steer_ids"
     assert "Math.max(window._steerSeqBySid[sid]||0,_max)" in seed, "counter must not restart below the max"
     sessions = (pathlib.Path(__file__).resolve().parent.parent / "static" / "sessions.js").read_text(encoding="utf-8")
-    load = sessions[sessions.index("async function loadSession"):sessions.index("async function loadSession")+24000]
+    load = sessions[sessions.index("async function loadSession"):]
     assert "_seedSteerTombstonesFromSession" in load, "loadSession must seed tombstones"
+    seed_pos = load.index("_seedSteerTombstonesFromSession")
+    render_pos = load.index("renderMessages(", seed_pos)
+    assert seed_pos < render_pos, "database tombstones must be seeded before the first reload render"
     # The delete filter must check the dual key sid|sid:steer_id.
     filt = cmds[cmds.index("window._applySteerDeleteFilter"):cmds.index("window._applySteerDeleteFilter")+1200]
     assert "curSid+'|'+curSid+':'+m.steer_id" in filt, "filter must check the dual key"
@@ -448,6 +497,16 @@ def test_ispending_extracts_text_parts():
     assert "Array.isArray(_rawC)" in block, "contentText must extract text parts"
     assert "p&&p.text" in block, "part text must be extracted"
     assert "String(m.display_content||m.content||'')" not in block, "bare String() must not be used"
+
+
+def test_pending_steer_render_creates_row_before_style_access():
+    """Normal renders have no recycled row; pending steer hiding must not dereference null."""
+    src = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
+    block = src[src.index("if(isPending){"):src.index("if(isPending){") + 1800]
+    create = block.index("if(!row){")
+    style = block.index("row.style.display='none'")
+    assert create < style
+    assert "row=document.createElement('div')" in block
 
 
 def test_steer_id_is_per_session_integer_counter():
@@ -706,6 +765,41 @@ def test_handled_steers_removed_from_pending_list():
     )
 
 
+def test_settled_saved_row_promotes_without_drain_flag():
+    """done + a saved steer row is sufficient when the Gateway emitted no drain event."""
+    ops = """
+    _showSteerIndicator('Steer 1');
+    S.messages = [{ role: 'user', content: 'Steer 1', display_kind: 'steer' }];
+    _reappendSteerIndicator({ settled: true });
+    _result = window._steerPending.filter(s => !s.permanent).map(s => s.text);
+    """
+    m = _run_node(_steer_harness(ops))
+    assert m["result"] == [], m
+
+
+def test_settled_normal_user_row_does_not_promote_pending_steer():
+    ops = """
+    _showSteerIndicator('Steer 1');
+    S.messages = [{ role: 'user', content: 'Steer 1' }];
+    _reappendSteerIndicator({ settled: true });
+    _result = window._steerPending.filter(s => !s.permanent).map(s => s.text);
+    """
+    m = _run_node(_steer_harness(ops))
+    assert m["result"] == ["Steer 1"], m
+
+
+def test_settled_saved_row_does_not_promote_an_explicit_leftover():
+    ops = """
+    _showSteerIndicator('Steer 1');
+    _steerPendingList()[0].leftover = true;
+    S.messages = [{ role: 'user', content: 'Steer 1', display_kind: 'steer' }];
+    _reappendSteerIndicator({ settled: true });
+    _result = window._steerPending.filter(s => !s.permanent).map(s => s.text);
+    """
+    m = _run_node(_steer_harness(ops))
+    assert m["result"] == ["Steer 1"], m
+
+
 # --- relocation wiring: the top-right toast is GONE, the badge is wired ------
 
 _TRYSTER_FUNCS = [
@@ -927,6 +1021,21 @@ def test_other_session_steers_do_not_render_in_current_composer():
     assert m["result"]["backRowCount"] == 1, (
         "switching back to the owning session must render the pending steer"
     )
+
+
+def test_reappend_does_not_promote_other_session_steer_with_matching_row():
+    """A visible matching row in chat B must not promote chat A's pending steer."""
+    ops = """
+    _showSteerIndicator('Chat A steer');
+    S.session.session_id='sess-2';
+    S.messages = [{ role: 'user', content: 'Chat A steer delivered' }];
+    window._steerDrainPromoted = new Set(['sess-1|chat a steer', 'sess-2|chat a steer']);
+    _reappendSteerIndicator();
+    """
+    m = _run_node(_steer_harness(ops))
+    assert len(m["pending"]) == 1, m
+    assert m["pending"][0]["sessionId"] == "sess-1", m
+    assert m["pending"][0]["permanent"] is False, m
 
 
 def test_legacy_ownerless_steers_still_render():

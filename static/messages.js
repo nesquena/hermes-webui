@@ -2336,6 +2336,7 @@ async function send(){
   // switched chats during the awaits above, the else branch below keeps the
   // turn in that chat's INFLIGHT state and leaves the pane alone.
   const _ownerOnScreenBeforeStart=_isSessionCurrentPane(activeSid);
+  let _stillOnScreen=_ownerOnScreenBeforeStart;
   if(_ownerOnScreenBeforeStart){
   _localVisibleBeforePush=(Array.isArray(S.messages)?S.messages:[]).filter(m=>m&&m.role&&m._source!=='delegation_wakeup').length;
   S.toolCalls=[];  // clear tool calls from previous turn
@@ -2363,7 +2364,7 @@ async function send(){
     // Greptile P1: the paint yield lets the user switch chats. Recheck
     // ownership — if the original chat is no longer on screen, skip the
     // pane render/clear/re-pin (the send itself still proceeds below).
-    const _stillOnScreen=(typeof _isSessionCurrentPane==='function') ? _isSessionCurrentPane(activeSid) : true;
+    _stillOnScreen=(typeof _isSessionCurrentPane==='function') ? _isSessionCurrentPane(activeSid) : true;
     // Re-check the pin AFTER the yield — a manual scroll during the
     // paint wait must not be overridden by the re-pin.
     const _stillPinned=(typeof _scrollPinned!=='undefined'&&_scrollPinned)
@@ -2374,12 +2375,10 @@ async function send(){
       if(_stillPinned && typeof _setMessageScrollToBottom==='function'){
         try{ _setMessageScrollToBottom(true); }catch(_e){}
       }
-    }else{
-      _stripProvisionalUserRows();
     }
     // The prompt is now drawn in the stream — only now is it safe to clear the
     // composer. Clearing earlier made the text vanish for seconds.
-    if(_composerEl){
+    if(_composerEl&&_stillOnScreen){
       // Clear only the UNCHANGED submitted draft. The textarea stays editable
       // through uploadPendingFiles()/the forced-skill lookup, so the user can type
       // a newer draft while files upload; that newer draft belongs to the next send
@@ -2397,36 +2396,38 @@ async function send(){
       if(typeof autoResize==='function')autoResize();
     }
     if(_inflightSubmittedText===_submittedDraftTextForClear)_inflightSubmittedText=null;
-    if(S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;
-    if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
-    else appendThinking('',{pending:true});
+    if(_stillOnScreen&&S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;
+    if(_stillOnScreen){
+      if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
+      else appendThinking('',{pending:true});
+    }
     // First optimistic pass: make the local user turn visible before /api/chat/start
     // can save pending state on the server.
     _runOptionalPreStartUiStep('upsertActiveSessionForLocalTurn.initial', ()=>{
-      if(typeof upsertActiveSessionForLocalTurn==='function'){
+      if(_stillOnScreen&&typeof upsertActiveSessionForLocalTurn==='function'){
         upsertActiveSessionForLocalTurn({title:displayText.slice(0,64),messageCount:S.messages.length,timestampMs:Date.now(),localVisibleBeforePush:_localVisibleBeforePush});
       }
     });
-    optimisticMessages=[...S.messages];
+    optimisticMessages=[...(_stillOnScreen?S.messages:_ownerMessages)];
     INFLIGHT[activeSid]={messages:optimisticMessages,uploaded:uploadedNames,toolCalls:[]};
     if(typeof saveInflightState==='function'){
       saveInflightState(activeSid,{streamId:null,messages:INFLIGHT[activeSid].messages,uploaded:uploadedNames,toolCalls:[]});
     }
     _runOptionalPreStartUiStep('renderSessionListFromCache.initial', ()=>{
-      if(typeof renderSessionListFromCache==='function') renderSessionListFromCache();
+      if(_stillOnScreen&&typeof renderSessionListFromCache==='function') renderSessionListFromCache();
     });
-    _runOptionalPreStartUiStep('startApprovalPolling.prestart', ()=>startApprovalPolling(activeSid));
-    _runOptionalPreStartUiStep('startClarifyPolling.prestart', ()=>startClarifyPolling(activeSid));
-    _runOptionalPreStartUiStep('fetchYoloState.prestart', ()=>_fetchYoloState(activeSid));  // sync YOLO pill with backend state
-    S.activeStreamId = null;  // will be set after stream starts
-    _runOptionalPreStartUiStep('updateSendBtn.prestart', ()=>{
+    if(_stillOnScreen)_runOptionalPreStartUiStep('startApprovalPolling.prestart', ()=>startApprovalPolling(activeSid));
+    if(_stillOnScreen)_runOptionalPreStartUiStep('startClarifyPolling.prestart', ()=>startClarifyPolling(activeSid));
+    if(_stillOnScreen)_runOptionalPreStartUiStep('fetchYoloState.prestart', ()=>_fetchYoloState(activeSid));  // sync YOLO pill with backend state
+    if(_stillOnScreen) S.activeStreamId = null;  // will be set after stream starts
+    if(_stillOnScreen)_runOptionalPreStartUiStep('updateSendBtn.prestart', ()=>{
       if(typeof updateSendBtn==='function') updateSendBtn();
     });
 
     // Set provisional title from user message immediately so session appears
     // in the sidebar right away with a meaningful name. /api/chat/start persists
     // the server-side provisional title and may refine this optimistic text.
-    if(S.session&&(S.session.title==='Untitled'||!S.session.title)){
+    if(_stillOnScreen&&S.session&&(S.session.title==='Untitled'||!S.session.title)){
       const provisionalTitle=displayText.slice(0,64);
       _runOptionalPreStartUiStep('applySessionTitleUpdate.provisional', ()=>{
         applySessionTitleUpdate(activeSid, provisionalTitle, {force:true, rememberProvisional:true});
@@ -2438,11 +2439,11 @@ async function send(){
           upsertActiveSessionForLocalTurn({title:provisionalTitle,messageCount:S.messages.length,timestampMs:Date.now(),localVisibleBeforePush:_localVisibleBeforePush});
         }
       });
-    } else if(typeof upsertActiveSessionForLocalTurn==='function'){
+    } else if(_stillOnScreen&&typeof upsertActiveSessionForLocalTurn==='function'){
       _runOptionalPreStartUiStep('upsertActiveSessionForLocalTurn.titled', ()=>{
         upsertActiveSessionForLocalTurn({title:S.session&&S.session.title||displayText.slice(0,64),messageCount:S.messages.length,timestampMs:Date.now(),localVisibleBeforePush:_localVisibleBeforePush});
       });
-    } else {
+    } else if(_stillOnScreen){
       _runOptionalPreStartUiStep('renderSessionListFromCache.prestart', ()=>{
         renderSessionListFromCache();  // ensure it's visible even if already titled
       });
@@ -2454,13 +2455,14 @@ async function send(){
     // backend never receives the turn.
     const message=preStartError&&preStartError.message?preStartError.message:String(preStartError||'unknown error');
     try{console.warn('[webui] pre-start optimistic UI failed; continuing to /api/chat/start', message);}catch(_){ }
-    if(!S.messages.includes(userMsg)) S.messages.push(userMsg);
-    optimisticMessages=[...S.messages];
+    const _catchMessages=_stillOnScreen?S.messages:_ownerMessages;
+    if(!_catchMessages.includes(userMsg)) _catchMessages.push(userMsg);
+    optimisticMessages=[..._catchMessages];
     INFLIGHT[activeSid]={messages:optimisticMessages,uploaded:uploadedNames,toolCalls:[]};
-    try{setBusy(true);}catch(_){S.busy=true;}
-    if(S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;
-    S.activeStreamId=null;
-    if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
+    if(_stillOnScreen){ try{setBusy(true);}catch(_){S.busy=true;} }
+    if(_stillOnScreen&&S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;
+    if(_stillOnScreen) S.activeStreamId=null;
+    if(_stillOnScreen&&typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
   }
   }else{
     // Off screen: loadSession() shows this turn from INFLIGHT on return.
@@ -2477,7 +2479,7 @@ async function send(){
   let modelStateForPostStart;
   let explicitPickForPostStart;
   try{
-    const _modelState=_ownerOnScreenBeforeStart?_chatPayloadModelState():_ownerModelState;
+    const _modelState=_stillOnScreen?_chatPayloadModelState():_ownerModelState;
     modelStateForPostStart=_modelState;
     const _pendingPick=(typeof _readPendingSessionModel==='function')
       ? _readPendingSessionModel(activeSid)
@@ -2515,9 +2517,9 @@ async function send(){
       session_id:activeSid,message:msgText,
       // S.session.model remains authoritative; the helper only resolves a
       // matching provider fallback for the same outgoing model.
-      model:_modelState.model,workspace:_ownerOnScreenBeforeStart?S.session.workspace:_ownerWorkspace,
+      model:_modelState.model,workspace:_stillOnScreen?S.session.workspace:_ownerWorkspace,
       model_provider:_modelState.model_provider,
-      profile:_ownerOnScreenBeforeStart?(S.activeProfile||S.session.profile||'default'):_ownerProfile,
+      profile:_stillOnScreen?(S.activeProfile||S.session.profile||'default'):_ownerProfile,
       explicit_model_pick:_explicitPick||undefined,
       attachments:uploaded.length?uploaded:undefined,
       moa_config:_pendingMoaConfig?true:undefined,
@@ -6943,6 +6945,16 @@ function _snapToTailIfPinned(snapshot){
   }catch(_){}
 }
 
+  function _removeSteerInlineBoxesForStream(streamId){
+    if(!streamId||typeof document==='undefined') return;
+    document.querySelectorAll('.steer-inline-box').forEach(e=>{
+      const key=e.getAttribute('data-steer-inline')||'';
+      // Inline keys are streamId|normalized-text. Never remove another
+      // chat's boxes when a delayed done callback runs after a chat switch.
+      if(key.startsWith(streamId+'|')) e.remove();
+    });
+  }
+
   function _wireSSE(source){
     // Pinned means pinned: snap to maxTop synchronously after a settle
     // render. Only a manual scroll breaks the pin; an unpinned reader
@@ -7710,7 +7722,7 @@ function _snapToTailIfPinned(snapshot){
         // settled transcript rebuilds — the persisted steer rows take over at
         // their server-side positions. In-place settlement (no full rebuild)
         // would otherwise orphan the boxes inside the finalized turn.
-        try{ document.querySelectorAll('.steer-inline-box').forEach(e=>e.remove()); }catch(_){}
+        try{ _removeSteerInlineBoxesForStream(_doneStreamId); }catch(_){}
         const isActiveSession=_isSessionCurrentPane(activeSid);
         const isSessionViewed=_isSessionActivelyViewed(activeSid);
         const completedSession=d.session||{session_id:activeSid};
@@ -7985,11 +7997,11 @@ function _snapToTailIfPinned(snapshot){
           // collapsing a tall worklog above an unpinned reader moves their answer
           // before the snapshot is taken. Capturing before the first render retains
           // the position the reader was viewing.
-          // Promote only actual drain-flagged steers BEFORE the settle render.
-          // `done` is not proof of processing: never mark every pending entry
-          // permanent. Leftovers restored by pending_steer_leftover remain
-          // editable and deletable in the composer.
-          if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator(); }catch(_){} }
+          // Promote only steers with drain confirmation or a matching saved
+          // transcript row at settlement. `done` alone never promotes every
+          // pending entry: explicit leftovers stay editable and deletable.
+          // The settled option covers Gateway steers consumed without a drain event.
+          if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator({settled:true}); }catch(_){} }
           // Drop only entries already promoted by the drain path. Still-pending
           // entries must stay in the pending list rather than being discarded.
           if(typeof _steerPendingList==='function'&&Array.isArray(window._steerPending)){
@@ -8153,18 +8165,29 @@ function _snapToTailIfPinned(snapshot){
         // chase then creeps). Capture near-bottom/pinned state BEFORE the rebuild;
         // re-pin to the tail AFTER it (below).
         const _el0=document.getElementById('messages');
-        const _wasPinned=!!_el0&&(_el0.scrollHeight-_el0.scrollTop-_el0.clientHeight)<=250;
+        const _canFollowMessageTail=()=>{
+          if(typeof window._autoScrollFollow!=='undefined'&&window._autoScrollFollow===false)return false;
+          if(typeof _isMessageReaderUnpinned==='function'){
+            if(_isMessageReaderUnpinned())return false;
+          }else if(typeof _messageUserUnpinned!=='undefined'&&_messageUserUnpinned)return false;
+          if(typeof _scrollPinned!=='undefined'&&!_scrollPinned)return false;
+          return true;
+        };
+        const _wasPinned=!!_el0&&_canFollowMessageTail()&&(_el0.scrollHeight-_el0.scrollTop-_el0.clientHeight)<=250;
         _applyToAnchor('steer_delivered',d,e);
         if(!Array.isArray(S.messages)) S.messages=[];
         // Dedupe: a steer already rendered as a user row (e.g. a mid-turn reload
         // pulled the persisted row into the window) must not be pushed twice.
         const alreadyRendered=(typeof _steerIsRendered==='function')&&_steerIsRendered({text:txt});
+        const _hadPendingEntry=(window._steerPending||[]).some(s=>s&&!s.permanent&&(!s.sessionId||s.sessionId===sid)&&String(s.text||'').trim().toLowerCase()===txt.toLowerCase());
+        let _steerRowAppended=false;
         if(!alreadyRendered){
           // Push the steer as a committed user row. display_kind='steer' makes
           // _isSteerRow() attach the yellow "Steer" marker; the text head match
           // flips _steerIsRendered() so _reappendSteerIndicator() promotes it out
           // of the pending composer area.
           S.messages.push({role:'user',content:txt,display_kind:'steer',_ts:Date.now()/1000});
+          _steerRowAppended=true;
         }
         // Joe steer bug #2 (2026-12-21): the steer's box must land at the CURRENT
         // END of the live stream — inside the live turn's block sequence — so the
@@ -8241,6 +8264,12 @@ function _snapToTailIfPinned(snapshot){
         }catch(_){}
         if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
         else if(typeof renderMessages==='function'){ try{ renderMessages({preserveScroll:true}); }catch(_e){} }
+        // A reload/other-tab delivery may have no matching local pending entry.
+        // If no inline box owns the new row, explicitly paint it; promotion-only
+        // render scheduling would otherwise leave this page with an invisible row.
+        if(_steerRowAppended&&!_steerInlineKey&&!_hadPendingEntry&&typeof renderMessages==='function'){
+          try{ renderMessages({preserveScroll:true}); }catch(_e){}
+        }
         // Promoted: the pending badge disappears (above) and the steer is
         // now being acted on — show "Processing Steer N" once per second
         // for ten seconds in the main stream, AFTER the final form
@@ -8262,7 +8291,9 @@ function _snapToTailIfPinned(snapshot){
             try{
               const _el=document.getElementById('messages');
               const _streaming=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy));
-              if(!_el||!_streaming) return;
+              const _ownsPane=typeof S!=='undefined'&&S&&S.session&&S.session.session_id===activeSid&&S.activeStreamId===streamId;
+              const _sourceOpen=!source||typeof source.readyState!=='number'||source.readyState===1;
+              if(!_el||!_streaming||!_ownsPane||!_sourceOpen||!_canFollowMessageTail()) return;
               // Cancel any converged-but-short chase + re-pin + glide to the real
               // bottom; _smoothFollowRAF becomes 0 so the recheck is allowed to glide.
               if(typeof _moveMessages==='function') _moveMessages(_el.scrollHeight-_el.clientHeight, {});
