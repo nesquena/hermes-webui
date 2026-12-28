@@ -8177,6 +8177,17 @@ function _snapToTailIfPinned(snapshot){
           return true;
         };
         const _wasPinned=!!_el0&&_canFollowMessageTail()&&(_el0.scrollHeight-_el0.scrollTop-_el0.clientHeight)<=250;
+        // A steer is a segment boundary too. Flush a token that is still waiting
+        // for its deferred render before resetting segmentStart; otherwise the
+        // reset cancels that render and the pre-steer paragraph disappears from
+        // both the live DOM and the anchor registry.
+        const _pendingSteerDisplayText=segmentStart===0
+          ? (_parseStreamState().displayText||'')
+          : _stripXmlToolCalls(assistantText.slice(segmentStart));
+        if((assistantRow&&assistantBody)||String(_pendingSteerDisplayText||'').trim()){
+          if(typeof ensureAssistantRow==='function') ensureAssistantRow(true);
+          if(typeof _flushPendingSegmentRender==='function') _flushPendingSegmentRender({force:true});
+        }
         _applyToAnchor('steer_delivered',d,e);
         if(!Array.isArray(S.messages)) S.messages=[];
         // Dedupe: a steer already rendered as a user row (e.g. a mid-turn reload

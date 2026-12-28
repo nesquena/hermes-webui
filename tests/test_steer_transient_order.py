@@ -413,3 +413,28 @@ def test_two_steer_boundaries_keep_each_response_after_its_box(steer_page):
     positions=[state["pre"],state["one"],state["responseOne"],state["two"],state["responseTwo"]]
     assert all(position>=0 for position in positions), state
     assert positions == sorted(positions), state
+
+
+def test_token_before_steer_is_not_lost_when_steer_precedes_render(steer_page):
+    """A fast token -> steer -> tool sequence must not orphan the token render."""
+    steer_page.evaluate(_COMPACT_SETUP)
+    _emit(steer_page, "token", {
+        "text": "PRE-STEER PARAGRAPH", "session_id": "probe", "stream_id": "stream-probe",
+    })
+    _emit(steer_page, "steer_delivered", {
+        "text": "STEER TEXT", "session_id": "probe", "stream_id": "stream-probe", "phase": "drain",
+    })
+    _emit(steer_page, "tool", {
+        "name": "terminal", "tid": "qa-tool", "args": {"command": "pwd"},
+        "session_id": "probe", "stream_id": "stream-probe",
+    })
+    steer_page.wait_for_timeout(300)
+    state = steer_page.evaluate("""() => {
+      const blocks=document.querySelector('#liveAssistantTurn .assistant-turn-blocks');
+      const visible=(el)=>!!el&&el.isConnected&&!!el.getClientRects().length&&!el.hidden&&getComputedStyle(el).display!=='none';
+      const visibleText=blocks?Array.from(blocks.querySelectorAll('.assistant-segment,.tool-card-row,.steer-inline-box'))
+        .filter(visible).map(el=>el.innerText||el.textContent||'').join(' '):'';
+      return {visibleText:visibleText.replace(/\\s+/g,' '),toolVisible:visibleText.includes('Running pwd')};
+    }""")
+    assert "PRE-STEER PARAGRAPH" in state["visibleText"], state
+    assert state["toolVisible"], state
