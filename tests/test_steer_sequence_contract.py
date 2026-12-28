@@ -142,6 +142,26 @@ def test_same_text_steer_activations_use_distinct_attempt_ids():
     ], events
 
 
+def test_reinstall_does_not_reuse_an_old_same_text_acceptance_id():
+    events = []
+    agent = SimpleNamespace()
+    streaming._install_webui_steer_hooks(
+        agent, lambda event, data: events.append((event, data)), "session-1"
+    )
+    streaming._emit_acceptance(agent, "inspect", steer_id="1")
+
+    # A cached agent can be reinstalled for a later turn with a new attempt.
+    streaming._install_webui_steer_hooks(
+        agent, lambda event, data: events.append((event, data)), "session-1"
+    )
+    streaming._emit_acceptance(agent, "inspect", steer_id="2")
+    agent._webui_steer_activated("inspect")
+
+    assert [data.get("steer_id") for event, data in events if data["phase"] == "drain"] == [
+        "2"
+    ], events
+
+
 def test_completion_returns_never_drained_steer_as_leftover(worker_scene):
     scene = worker_scene
 

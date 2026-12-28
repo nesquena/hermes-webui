@@ -15014,8 +15014,10 @@ def _install_webui_steer_hooks(agent, put, session_id):
     agent._webui_steer_emitted = set()
     agent._webui_steer_unpromoted = []
     agent._webui_steer_leftover_results = []
-    if not isinstance(getattr(agent, '_webui_steer_acceptance_records', None), list):
-        agent._webui_steer_acceptance_records = []
+    # These acceptance records are per-turn runtime state. A cached agent can
+    # be reinstalled for a later turn; stale records must not claim a new
+    # same-text attempt. Durable session.steer_ids metadata is separate.
+    agent._webui_steer_acceptance_records = []
 
     def _webui_steer_activated(_steer_text):
         if not _steer_text:
