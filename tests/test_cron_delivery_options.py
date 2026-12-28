@@ -7,12 +7,50 @@ import json
 import urllib.request
 import urllib.error
 
+import pytest
+import yaml
+
 from tests._pytest_port import BASE
+from tests.conftest import TEST_STATE_DIR
+
+# The picker lists messaging platforms from the Agent's plugin platform
+# registry. The Agent gives each plugin's import + register() a deadline
+# (``plugins.load_timeout_seconds``, 10 s by default) and skips a plugin that
+# overruns it for the life of the process. The test server's first call to this
+# endpoint runs that discovery, so on a cold, loaded host a heavy platform
+# plugin could overrun, drop out of the list, and make the first request outlast
+# the client timeout. Give this module's discovery a generous deadline and a long
+# first request so the results don't depend on host load. Production keeps the
+# Agent's default.
+_PLUGIN_LOAD_DEADLINE_S = 120
+_FIRST_REQUEST_TIMEOUT_S = 180
 
 
-def get(path):
-    with urllib.request.urlopen(BASE + path, timeout=10) as r:
+def get(path, timeout=10):
+    with urllib.request.urlopen(BASE + path, timeout=timeout) as r:
         return json.loads(r.read()), r.status
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _plugin_discovery_independent_of_host_load():
+    path = TEST_STATE_DIR / "config.yaml"
+    original = path.read_bytes() if path.exists() else None
+    data = yaml.safe_load(original.decode("utf-8")) if original else None
+    if not isinstance(data, dict):
+        data = {}
+    plugins = dict(data["plugins"]) if isinstance(data.get("plugins"), dict) else {}
+    plugins["load_timeout_seconds"] = _PLUGIN_LOAD_DEADLINE_S
+    data["plugins"] = plugins
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    try:
+        get("/api/crons/delivery-options", timeout=_FIRST_REQUEST_TIMEOUT_S)
+        yield
+    finally:
+        if original is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(original)
 
 
 def test_delivery_options_returns_200():
