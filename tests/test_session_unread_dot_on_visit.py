@@ -774,3 +774,25 @@ def test_delayed_row_covered_by_the_visit_keeps_a_newer_completion_marker(mark):
     # A marker from another tab may reach this tab's cache only later.
     assert out["marker"] is True or mark == _MARK_IN_ANOTHER_TAB
     assert out["unreadAfterReload"] is True
+
+
+def test_row_without_a_generation_does_not_raise_a_later_generation():
+    """A list row that carries no transcript_generation is generation 0. Its raw
+    count must not become the watermark of the open session's generation, while
+    the visit still counts for it when the session is generation 0 itself."""
+    listed = _row(1591, 1316, last=100.0)
+    del listed["transcript_generation"]
+    viewed_before = {"message_count": 30, "transcript_generation": 0}
+    # The row lands again while the session is still open in an unfocused tab.
+    still_open = "S = {session: DETAIL}; _isSessionActivelyViewedForList = () => false;"
+    for generation, viewed in ((3, 40), (0, 1591)):
+        detail = _detail(40, last=200.0, generation=generation)
+        out = _run_node(_count_units_script(
+            listed=listed,
+            detail=detail,
+            viewed_before=viewed_before,
+            before_poll=still_open.replace("DETAIL", json.dumps(detail)),
+        ))
+        expected = {"message_count": viewed, "transcript_generation": generation}
+        assert out["viewed"] == expected
+        assert out["viewedAfterPoll"] == expected

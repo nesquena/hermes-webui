@@ -1574,6 +1574,7 @@ function _acknowledgeSessionVisit(sid, messageCount = 0, lastMessageAt = 0, back
   // transcript generation and has no activity newer than the transcript the
   // user just saw, its count describes that same transcript, so acknowledge
   // it too. Otherwise the row reads unread again after the visit (#9692).
+  // A row without a generation is generation 0, not the open session's.
   const listed = (typeof _allSessions !== 'undefined' && Array.isArray(_allSessions))
     ? _allSessions.find((s) => s && s.session_id === sid) : null;
   const listedCount = Number(listed && listed.message_count);
@@ -1581,7 +1582,7 @@ function _acknowledgeSessionVisit(sid, messageCount = 0, lastMessageAt = 0, back
   if (
     listed && Number.isFinite(listedCount) && listedCount > (Number(messageCount) || 0)
     && listedLast > 0 && listedLast <= (Number(lastMessageAt) || 0)
-    && _sessionTranscriptGenerationForUnread(sid, listed.transcript_generation)
+    && _sessionTranscriptGenerationForUnread(sid, listed.transcript_generation || 0)
       === _sessionTranscriptGenerationForUnread(sid)
   ) {
     messageCount = listedCount;
@@ -2174,7 +2175,7 @@ function _markPollingCompletionUnreadTransitions(sessions) {
     const coveredByVisit = Boolean(
       visitAck && !isStreaming && !cronRunning
       && lastMessageAt > 0 && lastMessageAt <= visitAck.last_message_at
-      && _sessionTranscriptGenerationForUnread(sid, s.transcript_generation)
+      && _sessionTranscriptGenerationForUnread(sid, s.transcript_generation || 0)
         === visitAck.transcript_generation
     );
     if (coveredByVisit) {
