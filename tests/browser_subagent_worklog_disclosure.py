@@ -306,6 +306,97 @@ def _run_checks(page, fixtures: dict[str, dict], screenshot_dir: Path | None) ->
     if outer_switch["outerCollapsed"] is not True or outer_switch["outerAria"] != "false":
         failures.append(f"check4: explicit outer close lost after switch-back: {outer_switch}")
 
+    # Check 5: Loading earlier messages and a sliding window on a later visit must not
+    # reopen a collapsed running tool group or swap state onto another group.
+    turn1 = [
+        {"role": "user", "content": "First pass"},
+        _tool_call(11), _tool_result(11),
+        _tool_call(12), _tool_result(12),
+        FINAL_ANSWER,
+    ]
+    turn2 = [
+        {"role": "user", "content": "Second pass"},
+        _tool_call(13), _tool_result(13),
+        _tool_call(14), _tool_result(14),
+    ]
+    turn3 = [
+        {"role": "user", "content": "Third pass"},
+        _tool_call(15), _tool_result(15),
+        _tool_call(16), _tool_result(16),
+    ]
+
+    def inspect_all_inner() -> list[dict]:
+        return page.evaluate("""() =>
+          Array.from(document.querySelectorAll('#msgInner .tool-group[data-tool-worklog-tool-group="1"]')).map(tg => ({
+            open: tg.classList.contains('open'),
+            collapsed: tg.classList.contains('tool-worklog-tool-group-collapsed'),
+            aria: tg.querySelector('.tool-group-head,.tool-worklog-tool-group-head')?.getAttribute('aria-expanded'),
+          }))
+        """)
+
+    reset_browser_state()
+    fixtures["child-running"]["messages"] = list(turn2)
+    fixtures["child-running"]["all_messages"] = list(turn1 + turn2)
+    fixtures["child-running"]["messages_truncated"] = True
+    fixtures["child-running"]["messages_offset"] = len(turn1)
+    fixtures["child-running"]["session"]["message_count"] = len(turn1 + turn2)
+    fixtures["child-running"]["session"]["updated_at"] = 1700000210.0
+    nav("other-webui")
+    nav("child-running", force=True)
+    after_collapse_t2 = explicitly_close_inner()
+    if after_collapse_t2["innerOpen"] is not False:
+        failures.append(f"check5: failed to collapse Turn 2 inner group: {after_collapse_t2}")
+
+    # Trigger real _loadOlderMessages() to prepend Turn 1 in-place.
+    page.evaluate("() => _loadOlderMessages()")
+    ok_prep = _wait_until(
+        page,
+        "() => document.querySelectorAll('#msgInner .tool-worklog-group').length === 2",
+    )
+    if not ok_prep:
+        failures.append("check5: _loadOlderMessages did not render both worklog groups")
+    else:
+        page.wait_for_timeout(150)
+        # Expand Turn 1's outer worklog if deferred so both inner tool groups can be inspected.
+        if page.locator("#msgInner .tool-worklog-group").first.evaluate("el => el.classList.contains('tool-call-group-collapsed')"):
+            page.locator("#msgInner .tool-worklog-summary").first.click()
+            page.wait_for_timeout(150)
+        after_prepend = inspect_all_inner()
+        if len(after_prepend) != 2 or after_prepend[0]["open"] is not False or after_prepend[1]["open"] is not False:
+            failures.append(f"check5: prepending earlier messages reopened collapsed Turn 2 or leaked state: {after_prepend}")
+
+        # Explicitly open Turn 1 inner group (saved 'open') and ensure Turn 2 inner group is explicitly closed.
+        page.locator("#msgInner .tool-group-head").first.click()
+        page.wait_for_timeout(120)
+        t2_now = inspect_all_inner()
+        if len(t2_now) == 2 and t2_now[1]["open"]:
+            page.locator("#msgInner .tool-group-head").nth(1).click()
+            page.wait_for_timeout(120)
+
+        # Slide the loaded window forward on a later visit: [Turn 2 settled, Turn 3 running].
+        nav("other-webui")
+        fixtures["child-running"]["messages"] = list(turn2 + [FINAL_ANSWER] + turn3)
+        fixtures["child-running"].pop("all_messages", None)
+        fixtures["child-running"]["messages_truncated"] = True
+        fixtures["child-running"]["messages_offset"] = len(turn1)
+        fixtures["child-running"]["session"]["message_count"] = len(turn1 + turn2 + [FINAL_ANSWER] + turn3)
+        fixtures["child-running"]["session"]["updated_at"] = 1700000250.0
+        nav("child-running", force=True)
+        if page.locator("#msgInner .tool-worklog-group").first.evaluate("el => el.classList.contains('tool-call-group-collapsed')"):
+            page.locator("#msgInner .tool-worklog-summary").first.click()
+            page.wait_for_timeout(150)
+        after_slide = inspect_all_inner()
+        if len(after_slide) != 2 or after_slide[0]["open"] is not False or after_slide[1]["open"] is not True:
+            failures.append(f"check5: sliding window swapped saved disclosure across groups: {after_slide}")
+
+    # Restore child-running fixture
+    fixtures["child-running"].pop("all_messages", None)
+    fixtures["child-running"].pop("messages_truncated", None)
+    fixtures["child-running"].pop("messages_offset", None)
+    fixtures["child-running"]["messages"] = list(THREE_TOOL_ONLY)
+    fixtures["child-running"]["session"]["message_count"] = len(THREE_TOOL_ONLY)
+    fixtures["child-running"]["session"]["updated_at"] = 1700000100.0
+
     return failures
 
 
@@ -389,9 +480,17 @@ def main(argv: list[str] | None = None) -> int:
                     fx = fixtures[sid]
                     sess = dict(fx["session"])
                     if (qs.get("messages") or ["0"])[0] == "1":
-                        sess["messages"] = list(fx["messages"])
-                        sess["_messages_truncated"] = False
-                        sess["_messages_offset"] = 0
+                        all_msgs = fx.get("all_messages")
+                        msg_limit = int((qs.get("msg_limit") or ["0"])[0] or 0)
+                        has_before = "msg_before" in qs
+                        if all_msgs and (has_before or msg_limit > 30):
+                            sess["messages"] = list(all_msgs)
+                            sess["_messages_truncated"] = False
+                            sess["_messages_offset"] = 0
+                        else:
+                            sess["messages"] = list(fx["messages"])
+                            sess["_messages_truncated"] = bool(fx.get("messages_truncated", False))
+                            sess["_messages_offset"] = int(fx.get("messages_offset", 0))
                     route.fulfill(status=200, content_type="application/json", body=json.dumps({"session": sess}))
                     return
                 route.continue_()

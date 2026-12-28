@@ -71,6 +71,7 @@ def _production_disclosure_prelude() -> str:
         "_assistantThinkingBelongsInWorklog",
         "_setWorklogDetailDisclosureOpen",
         "_worklogDetailDisclosureIsOpen",
+        "_worklogDetailHashKey",
         "_worklogDetailBaseKey",
         "_worklogDetailDisclosureKeyForElement",
         "_captureWorklogDetailDisclosureState",
@@ -79,6 +80,7 @@ def _production_disclosure_prelude() -> str:
         "_toggleToolWorklogGroup",
         "_filterNewWorklogTools",
         "_toolIdentity",
+        "_toolDisclosureIdentity",
         "_appendWorklogStep",
     ]
     optional = (
@@ -136,7 +138,8 @@ def _production_disclosure_prelude() -> str:
         function buildToolCard(tc) {{
           const row = document.createElement('div');
           row.className = 'tool-card-row';
-          row.setAttribute('data-tool-id', tc.tid || tc.id || tc.tool_call_id || '');
+          const dk = typeof _toolDisclosureIdentity === 'function' ? _toolDisclosureIdentity(tc) : '';
+          if (dk) row.setAttribute('data-tool-disclosure-key', dk);
           return row;
         }}
         function _syncToolRowsContainer(tools) {{
@@ -318,3 +321,160 @@ def test_explicit_outer_open_on_answered_turn_does_not_force_inner_open_after_sw
     res = _run(ENDED_SUBAGENT, settled_msgs, body)
     assert res["outerCollapsed"] is False
     assert res["inner"] == {"open": False, "collapsed": True, "aria": "false"}
+
+
+TURN1 = [
+    USER,
+    _tool_only_call(1), _tool_result(1),
+    _tool_only_call(2), _tool_result(2),
+    ANSWER,
+]
+TURN2 = [
+    USER,
+    _tool_only_call(3), _tool_result(3),
+    _tool_only_call(4), _tool_result(4),
+]
+TURN3 = [
+    USER,
+    _tool_only_call(5), _tool_result(5),
+    _tool_only_call(6), _tool_result(6),
+]
+
+
+def _tool_only_call_without_id(name: str = "terminal") -> dict:
+    return {
+        "role": "assistant",
+        "content": "",
+        "reasoning": "",
+        "tool_calls": [{"id": "", "function": {"name": name, "arguments": "{}"}}],
+    }
+
+
+def test_prepending_earlier_messages_keeps_running_collapse_and_does_not_leak_to_older_group():
+    body = f"""
+        const tgBefore = elements.msgInner.querySelector('.tool-group[data-tool-worklog-tool-group="1"]');
+        _toggleInnerClosed(tgBefore);
+        // Prepend earlier Turn 1 in-place (as _loadOlderMessages does).
+        S.messages = {json.dumps(TURN1 + TURN2)};
+        renderMessages();
+        const afterClosePrepend = elements.msgInner.querySelectorAll('.tool-group[data-tool-worklog-tool-group="1"]').map(tg => ({{
+          open: tg.classList.contains('open'),
+          saved: typeof _readToolGroupDisclosureState === 'function' ? _readToolGroupDisclosureState(tg) : null,
+        }}));
+        // Verify the inverse: explicit OPEN on Turn 2 must not leak onto prepended Turn 1.
+        localStorage.clear();
+        _wipeDom();
+        S = {{ session: {json.dumps(RUNNING_SUBAGENT)}, messages: {json.dumps(TURN2)}, toolCalls: [], busy: false }};
+        renderMessages();
+        const tg2 = elements.msgInner.querySelector('.tool-group[data-tool-worklog-tool-group="1"]');
+        const head2 = tg2.querySelector('.tool-group-head');
+        _toggleToolWorklogGroup(head2);
+        _toggleToolWorklogGroup(head2);
+        S.messages = {json.dumps(TURN1 + TURN2)};
+        renderMessages();
+        const afterOpenPrepend = elements.msgInner.querySelectorAll('.tool-group[data-tool-worklog-tool-group="1"]').map(tg => ({{
+          open: tg.classList.contains('open'),
+          saved: typeof _readToolGroupDisclosureState === 'function' ? _readToolGroupDisclosureState(tg) : null,
+        }}));
+        console.log(JSON.stringify({{ afterClosePrepend, afterOpenPrepend }}));
+    """
+    res = _run(RUNNING_SUBAGENT, TURN2, body)
+    assert res["afterClosePrepend"] == [
+        {"open": False, "saved": None},
+        {"open": False, "saved": "closed"},
+    ]
+    assert res["afterOpenPrepend"] == [
+        {"open": False, "saved": None},
+        {"open": True, "saved": "open"},
+    ]
+
+
+def test_shifted_window_on_later_visit_does_not_swap_state_between_groups():
+    body = f"""
+        const tgs1 = elements.msgInner.querySelectorAll('.tool-group[data-tool-worklog-tool-group="1"]');
+        // Explicitly open Turn 1 inner group and explicitly collapse Turn 2 inner group.
+        _toggleToolWorklogGroup(tgs1[0].querySelector('.tool-group-head'));
+        _toggleInnerClosed(tgs1[1]);
+        // Later visit: fresh DOM, window slid forward to [Turn 2 settled, Turn 3 running].
+        _wipeDom();
+        S = {{ session: {json.dumps(RUNNING_SUBAGENT)}, messages: {json.dumps(TURN2 + [ANSWER] + TURN3)}, toolCalls: [], busy: false }};
+        renderMessages();
+        const tgs2 = elements.msgInner.querySelectorAll('.tool-group[data-tool-worklog-tool-group="1"]').map(tg => ({{
+          open: tg.classList.contains('open'),
+          collapsed: tg.classList.contains('tool-worklog-tool-group-collapsed'),
+          saved: typeof _readToolGroupDisclosureState === 'function' ? _readToolGroupDisclosureState(tg) : null,
+        }}));
+        console.log(JSON.stringify(tgs2));
+    """
+    res = _run(RUNNING_SUBAGENT, TURN1 + TURN2, body)
+    assert res == [
+        {"open": False, "collapsed": True, "saved": "closed"},
+        {"open": True, "collapsed": False, "saved": None},
+    ]
+
+
+def test_appending_tools_and_live_to_settled_keep_same_durable_tool_group_key():
+    extended = [*TURN2, _tool_only_call(7), _tool_result(7), _tool_only_call(8), _tool_result(8)]
+    settled = [*extended, ANSWER]
+    body = f"""
+        const tgInitial = elements.msgInner.querySelector('.tool-group[data-tool-worklog-tool-group="1"]');
+        const keyInitial = _toolGroupDisclosureKey(tgInitial);
+        const liveTg = document.createElement('div');
+        liveTg.className = 'tool-group';
+        liveTg.setAttribute('data-tool-worklog-tool-group', '1');
+        const liveRow = document.createElement('div');
+        liveRow.className = 'tool-card-row';
+        liveRow.setAttribute('data-live-tid', 't3');
+        liveTg.appendChild(liveRow);
+        const keyLive = _toolGroupDisclosureKey(liveTg);
+        _toggleInnerClosed(tgInitial);
+        S.messages = {json.dumps(extended)};
+        renderMessages();
+        const tgExtended = elements.msgInner.querySelector('.tool-group[data-tool-worklog-tool-group="1"]');
+        const keyExtended = _toolGroupDisclosureKey(tgExtended);
+        const openExtended = tgExtended.classList.contains('open');
+        _wipeDom();
+        S = {{ session: {json.dumps(ENDED_SUBAGENT)}, messages: {json.dumps(settled)}, toolCalls: [], busy: false }};
+        renderMessages();
+        const tgSettled = elements.msgInner.querySelector('.tool-group[data-tool-worklog-tool-group="1"]');
+        const keySettled = _toolGroupDisclosureKey(tgSettled);
+        const openSettled = tgSettled.classList.contains('open');
+        console.log(JSON.stringify({{ keyLive, keyInitial, keyExtended, keySettled, openExtended, openSettled }}));
+    """
+    res = _run(RUNNING_SUBAGENT, TURN2, body)
+    assert res["keyLive"] == res["keyInitial"] == res["keyExtended"] == res["keySettled"]
+    assert "assistant:" not in res["keyInitial"]
+    assert res["openExtended"] is False
+    assert res["openSettled"] is False
+
+
+def test_tool_group_without_durable_identity_is_not_persisted_to_storage():
+    no_id_turn = [USER, _tool_only_call_without_id("terminal"), _tool_only_call_without_id("read_file")]
+    other_no_id_turn = [USER, _tool_only_call_without_id("search_files"), _tool_only_call_without_id("patch")]
+    body = f"""
+        const tg = elements.msgInner.querySelector('.tool-group[data-tool-worklog-tool-group="1"]');
+        const keyNoId = _toolGroupDisclosureKey(tg);
+        _toggleInnerClosed(tg);
+        const storeKeys = Object.keys(_store);
+        _wipeDom();
+        S = {{ session: {json.dumps(RUNNING_SUBAGENT)}, messages: {json.dumps(other_no_id_turn)}, toolCalls: [], busy: false }};
+        renderMessages();
+        const laterOpen = elements.msgInner.querySelector('.tool-group[data-tool-worklog-tool-group="1"]').classList.contains('open');
+        const streamWg = document.createElement('div');
+        streamWg.className = 'tool-worklog-group';
+        streamWg.setAttribute('data-tool-worklog-group', '1');
+        streamWg.setAttribute('data-anchor-stream-id', 'stream-abc');
+        streamWg.setAttribute('data-activity-disclosure-key', 'assistant:1');
+        const streamTg = document.createElement('div');
+        streamTg.className = 'tool-group';
+        streamTg.setAttribute('data-tool-worklog-tool-group', '1');
+        streamTg.setAttribute('data-tool-group-disclosure-key', 'step:0');
+        streamWg.appendChild(streamTg);
+        const keyWithStream = _toolGroupDisclosureKey(streamTg);
+        console.log(JSON.stringify({{ keyNoId, storeKeys, laterOpen, keyWithStream }}));
+    """
+    res = _run(RUNNING_SUBAGENT, no_id_turn, body)
+    assert res["keyNoId"] == ""
+    assert res["storeKeys"] == []
+    assert res["laterOpen"] is True
+    assert res["keyWithStream"] == "tool-group:stream:stream-abc:step:0"

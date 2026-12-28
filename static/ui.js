@@ -16376,17 +16376,25 @@ function _subagentOpenWorklogTurn(inner){
   const answered=!!last&&last.role==='assistant'&&!(Array.isArray(last.tool_calls)&&last.tool_calls.length)&&!!String(msgContent(last)||'').trim();
   return answered?null:lastTurn;
 }
-// Persist explicit user toggles on inner worklog tool groups separately from auto-open.
+// Key persisted inner tool-group choices by durable tool-call or stream identity, never window index.
 function _toolGroupDisclosureKey(tg){
-  if(!tg) return '';
-  if(typeof _worklogDetailBaseKey==='function'){
-    const base=_worklogDetailBaseKey(tg);
-    if(base&&!base.startsWith('tool-group::')) return base;
+  if(!tg||!tg.querySelectorAll) return '';
+  const rows=tg.querySelectorAll('.tool-card-row');
+  for(let i=0;i<rows.length;i++){
+    const row=rows[i];
+    if(!row||!row.getAttribute) continue;
+    const dk=String(row.getAttribute('data-tool-disclosure-key')||'').trim();
+    if(dk.startsWith('id:')&&dk.length>3) return `tool-group:call:${dk.slice(3)}`;
+    const tid=String(row.getAttribute('data-live-tid')||row.getAttribute('data-tool-call-id')||row.getAttribute('data-tool-id')||'').trim();
+    if(tid) return `tool-group:call:${tid}`;
   }
-  const activity=tg.closest&&tg.closest('.agent-activity-group,.tool-worklog-group[data-tool-worklog-group="1"],.tool-call-group[data-tool-call-group="1"]');
-  const scope=(activity&&(activity.getAttribute('data-activity-disclosure-key')||activity.getAttribute('data-tool-worklog-key')))||'';
-  const step=(tg.getAttribute&&tg.getAttribute('data-tool-group-disclosure-key'))||'group';
-  return scope?`tool-group:${scope}:${step}`:'';
+  const activity=tg.closest&&tg.closest('.agent-activity-group,.tool-worklog-group[data-tool-worklog-group="1"],.tool-call-group[data-tool-call-group="1"],.live-worklog[data-live-worklog-shell="1"]');
+  const streamId=String((activity&&activity.getAttribute&&activity.getAttribute('data-anchor-stream-id'))||'').trim();
+  if(streamId){
+    const step=(tg.getAttribute&&tg.getAttribute('data-tool-group-disclosure-key'))||'group';
+    return `tool-group:stream:${streamId}:${step}`;
+  }
+  return '';
 }
 function _readToolGroupDisclosureState(tg){
   const key=_toolGroupDisclosureKey(tg);
@@ -16483,6 +16491,10 @@ function _worklogDetailBaseKey(el){
     return `tool:${scope}:${tid||label||_worklogDetailTextKey(name?name.textContent:'tool',80)}`;
   }
   if(el.matches&&el.matches('.tool-group[data-tool-worklog-tool-group="1"],.tool-worklog-tool-group')){
+    if(typeof _toolGroupDisclosureKey==='function'){
+      const durable=_toolGroupDisclosureKey(el);
+      if(durable) return durable;
+    }
     const stable=
       el.getAttribute('data-tool-group-disclosure-key')||
       el.getAttribute('data-activity-disclosure-key')||
