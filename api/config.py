@@ -5224,6 +5224,152 @@ def _unowned_custom_provider_bundle(pid: str, slug: str, status: str) -> dict:
     }
 
 
+# A whole ``${VAR}`` / ``${env:VAR}`` reference, the only template a managed key may use.
+_MANAGED_KEY_REF_RE = re.compile(r"\$\{\s*(?:env:)?\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}")
+
+
+def _managed_provider_route(provider_id: object, config_data: dict | None = None) -> dict | None:
+    """The managed-scope record a refused ``custom:<slug>`` route falls back to (#9120).
+
+    The Agent merges its managed scope (``/etc/hermes/config.yaml``) over the
+    profile's config.yaml, and its ``save_config()`` strips the managed leaves from
+    the profile file, so a provider pinned only there is invisible to WebUI. Ask
+    only where master refuses the route because no profile record owns it; every
+    route master builds is decided before this and never reaches it.
+
+    Returns ``base_url``, ``api_key``, ``api_mode``, ``keyless`` and ``record``,
+    all from ONE managed record, or None (master's refusal stands) when the Agent
+    has no managed-scope module or no managed ``providers`` / ``custom_providers``
+    record names the route (the profile-record matcher, so a name two managed
+    records claim stays refused), the profile switched the provider off, the
+    record names no literal address, or its key is not one the managed scope
+    supplies itself: a literal ``api_key``, or a ``key_env`` / ``${VAR}`` whose
+    value is in the managed ``.env``. A value from the profile's ``.env`` or the
+    process environment is never sent to a managed address, and ``key_cmd``,
+    credential pools and ACP transports are not followed. A record declaring no
+    credential at all is keyless, as a profile record would be.
+    """
+    pid = str(provider_id or "").strip().lower()
+    slug = _custom_provider_slug_key(pid) if pid.startswith("custom:") else ""
+    if not slug:
+        return None
+    try:
+        from hermes_cli.managed_scope import load_managed_config, load_managed_env
+
+        managed = load_managed_config()
+        view = {
+            key: managed[key] for key in ("providers", "custom_providers") if key in managed
+        } if isinstance(managed, dict) else {}
+        if not view or _custom_provider_identity_disabled(
+            pid, get_config() if config_data is None else config_data
+        ):
+            return None
+        record = _select_custom_provider_record(pid, slug, view)[0]
+        base_url = _custom_record_base_url(record)
+        if (
+            not base_url
+            or "${" in base_url
+            or str(record.get("key_cmd") or "").strip()
+            or record.get("credential_pool") is not None
+            or _custom_record_acp_transport(record)
+        ):
+            return None
+        managed_env = load_managed_env() or {}
+    except Exception:
+        logger.debug("managed provider route unavailable for %s", pid, exc_info=True)
+        return None
+
+    def _managed_value(name: str) -> str | None:
+        value = str(managed_env.get(name) or "").strip()
+        return value if value and "${" not in value else None
+
+    api_key, declared = None, False
+    raw_key = record.get("api_key")
+    key_text = str(raw_key).strip() if raw_key is not None else ""
+    if key_text:
+        declared = True
+        if "${" in key_text:
+            ref = _MANAGED_KEY_REF_RE.fullmatch(key_text)
+            api_key = _managed_value(ref.group(1)) if ref else None
+        else:
+            api_key = key_text
+    key_env = str(record.get("key_env") or "").strip()
+    if not api_key and key_env:
+        declared = True
+        api_key = _managed_value(key_env)
+    if declared and not api_key:
+        return None
+    return {
+        "base_url": base_url,
+        "api_key": api_key or KEYLESS_CUSTOM_API_KEY,
+        "api_mode": _custom_record_api_mode(record),
+        "keyless": not declared,
+        "record": record,
+    }
+
+
+def _add_managed_provider_groups(groups: list, config_data: dict, probe) -> None:
+    """Add picker rows for providers only the Agent's managed scope pins (#9120).
+
+    Lists exactly the providers whose chat falls back to a managed record (a
+    name no profile record owns, :func:`_managed_provider_route`), with that
+    record's configured models or, when it lists none, its own ``/v1/models``
+    read with its own key (``probe``). Only adds: each such provider gets a
+    group at the end with explicit ``@custom:<slug>:`` ids, and a provider id
+    already listed is left exactly as it is.
+    """
+    try:
+        from hermes_cli.managed_scope import load_managed_config
+
+        managed = load_managed_config()
+        view = {
+            key: managed[key] for key in ("providers", "custom_providers") if key in managed
+        } if isinstance(managed, dict) else {}
+        entries = _custom_provider_entries(view, for_catalog=True) if view else []
+    except Exception:
+        logger.debug("managed provider catalog unavailable", exc_info=True)
+        return
+    done = {str(g.get("provider_id") or "").lower() for g in groups}
+    for entry in entries:
+        pid = _custom_provider_slug_from_name(entry.get("name"))
+        if not pid or pid in done:
+            continue
+        done.add(pid)
+        try:
+            owned = _select_custom_provider_record(pid, _custom_provider_slug_key(pid), config_data)[0]
+        except Exception:
+            continue
+        route = None if owned is not None else _managed_provider_route(pid, config_data)
+        if route is None:
+            continue
+        labels = _configured_model_explicit_labels(entry.get("models"))
+        ids = dict.fromkeys(filter(None, (
+            str(entry.get("model") or "").strip(), *_configured_model_ids(entry.get("models")),
+        )))
+        rows = [{"id": mid, "label": labels.get(mid) or _get_label_for_model(mid, [])} for mid in ids]
+        error = None
+        if not rows:
+            live, error = probe(route["base_url"], pid, "" if route["keyless"] else route["api_key"])
+            rows = [
+                {"id": mid, "label": m.get("label") or _get_label_for_model(mid, [])}
+                for m in live if (mid := str(m.get("id") or "").strip())
+            ]
+        rows = [{**row, "id": f"@{pid}:{row['id']}"} for row in rows]
+        if rows or error:
+            visible, extra = _split_picker_overflow_models(rows, provider_id=pid)
+            new_group = {
+                "provider": entry.get("display_name") or entry.get("name") or pid,
+                "provider_id": pid,
+                "models": visible,
+            }
+            if extra:
+                new_group["extra_models"] = extra
+            if error:
+                new_group["models_endpoint_error"] = error
+            _sort_picker_group_models(new_group)
+            groups.append(new_group)
+
+
 def resolve_custom_provider_bundle(
     provider_id: str,
     *,
@@ -5627,6 +5773,21 @@ def _custom_provider_runtime_bundle_with_provenance(
         return bundle, None
 
     if custom["status"] in CUSTOM_SELECTION_UNOWNED:
+        # #9120: before refusing, the record the Agent's managed scope pins for
+        # this name. Its address AND its key come from that one record, and
+        # nothing from the ambient runtime (whose pool and transport belong to
+        # whatever it resolved). Only this refusal changes; no other route does.
+        managed = _managed_provider_route(lookup)
+        if managed is not None:
+            bundle.update(
+                provider="custom", base_url=managed["base_url"], api_key=managed["api_key"],
+                api_mode=managed["api_mode"], acp_command=None, acp_args=None, credential_pool=None,
+            )
+            return bundle, {
+                **custom, "source": "managed", "status": CUSTOM_SELECTION_KEYED,
+                "record": managed["record"], "base_url": managed["base_url"],
+                "api_key": managed["api_key"], "endpoint_owned": True, "keyless": managed["keyless"],
+            }
         # NO authority owns this slug: not an exact ``custom_providers[]`` row,
         # not a keyed ``providers:`` record, not a ``model:`` authority. Whatever
         # is already in ``bundle`` was resolved by someone else and reached us as
@@ -9709,13 +9870,26 @@ def _models_cache_source_fingerprint() -> dict:
     edits (which can change anything) and does not churn on a timer.
     """
     home = _active_profile_home()
-    return {
+    fingerprint = {
         "config_yaml": _models_cache_file_fingerprint(_get_config_path()),
         "auth_json": _auth_store_semantic_fingerprint(_get_auth_store_path()),
         "env": _models_cache_env_fingerprint(home / ".env"),
         "plugins": _models_cache_plugin_fingerprint(home),
         "catalog": _models_cache_catalog_fingerprint(),
     }
+    # #9120: the catalog lists managed-scope providers, so an edit to the managed
+    # files alone must rebuild it. No managed directory: the fingerprint is unchanged.
+    try:
+        from hermes_cli.managed_scope import get_managed_dir
+
+        managed_dir = get_managed_dir()
+    except Exception:
+        managed_dir = None
+    if managed_dir is not None:
+        fingerprint["managed"] = [
+            _models_cache_file_fingerprint(managed_dir / name) for name in ("config.yaml", ".env")
+        ]
+    return fingerprint
 
 
 def _delete_models_cache_on_disk() -> None:
@@ -12797,6 +12971,17 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
         # catalog path (user request 2026-09-05; review blocker 2, 2026-09-19).
         for _group in groups:
             _sort_picker_group_models(_group)
+
+        # 11b. Providers pinned only in the Agent's managed scope (#9120). Added
+        # once every group above is final, so nothing listed above moves.
+        _add_managed_provider_groups(
+            groups,
+            cfg,
+            lambda base, pid, key: _read_custom_endpoint_models(
+                base, pid, api_key=key, trusted_base_urls=(base,),
+                timeout_seconds=custom_probe_schedule.next_timeout(),
+            ),
+        )
 
         # 12. Include model aliases so the WebUI frontend can resolve them.
         model_aliases = _model_aliases_from_config()
