@@ -2,10 +2,10 @@
 
 The Agent merges its managed scope (``HERMES_MANAGED_DIR`` / ``/etc/hermes``) over
 the profile's config.yaml and strips the managed leaves from the profile file when
-it saves, so a provider pinned there is invisible to WebUI. The fix touches only
-the refusal: master's resolution runs unchanged, and only when it refuses a named
-``custom:<slug>`` route that no profile record owns does the managed record
-supply BOTH the address and the key. The catalog only adds such providers.
+it saves, so a provider pinned there is invisible to WebUI. Only a named
+``custom:<slug>`` that no profile record serves takes its address AND its key from
+the managed record; a model picked under such a provider always goes to it. The
+catalog only adds such providers.
 
 "Master" below is the same code with the fallback switched off
 (``_managed_provider_route`` returning None), computed in the same test: every
@@ -504,6 +504,73 @@ def test_the_active_managed_provider_lists_all_its_models(installation, monkeypa
     assert [g["provider_id"] for g in groups].count(PID) == 1
 
 
+@pytest.mark.parametrize("model", ["shared", "m1", "other/x"])
+def test_the_active_managed_provider_serves_a_model_another_provider_also_lists(installation, monkeypatch, model):
+    installation.apply(
+        profile={"model": {"provider": PID, "default": "m1"},
+                 "providers": {"other": {"base_url": PROFILE_URL, "api_key": PROFILE_KEY,
+                                         "models": ["shared", "m1", "x"]}}},
+        managed_config={"providers": {"litellm": {**ISSUE_RECORD, "models": ["m1", "shared", "other/x"]}}},
+        managed_env=MANAGED_ENV,
+    )
+    assert model in ids_for(catalog(), PID)
+    assert chat(monkeypatch, installation.work, model, PID) == (200, None, [(model, URL, MANAGED_KEY)])
+
+
+@pytest.mark.parametrize("left", [{"api_key": PROFILE_KEY}, {"api_mode": "chat_completions"}])
+def test_a_managed_model_saved_as_the_default_keeps_working(installation, monkeypatch, left):
+    # Saving a default keeps the previous provider's ``api_key`` and ``api_mode`` in ``model:``.
+    installation.apply(
+        profile={"model": {"provider": "custom", "default": "q", "base_url": PROFILE_URL, **left}},
+        managed_config={"providers": {"litellm": ISSUE_RECORD}},
+        managed_env=MANAGED_ENV,
+    )
+    config.set_hermes_default_model(f"@{PID}:m2", PID)
+    saved = yaml.safe_load((installation.home / "config.yaml").read_text(encoding="utf-8"))["model"]
+    assert saved == {"provider": PID, "default": "m2", **left}
+    assert sorted(ids_for(catalog(), PID)) == ["m1", "m2"]
+    assert chat(monkeypatch, installation.work, "m2", PID) == (200, None, [("m2", URL, MANAGED_KEY)])
+
+
+def test_a_model_section_with_its_own_address_keeps_its_route(installation, monkeypatch):
+    installation.apply(
+        profile={"model": {"provider": PID, "default": "m1", "base_url": PROFILE_URL, "api_key": PROFILE_KEY}},
+        managed_config={"providers": {"litellm": ISSUE_RECORD}},
+        managed_env=MANAGED_ENV,
+    )
+    assert chat(monkeypatch, installation.work, "m1", PID) == (200, None, [("m1", PROFILE_URL, PROFILE_KEY)])
+
+
+def test_the_list_without_live_probes_has_the_managed_models_too(installation):
+    # Shown while a slow rebuild finishes in the background.
+    installation.apply(
+        profile={"model": {"provider": "deepseek", "default": "deepseek-chat"}},
+        managed_config={"providers": {"litellm": ISSUE_RECORD}},
+        managed_env=MANAGED_ENV,
+        profile_env="DEEPSEEK_API_KEY=sk-test-profile\n",
+    )
+    assert ids_for(config._static_models_catalog_without_live_probes()["groups"], PID) == ["m1", "m2"]
+
+
+@pytest.mark.parametrize("active", [PID, "deepseek"])  # an already listed group, and a new one
+def test_a_managed_list_keeps_labels_the_rest_of_a_long_list_and_a_failed_read(installation, active):
+    names = [f"m{n}" for n in range(80)]
+    installation.apply(
+        profile={"model": {"provider": active, "default": "m0"},
+                 "custom_providers": [{"name": "corp", "base_url": PROFILE_URL, "api_key": PROFILE_KEY,
+                                       "models": ["x"]}]},
+        managed_config={"providers": {"litellm": {
+            "base_url": "http://127.0.0.1:9/v1", "key_env": "LITELLM_API_KEY", "models_discovered": True,
+            "models": [{"id": name, "label": f"Model {name}"} for name in names]}}},
+        managed_env=MANAGED_ENV,
+    )
+    groups = [g for g in catalog() if g["provider_id"] == PID]
+    assert len(groups) == 1 and groups[0]["extra_models"] and groups[0]["models_endpoint_error"]
+    assert sorted(ids_for(groups, PID)) == sorted(names)  # each once
+    labels = {m["id"].removeprefix(f"@{PID}:"): m["label"] for m in groups[0]["models"] + groups[0]["extra_models"]}
+    assert labels["m7"] == "Model m7"
+
+
 def test_a_managed_file_edit_alone_refreshes_the_catalog(installation):
     installation.apply(
         profile={"model": {"provider": PID, "default": "m1"}},
@@ -569,6 +636,7 @@ def test_silent_managed_addresses_keep_the_profile_models_listed(installation, m
 @pytest.mark.parametrize("default, ids", [
     ({}, ["live-a", "live-b"]),
     ({"default_model": "own"}, ["live-a", "live-b", "own"]),  # a default model isn't a list
+    ({"models": {"old": {}}, "models_discovered": True}, ["live-a", "live-b", "old"]),  # a saved live list
 ])
 def test_a_managed_provider_without_models_is_probed_at_its_own_address_with_its_own_key(
     installation, default, ids,

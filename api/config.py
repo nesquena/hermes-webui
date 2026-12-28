@@ -5309,10 +5309,22 @@ def _managed_provider_route(provider_id: object, config_data: dict | None = None
     }
 
 
+def _is_model_section_without_address(source: str, base_url: object) -> bool:
+    """True for a profile ``model:`` section that names a provider but no address.
+
+    It can't serve a route (master refuses it), and saving another default model
+    leaves one behind when the section still holds the previous provider's
+    ``api_key`` or ``api_mode``, so it doesn't stand in the way of a managed
+    record (#9120).
+    """
+    return source == "model" and not base_url
+
+
 def _managed_only_providers(config_data: dict):
     """Yield ``(provider_id, entry, route)`` for each provider only the Agent's
-    managed scope pins (#9120): a name no profile record owns, with the managed
-    record its chat falls back to (:func:`_managed_provider_route`).
+    managed scope pins (#9120): a name no profile record owns (a ``model:``
+    section without an address doesn't count), with the managed record its chat
+    falls back to (:func:`_managed_provider_route`).
     """
     try:
         from hermes_cli.managed_scope import load_managed_config
@@ -5332,12 +5344,26 @@ def _managed_only_providers(config_data: dict):
             continue
         done.add(pid)
         try:
-            owned = _select_custom_provider_record(pid, _custom_provider_slug_key(pid), config_data)[0]
+            record, source = _select_custom_provider_record(
+                pid, _custom_provider_slug_key(pid), config_data
+            )[:2]
         except Exception:
             continue
-        route = None if owned is not None else _managed_provider_route(pid, config_data)
+        if record is not None and not _is_model_section_without_address(
+            source, _custom_record_base_url(record)
+        ):
+            continue
+        route = _managed_provider_route(pid, config_data)
         if route is not None:
             yield pid, entry, route
+
+
+def _managed_models_need_probe(entry: dict) -> bool:
+    """Whether ``/v1/models`` supplies this record's list, as for a profile record."""
+    return (
+        not _configured_model_ids(entry.get("models"))
+        or _provider_models_are_discovered_catalog(entry)
+    )
 
 
 def _add_managed_provider_groups(groups: list, config_data: dict, probe) -> None:
@@ -5345,19 +5371,20 @@ def _add_managed_provider_groups(groups: list, config_data: dict, probe) -> None
 
     Lists exactly the providers whose chat falls back to a managed record
     (:func:`_managed_only_providers`), with that record's configured models and,
-    when it has no ``models`` list, its own ``/v1/models`` read with its own key
-    (``probe``). Only adds: each such provider gets a group at the end with
+    when it has no fixed ``models`` list, its own ``/v1/models`` read with its own
+    key (``probe``). Only adds: each such provider gets a group at the end with
     explicit ``@custom:<slug>:`` ids. One already listed (the active provider,
     with its default model alone) keeps its rows and gains the missing ones.
     """
     listed = {str(g.get("provider_id") or "").lower(): g for g in groups}
     for pid, entry, route in _managed_only_providers(config_data):
         labels = _configured_model_explicit_labels(entry.get("models"))
-        configured = _configured_model_ids(entry.get("models"))
-        ids = dict.fromkeys(filter(None, (str(entry.get("model") or "").strip(), *configured)))
+        ids = dict.fromkeys(filter(None, (
+            str(entry.get("model") or "").strip(), *_configured_model_ids(entry.get("models")),
+        )))
         rows = [{"id": mid, "label": labels.get(mid) or _get_label_for_model(mid, [])} for mid in ids]
         error = None
-        if not configured:
+        if _managed_models_need_probe(entry):
             live, error = probe(route["base_url"], pid, "" if route["keyless"] else route["api_key"])
             rows += [
                 {"id": mid, "label": m.get("label") or _get_label_for_model(mid, [])}
@@ -5792,7 +5819,8 @@ def _custom_provider_runtime_bundle_with_provenance(
     if custom is None:
         return bundle, None
 
-    if custom["status"] in CUSTOM_SELECTION_UNOWNED:
+    unowned = custom["status"] in CUSTOM_SELECTION_UNOWNED
+    if unowned or _is_model_section_without_address(custom["source"], custom["base_url"]):
         # #9120: before refusing, the record the Agent's managed scope pins for
         # this name. Its address AND its key come from that one record, and
         # nothing from the ambient runtime (whose pool and transport belong to
@@ -5808,6 +5836,8 @@ def _custom_provider_runtime_bundle_with_provenance(
                 "record": managed["record"], "base_url": managed["base_url"],
                 "api_key": managed["api_key"], "endpoint_owned": True, "keyless": managed["keyless"],
             }
+
+    if unowned:
         # NO authority owns this slug: not an exact ``custom_providers[]`` row,
         # not a keyed ``providers:`` record, not a ``model:`` authority. Whatever
         # is already in ``bundle`` was resolved by someone else and reached us as
@@ -6101,6 +6131,14 @@ def model_with_provider_context(model_id: str, model_provider: str | None = None
     if isinstance(model_cfg, dict):
         config_provider = str(model_cfg.get("provider") or "").strip().lower()
 
+    # No profile record names a provider only the Agent's managed scope pins
+    # (#9120), so a bare id could go to another provider that lists it. Always
+    # keep the provider, also when it is the active one.
+    if provider.startswith("custom:") and any(
+        pid == provider for pid, _, _ in _managed_only_providers(cfg)
+    ):
+        return f"@{provider}:{model}"
+
     # ACP subprocess providers always need the explicit hint — their slash IDs
     # are not OpenRouter paths and must not inherit config_provider routing.
     if provider in _ACP_SUBPROCESS_PROVIDERS:
@@ -6182,8 +6220,6 @@ def model_with_provider_context(model_id: str, model_provider: str | None = None
         # returns None for unknown slugs and raises AmbiguousCustomProviderError
         # for collisions, matching the point-of-return guard used by
         # resolve_model_provider. (#7356 maintainer review)
-        # A provider the picker lists from the Agent's managed scope is routable
-        # too (#9120): bare, the id would go to the active provider instead.
         if provider.startswith("custom:"):
             custom_providers = _custom_provider_entries(cfg) if isinstance(cfg, dict) else []
             if (
@@ -6191,7 +6227,6 @@ def model_with_provider_context(model_id: str, model_provider: str | None = None
                     custom_providers, _custom_provider_slug_key(provider)
                 )
                 is not None
-                or any(pid == provider for pid, _, _ in _managed_only_providers(cfg))
             ):
                 return f"@{provider}:{model}"
         return model
@@ -9286,6 +9321,9 @@ def _static_models_catalog_without_live_probes() -> dict:
         for _group in groups:
             _sort_picker_group_models(_group)
 
+        # Managed-only providers (#9120), as in the live list but without the probe.
+        _add_managed_provider_groups(groups, cfg, lambda *_: ([], None))
+
         model_aliases = _model_aliases_from_config()
 
         if not groups and default_model:
@@ -12056,7 +12094,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                     count += 1
             # Providers only the Agent's managed scope pins are probed last (#9120).
             return count + sum(
-                not _configured_model_ids(entry.get("models"))
+                _managed_models_need_probe(entry)
                 for _, entry, _ in _managed_only_providers(cfg)
             )
 
