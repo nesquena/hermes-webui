@@ -13633,7 +13633,8 @@ async function checkUpdatesNow(channelOverride){
 
     // #9056 continuation defects:
     // 1. Key mismatch (channel/include-agent): bypass and clear stale continuation, forcing fresh POST.
-    // 2. Expired continuation: {"disabled": true} GET fallthrough to forced POST.
+    // 2. Expired or unavailable continuation: {"disabled": true} or
+    //    {"unavailable": true} GET fallthrough to forced POST.
     let _continuationMatches=true;
     if(_pendingUrl){
       try{
@@ -13658,7 +13659,7 @@ async function checkUpdatesNow(channelOverride){
     let pollUrl=null;
     if(_pendingUrl){
       try{ data=await api(_pendingUrl,{method:'GET'}); }catch(_continuation){ data=null; }
-      if(data&&data.disabled===true){
+      if(data&&(data.disabled===true||data.unavailable===true)){
         data=null;
         _pendingUrl=null;
         window._pendingUpdatePollUrl=null;
@@ -13689,6 +13690,8 @@ async function checkUpdatesNow(channelOverride){
     window._pendingUpdatePollUrl=null;
     if(data.disabled){
       if(status){status.textContent=t('settings_updates_disabled');status.style.color='var(--muted)';}
+    } else if(data.unavailable===true){
+      if(status){status.textContent=t('settings_update_check_failed');status.style.color='var(--error)';}
     } else {
       const errorParts=[];
       const formatUpdateError=(typeof _formatUpdateCheckError==='function')

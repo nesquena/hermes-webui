@@ -2326,7 +2326,13 @@ def manual_update_check_poll_allowed(channel=None, include_agent=True) -> bool:
 
 
 def cached_update_status(*, include_agent=True, channel=None):
-    """Return cached update status without performing network or git mutations."""
+    """Return cached update status without performing network or git mutations.
+
+    ``pending: True`` is returned only while the requested key is running or
+    queued (genuine pending work). When the cached answer is expired/pruned and
+    nothing is running or queued for that key, the answer is ``unavailable:
+    True`` with ``pending: False`` instead of a pending claim.
+    """
     global _running_key, _refresh_queue
     include_agent = bool(include_agent)
     if channel is None:
@@ -2391,22 +2397,28 @@ def cached_update_status(*, include_agent=True, channel=None):
             res['cached'] = True
             return res
 
+        def _stale_key_payload(checked_at):
+            # No answer is cached for this key and nothing is running or queued
+            # for it (the in-flight branch above already returned that case):
+            # report the expired/unavailable state, never pending work.
+            return {
+                'pending': False,
+                'cached': True,
+                'unavailable': True,
+                'stale_key': True,
+                'channel': channel,
+                'include_agent': include_agent,
+                'webui': None,
+                'agent': None,
+                'checked_at': checked_at,
+            }
+
         cached = dict(_update_cache)
         cached_channel = cached.get('channel')
         # If the cache was populated for a different channel, it belongs to
         # another key and is not a valid answer for this channel.
         if cached_channel is not None and cached_channel != channel:
-            return {
-                'pending': True,
-                'cached': True,
-                'pending_key': {'channel': channel, 'include_agent': include_agent},
-                'channel': channel,
-                'include_agent': include_agent,
-                'webui': None,
-                'agent': None,
-                'stale_key': True,
-                'checked_at': cached.get('checked_at', 0),
-            }
+            return _stale_key_payload(cached.get('checked_at', 0))
 
         if cached.get('include_agent') == include_agent:
             cached['channel'] = channel
@@ -2433,17 +2445,7 @@ def cached_update_status(*, include_agent=True, channel=None):
             cached['cached'] = True
             return cached
 
-        return {
-            'pending': True,
-            'cached': True,
-            'pending_key': {'channel': channel, 'include_agent': include_agent},
-            'channel': channel,
-            'include_agent': include_agent,
-            'webui': None,
-            'agent': None,
-            'stale_key': True,
-            'checked_at': cached.get('checked_at', 0),
-        }
+        return _stale_key_payload(cached.get('checked_at', 0))
 
 
 def _update_check_wait_budget():
