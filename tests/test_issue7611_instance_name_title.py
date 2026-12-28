@@ -321,6 +321,13 @@ def test_very_long_instance_name_is_bounded(driver):
     assert len(out["decorated"]) <= 200
 
 
+def test_truncation_preserves_unicode_code_points(driver):
+    out = _run_decorator(driver, "A" * 79 + "🚀")
+
+    assert out["decorated"] == "Hermes • " + "A" * 79 + "🚀"
+    assert not any(0xD800 <= ord(char) <= 0xDFFF for char in out["decorated"])
+
+
 def test_attention_prefix_stays_leading(driver):
     """The '● ' attention dot is added by the owner before decorating."""
     out = _run_decorator(driver, "Prod", base="\u25cf Session \u2014 Hermes")

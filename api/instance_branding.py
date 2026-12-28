@@ -326,7 +326,36 @@ def _publish_image(revision, files):
                 os.fsync(stream.fileno())
         if (directory / revision).exists():
             for filename, data in files.items():
-                if _read_asset(revision, filename) != data:
+                try:
+                    existing = _read_asset(revision, filename)
+                except FileNotFoundError:
+                    # A previous restore may leave the immutable revision
+                    # directory with one or more assets absent. Re-uploading
+                    # the source image deterministically recreates those files.
+                    existing = None
+                if existing is None:
+                    if anchored:
+                        revision_fd = os.open(revision, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                        try:
+                            leaf = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                           0o600, dir_fd=revision_fd)
+                            with os.fdopen(leaf, "wb") as stream:
+                                stream.write(data)
+                                stream.flush()
+                                os.fsync(stream.fileno())
+                        except FileExistsError as exc:
+                            raise BrandingError("Existing image revision is damaged", 409) from exc
+                        finally:
+                            os.close(revision_fd)
+                    else:
+                        try:
+                            with (directory / revision / filename).open("xb") as stream:
+                                stream.write(data)
+                                stream.flush()
+                                os.fsync(stream.fileno())
+                        except FileExistsError as exc:
+                            raise BrandingError("Existing image revision is damaged", 409) from exc
+                elif existing != data:
                     raise BrandingError("Existing image revision is damaged", 409)
         elif anchored:
             os.rename(stage_name, revision, src_dir_fd=fd, dst_dir_fd=fd)

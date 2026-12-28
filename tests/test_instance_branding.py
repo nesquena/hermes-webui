@@ -468,6 +468,18 @@ def test_checked_image_cache_detects_filesystem_changes(http, state, png, monkey
     assert get_state(http)[0]["effective"] == active["effective"]
 
 
+def test_upload_repairs_missing_asset_in_existing_revision(state, png):
+    revision, files = branding.normalize_image(png)
+    branding._publish_image(revision, files)
+    missing = state[0] / "branding" / revision / "icon-192.png"
+    missing.unlink()
+
+    branding._publish_image(revision, files)
+
+    assert missing.read_bytes() == files["icon-192.png"]
+    assert branding._complete_image(revision)
+
+
 def test_transient_image_read_failure_is_not_cached(http, state, png, monkeypatch):
     active = activate(http, png)
     directory = state[0] / "branding" / active["config"]["image_revision"]

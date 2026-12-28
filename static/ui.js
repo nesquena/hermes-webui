@@ -30,7 +30,7 @@ function instanceDisplayName(){
   raw=raw.replace(/[\t\n\v\f\r]+/g,' ');
   raw=raw.replace(/[\u0000-\u0008\u000e-\u001f\u007f]/g,'');
   raw=raw.replace(/\s+/g,' ').trim();
-  return raw.length>80?raw.slice(0,80).trim():raw;
+  return Array.from(raw).slice(0,80).join('').trim();
 }
 function _instanceTitleSuffix(){
   const name=instanceDisplayName();
