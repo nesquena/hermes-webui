@@ -1603,6 +1603,15 @@ def _with_agent_env_load(values: dict[str, str], home: Path) -> dict[str, str]:
     return {**values, **over, **managed}
 
 
+def _agent_refs_read_from(refs: dict[str, str]):
+    """While this is entered, the Agent takes a ``${VAR}`` in a config.yaml from *refs*."""
+    try:
+        from hermes_cli.config_env_refs import refs_read_from
+    except ImportError:  # an older Agent reads references from os.environ
+        return contextlib.nullcontext()
+    return refs_read_from(refs)
+
+
 def _with_agent_config_bridge(
     values: dict[str, str], home: Path, refs: dict[str, str], *, own_only: bool = False,
 ) -> dict[str, str]:
@@ -1613,15 +1622,11 @@ def _with_agent_config_bridge(
         from hermes_cli.config import apply_terminal_config_to_env
     except Exception:
         return {**values, **_profile_config_terminal_env(home, _read_profile_dotenv(home))}
-    try:
-        from hermes_cli.config_env_refs import refs_read_from
-    except ImportError:  # an older Agent reads references from os.environ
-        refs_read_from = contextlib.nullcontext
     values = dict(values)
     override = _resolve_hermes_home_override()
     token = override.set_hermes_home_override(str(home)) if override is not None else None
     try:
-        with refs_read_from({**refs, 'HERMES_HOME': str(home)}):
+        with _agent_refs_read_from({**refs, 'HERMES_HOME': str(home)}):
             if own_only:
                 from hermes_cli.config import _expand_env_vars
 
@@ -1647,24 +1652,25 @@ def _json_mapping(value: str | None) -> dict:
     return mapping if isinstance(mapping, dict) else {}
 
 
-def _administrator_terminal_env(home: Path, server: dict[str, str]) -> dict[str, str | dict]:
-    """The ``TERMINAL_*`` values the administrator sets, in the ``.env`` or the config.yaml; *server*
-    holds the latter resolved. A mapping (``docker_env``) stays one: its entries add to a profile's."""
+def _administrator_terminal_env(home: Path, refs: dict[str, str]) -> dict[str, str | dict]:
+    """The ``TERMINAL_*`` values the administrator sets now, in the ``.env`` or the config.yaml, whose
+    references resolve from *refs*. A mapping (``docker_env``) stays one: its entries add to a profile's."""
     pinned = {k: v for k, v in _agent_dotenv_layers(home)[1].items() if k.startswith('TERMINAL_')}
     try:
         from hermes_cli import managed_scope
+        from hermes_cli.config import apply_terminal_config_to_env
 
-        terminal = managed_scope.apply_managed_overlay({}).get('terminal')
+        with _agent_refs_read_from({**refs, 'HERMES_HOME': str(home)}):
+            config = managed_scope.apply_managed_overlay({})
+            values = apply_terminal_config_to_env(env={}, config=config, override=True)
     except Exception:
         return pinned
+    terminal = config.get('terminal')
     names = _agent_terminal_env_mappings()
     for key, value in (terminal.items() if isinstance(terminal, dict) else ()):
         name = names.get(key)
-        if value is None or name not in server:
-            continue
-        pinned[name] = server[name]
-        if isinstance(value, dict):
-            pinned[name] = {k: v for k, v in _json_mapping(server[name]).items() if k in value}
+        if value is not None and name in values:
+            pinned[name] = _json_mapping(values[name]) if isinstance(value, dict) else values[name]
     return pinned
 
 
@@ -1673,25 +1679,23 @@ def turn_terminal_env(home: Path, server: dict[str, str]) -> dict[str, str]:
 
     *server* holds the server's own values (:func:`server_terminal_env`). The profile's settings, read
     now with the Agent's own functions, go over them. For the profile the server runs as, that is its
-    env files, then its config.yaml. For any other it is config.yaml, then the env files, then what the
-    administrator sets. A setting left blank counts: it clears the server's value.
+    env files, then its config.yaml. For any other it is config.yaml, then the env files. What the
+    administrator sets goes last. A setting left blank counts: it clears the server's value.
     """
     home = Path(home).expanduser()
     # WebUI also passes on settings the Agent's own function doesn't, such as local_persistent.
     start = {**server, **_profile_config_terminal_env(home, _read_profile_dotenv(home))}
     if home.resolve() == _server_profile_home().resolve():
         values = _with_agent_env_load({**operator_env(), **start}, home)
-        values = _with_agent_config_bridge(values, home, values)
+        values = _with_administrator_settings(_with_agent_config_bridge(values, home, values))
         return {k: v for k, v in values.items() if k.startswith('TERMINAL_')}
     own, _managed, refs = _agent_dotenv_layers(home)
     values = _with_agent_config_bridge(start, home, refs, own_only=True)
     values.update({k: v for k, v in _read_profile_dotenv(home).items() if '${' not in v})
-    values = _with_agent_env_load(values, home)
+    values = _with_administrator_settings(_with_agent_env_load(values, home))
     image = values.get('TERMINAL_DOCKER_IMAGE')
     if image and ('TERMINAL_DOCKER_IMAGE' in own or image != server.get('TERMINAL_DOCKER_IMAGE')):
-        values['TERMINAL_DOCKER_IMAGE_PINNED'] = '1'  # the profile's choice: the Agent moves its container to it
-    for name, value in _server_terminal_settings()[1].items():
-        values[name] = json.dumps({**_json_mapping(values.get(name)), **value}) if isinstance(value, dict) else value
+        values['TERMINAL_DOCKER_IMAGE_PINNED'] = '1'  # chosen, not a default: the Agent moves its container to it
     return {k: v for k, v in values.items() if k.startswith('TERMINAL_')}
 
 
@@ -1703,37 +1707,57 @@ def _server_profile_home() -> Path:
     return Path(_resolve_profile_home_for_name(_active_profile)).expanduser()
 
 
-# The server's own terminal settings and the administrator's, by the home of the profile it runs as.
-_server_terminal_cache: dict[Path, tuple[dict[str, str], dict[str, str | dict]]] = {}
+# By the home of the profile the server runs as: its environment after the env files, its own terminal
+# settings, and the administrator's.
+_server_terminal_cache: dict[Path, tuple[dict[str, str], dict[str, str], dict[str, str | dict]]] = {}
 
 
-def _server_terminal_settings() -> tuple[dict[str, str], dict[str, str | dict]]:
-    """:func:`server_terminal_env` and :func:`_administrator_terminal_env`, read once.
+def _server_terminal_settings(home: Path) -> tuple[dict[str, str], dict[str, str], dict[str, str | dict]]:
+    """What :data:`_server_terminal_cache` holds, read once.
 
-    The first chat reads them, and the first one after a process-wide profile switch
-    (:func:`_reload_dotenv`). A file that changes or can't be read later doesn't change them, as it
-    doesn't change the server's environment.
+    The first chat reads it, and the first one after a process-wide profile switch
+    (:func:`_reload_dotenv`). A profile file that changes or can't be read later doesn't change it, as
+    it doesn't change the server's environment.
     """
-    home = _server_profile_home()
     settings = _server_terminal_cache.get(home)
     if settings is None:
-        values = _with_agent_env_load(operator_env(), home)
-        values = _with_agent_config_bridge(values, home, values)
+        from api import paths as _paths
+
+        # operator_env() leaves out what the launcher read from a named profile's .env, but the
+        # server's environment has it, so every profile's chat starts from it.
+        launched = {k: v for k, v in _paths.STARTUP_ENV.items() if k.startswith('TERMINAL_')}
+        env = _with_agent_env_load({**launched, **operator_env()}, home)
+        values = _with_agent_config_bridge(env, home, env)
         values = {k: v for k, v in values.items() if k.startswith('TERMINAL_')}
-        settings = _server_terminal_cache[home] = values, _administrator_terminal_env(home, values)
+        settings = _server_terminal_cache[home] = env, values, _administrator_terminal_env(home, env)
     return settings
+
+
+def _with_administrator_settings(values: dict[str, str]) -> dict[str, str]:
+    """*values* under what the administrator sets now (:func:`_administrator_terminal_env`). A setting
+    that is removed, or whose file goes away or can't be read, stays as last read, as it does in the
+    server's environment."""
+    home = _server_profile_home()
+    settings = _server_terminal_settings(home)
+    env, server, pinned = settings
+    pinned = {**pinned, **_administrator_terminal_env(home, env)}
+    if _server_terminal_cache.get(home) is settings:  # not after a switch or a save dropped it meanwhile
+        _server_terminal_cache[home] = env, server, pinned
+    return {**values, **{
+        name: json.dumps({**_json_mapping(values.get(name)), **value}) if isinstance(value, dict) else value
+        for name, value in pinned.items()
+    }}
 
 
 def server_terminal_env() -> dict[str, str]:
     """The server's own ``TERMINAL_*`` values: what a chat starts from before its profile's settings.
 
-    In the order the server's environment gets them at startup: the launcher's values
-    (:func:`operator_env`); the env files of the profile the server runs as
-    (:func:`_with_agent_env_load`); then its config.yaml ``terminal:`` settings and the
-    administrator's (:func:`_with_agent_config_bridge`). Live ``os.environ`` is not read: while
-    another chat runs it holds that chat's values.
+    In the order the server's environment gets them at startup: the launcher's values; the env files
+    of the profile the server runs as (:func:`_with_agent_env_load`); then its config.yaml
+    ``terminal:`` settings and the administrator's (:func:`_with_agent_config_bridge`). Live
+    ``os.environ`` is not read: while another chat runs it holds that chat's values.
     """
-    return dict(_server_terminal_settings()[0])
+    return dict(_server_terminal_settings(_server_profile_home())[1])
 
 
 def _read_profile_dotenv(home: Path) -> dict[str, str]:

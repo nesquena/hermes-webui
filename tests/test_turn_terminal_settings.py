@@ -179,6 +179,65 @@ def test_the_administrators_env_file_still_wins_after_it_goes_away(tmp_path, mon
     assert profiles.turn_terminal_env(work, profiles.server_terminal_env())["TERMINAL_ENV"] == "docker"
 
 
+@pytest.mark.parametrize("profile", ["server", "work"])
+@pytest.mark.parametrize("last", ["edited", "gone", "broken"])
+@pytest.mark.parametrize("name,setting", [
+    (".env", "TERMINAL_ENV={}\nTERMINAL_DOCKER_IMAGE={}\n"),
+    ("config.yaml", "terminal:\n  backend: {}\n  docker_image: {}\n"),
+])
+def test_an_administrators_edit_while_the_server_runs_reaches_every_profile(
+    tmp_path, monkeypatch, name, setting, last, profile
+):
+    pytest.importorskip("terminal_backends.terminal_scope")
+    own = {"config": LOCAL, "dotenv": "TERMINAL_ENV=local\n"}
+    homes = {name: _profile_home(tmp_path, name, **own) for name in ("server", "work")}
+    server, chat, managed = homes["server"], homes[profile], _profile_home(tmp_path, "managed")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    monkeypatch.setattr(profiles, "_server_profile_home", lambda: server)
+    monkeypatch.setattr(profiles, "operator_env", lambda: {})
+    for backend, image in (("local", "one"), ("docker", "second")):
+        (managed / name).write_text(setting.format(backend, image), encoding="utf-8")
+        values = profiles.turn_terminal_env(chat, profiles.server_terminal_env())
+        assert (values["TERMINAL_ENV"], values["TERMINAL_DOCKER_IMAGE"]) == (backend, image)
+    if profile == "work":
+        assert values["TERMINAL_DOCKER_IMAGE_PINNED"] == "1"
+    if last == "edited":
+        return
+    (managed / name).unlink()
+    if last == "broken":
+        (managed / name).mkdir()  # can't be read, whatever user runs the tests
+    assert profiles.turn_terminal_env(chat, profiles.server_terminal_env())["TERMINAL_ENV"] == "docker"
+
+
+def test_an_administrators_reference_takes_the_servers_value_not_the_live_environments(tmp_path, monkeypatch):
+    pytest.importorskip("terminal_backends.terminal_scope")
+    pytest.importorskip("hermes_cli.config_env_refs")
+    from hermes_cli import config_env_refs
+
+    if not hasattr(config_env_refs, "refs_read_from"):
+        pytest.skip("this Agent reads references from os.environ")
+    server = _profile_home(tmp_path, "server", dotenv="IMG=server\n")
+    managed = _profile_home(tmp_path, "managed", config="terminal:\n  docker_image: ${IMG}\n")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    monkeypatch.setattr(profiles, "_server_profile_home", lambda: server)
+    monkeypatch.setattr(profiles, "operator_env", lambda: {})
+    work = _profile_home(tmp_path, "work", dotenv="IMG=own\n")
+    profiles.server_terminal_env()
+    monkeypatch.setenv("IMG", "another-chat")
+    assert profiles.turn_terminal_env(work, profiles.server_terminal_env())["TERMINAL_DOCKER_IMAGE"] == "server"
+
+
+def test_a_backend_the_launcher_read_from_a_named_profile_still_reaches_the_others(tmp_path, monkeypatch):
+    # ctl.sh exports the .env of the profile it starts from; operator_env() leaves those values out.
+    from api import paths
+
+    monkeypatch.setattr(profiles, "_server_profile_home", lambda: tmp_path / "server")
+    monkeypatch.setattr(paths, "STARTUP_ENV", {"TERMINAL_ENV": "docker", "ISSUE_NAMED_VALUE": "x"})
+    monkeypatch.setattr(profiles, "operator_env", lambda: {})
+    assert profiles.server_terminal_env()["TERMINAL_ENV"] == "docker"
+    assert "ISSUE_NAMED_VALUE" not in profiles._server_terminal_settings(tmp_path / "server")[0]
+
+
 def test_the_administrators_variables_replace_a_broken_setting(tmp_path, monkeypatch):
     pytest.importorskip("terminal_backends.terminal_scope")
     managed = _profile_home(tmp_path, "managed", config="terminal:\n  docker_env:\n    B: admin\n")
@@ -1371,12 +1430,13 @@ def test_sync_chat_keeps_its_own_session_key_when_another_chat_starts(monkeypatc
     pytest.importorskip("approval.context")
     from approval.context import get_current_session_key
     from gateway.session_context import _SESSION_UI_SESSION_ID
+    from agent.runtime_cwd import _SESSION_CWD
     from tools.context import propagate_context_to_thread
 
     seen = []
 
     def in_tool_thread():
-        seen.append((get_current_session_key(default=""), _SESSION_UI_SESSION_ID.get()))
+        seen.append((get_current_session_key(default=""), _SESSION_CWD.get(), _SESSION_UI_SESSION_ID.get()))
 
     class Agent:
         def __init__(self, **_kwargs):
@@ -1406,7 +1466,7 @@ def test_sync_chat_keeps_its_own_session_key_when_another_chat_starts(monkeypatc
     assert handler.status == 200
     # The return address for background results stays as it was: set to this chat, a finished
     # subagent would start a streamed turn that saves over the synchronous one.
-    assert seen == [(sid, "before")]
+    assert seen == [(sid, str(tmp_path), "before")]
     assert after == "before", "the chat's session key was left bound"
 
 
