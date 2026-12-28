@@ -1032,7 +1032,12 @@ _REDACT_CACHE_MAX_TEXT_LEN = 16384
 _REDACT_LARGE_CACHE_MAXSIZE = 128
 _REDACT_LARGE_CACHE_MAX_ENTRY_BYTES = 8 << 20
 _REDACT_LARGE_CACHE_MAX_RETAINED_BYTES = 32 << 20
-_REDACT_LARGE_CACHE_MISS = object()
+# Policy identity of a vault registry that EXISTS but cannot be read. Unknown
+# state, never an authorised one: while the fingerprint is this constant, no
+# cached redaction (small or large) is served or stored, because the cache
+# cannot prove the registered vault values still match. It is a value, not an
+# `object()` compared with `is`, so it survives a module reload intact.
+_VAULT_REGISTRY_UNREADABLE = "<vault-redaction-registry-unreadable>"
 
 
 class _LargeRedactionMemo:
@@ -1057,9 +1062,17 @@ class _LargeRedactionMemo:
         self._lock = threading.Lock()
 
     def get(self, digest):
+        """Redacted text stored for *digest*, or ``None`` when absent.
+
+        ``None`` is the miss value: stored values are redacted strings, never
+        ``None``. A module-level sentinel compared with ``is`` is not an
+        option — a reload of this module (another test, a plugin reload)
+        rebinds the module global while a caller that imported the old object
+        keeps comparing against it, so every miss would read as a hit.
+        """
         with self._lock:
-            value = self._entries.get(digest, _REDACT_LARGE_CACHE_MISS)
-            if value is not _REDACT_LARGE_CACHE_MISS:
+            value = self._entries.get(digest)
+            if value is not None:
                 self._entries.move_to_end(digest)
             return value
 
@@ -1134,7 +1147,9 @@ def _vault_registry_state():
     the identity is the known constant :data:`_VAULT_REGISTRY_ABSENT`);
     **readable** (digest, ``present=bool(values)``); **unreadable** (the
     function or its registry exists but the scope/lock/contents cannot be read:
-    ``(None, True)`` and callers fail closed and do not cache).
+    ``(_VAULT_REGISTRY_UNREADABLE, True)`` and callers fail closed: no cached
+    redaction, small or large, is served or stored while the fingerprint is
+    that constant).
     """
     try:
         from agent import redact as agent_redact
@@ -1146,7 +1161,7 @@ def _vault_registry_state():
         # serving a cached result from before an unseen registration would keep
         # the value in clear, so this is unknown, never absent.
         if getattr(agent_redact, "register_vault_redaction_value", None) is not None:
-            return (None, True)
+            return (_VAULT_REGISTRY_UNREADABLE, True)
         return (_VAULT_REGISTRY_ABSENT, False)
     scope_fn = getattr(owner, "vault_scope", None) or getattr(owner, "_vault_scope", None)
     if scope_fn is None:
@@ -1154,7 +1169,7 @@ def _vault_registry_state():
             agent_redact, "_vault_scope", None
         )
     if scope_fn is None:
-        return (None, True)
+        return (_VAULT_REGISTRY_UNREADABLE, True)
     values_fn = getattr(owner, "vault_values", None) or getattr(agent_redact, "vault_values", None)
     try:
         scope = scope_fn()
@@ -1165,11 +1180,11 @@ def _vault_registry_state():
             if lock is _REDACTION_POLICY_MISSING:
                 lock = getattr(agent_redact, "_VAULT_REDACTION_LOCK", _REDACTION_POLICY_MISSING)
             if lock is _REDACTION_POLICY_MISSING:
-                return (None, True)
+                return (_VAULT_REGISTRY_UNREADABLE, True)
             with lock:
                 values = tuple(registry.get(scope) or {})
     except Exception:
-        return (None, True)
+        return (_VAULT_REGISTRY_UNREADABLE, True)
     digest = _hashlib.sha256(_VAULT_FINGERPRINT_SALT)
     digest.update(str(scope).encode("utf-8", "surrogatepass"))
     for value in values:
@@ -1284,9 +1299,14 @@ def _current_redaction_policy():
 
 
 def _redact_fn_cached(text):
+    state = _current_redaction_policy()
+    if state[5] == _VAULT_REGISTRY_UNREADABLE:
+        # Unknown vault state is not authority to cache: serve neither memo.
+        redactor = getattr(state[0], "__wrapped__", None) or _redact_fn_uncached
+        return redactor(text)
     if len(text) > _REDACT_CACHE_MAX_TEXT_LEN:
         return _redact_large_string_cached(text)
-    return _current_redaction_policy()[0](text)
+    return state[0](text)
 
 
 def _redact_large_string_cached(text):
@@ -1300,6 +1320,9 @@ def _redact_large_string_cached(text):
     if not isinstance(text, str):
         return _redact_fn_uncached(text)
     state = _current_redaction_policy()
+    if state[5] == _VAULT_REGISTRY_UNREADABLE:
+        redactor = getattr(state[0], "__wrapped__", None) or _redact_fn_uncached
+        return redactor(text)
     if _vault_registry_state()[0] != state[5]:
         state = _sync_redaction_policy()
     memo = state[6]
@@ -1308,7 +1331,7 @@ def _redact_large_string_cached(text):
     except Exception:
         return _redact_fn_uncached(text)
     cached = memo.get(digest)
-    if cached is not _REDACT_LARGE_CACHE_MISS:
+    if cached is not None:
         return cached
     redactor = getattr(state[0], "__wrapped__", None) or _redact_fn_uncached
     result = redactor(text)

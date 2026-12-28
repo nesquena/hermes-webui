@@ -46,7 +46,6 @@ from api import helpers  # noqa: E402
 from api.helpers import (  # noqa: E402
     _LargeRedactionMemo,
     _REDACT_CACHE_MAX_TEXT_LEN,
-    _REDACT_LARGE_CACHE_MISS,
     _redact_fn_cached,
     _redact_fn_uncached,
     _redact_text,
@@ -236,6 +235,35 @@ def test_vault_registration_retires_the_large_memo(stub_redactor):
     assert "[vault-redacted]" in after
 
 
+def test_unreadable_vault_state_serves_no_cached_redaction(stub_redactor):
+    """Unknown vault state must never grant authority to a cache.
+
+    An owner whose scope/registry cannot be read reports the unreadable
+    fingerprint; while it is in force neither the small LRU nor the large memo
+    may serve or store a redaction.
+    """
+    text = _big(_VAULT_SECRET, _REDACT_CACHE_MAX_TEXT_LEN + 3000)
+    small = f"small text {_VAULT_SECRET}"
+
+    # The registry exists (register_vault_redaction_value is present) but
+    # cannot be located/read: `_vault_registry_state()` must report unknown.
+    with mock.patch.object(helpers, "_vault_registry_owner", lambda _m: (None, None)):
+        assert helpers._vault_registry_state()[0] == helpers._VAULT_REGISTRY_UNREADABLE
+        first = _redact_fn_cached(text)
+        second = _redact_fn_cached(text)
+        assert first == second
+        assert stub_redactor.CALLS.count(text) == 2, (
+            "unreadable vault state served a cached large string"
+        )
+        assert helpers._current_redaction_policy()[6]._bytes == 0
+
+        _redact_fn_cached(small)
+        _redact_fn_cached(small)
+        assert helpers._redact_fn_lru.cache_info().currsize == 0, (
+            "unreadable vault state populated the small-string LRU"
+        )
+
+
 def test_in_flight_old_policy_result_is_not_served_after_registration(stub_redactor):
     """A thread computes TEXT under the old policy, a registration lands while
     it is inside the redactor, and its stale result must not be served."""
@@ -272,18 +300,32 @@ def test_large_memo_is_bounded_by_entries_and_bytes():
     memo.put(b"b", "y" * 100)
     assert memo.get(b"a") == "x" * 100  # refresh recency
     memo.put(b"c", "z" * 100)
-    assert memo.get(b"b") is _REDACT_LARGE_CACHE_MISS, "oldest entry must be evicted"
+    assert memo.get(b"b") is None, "oldest entry must be evicted"
     assert memo.get(b"a") == "x" * 100 and memo.get(b"c") == "z" * 100
 
     tight = _LargeRedactionMemo(maxsize=8, max_retained_bytes=1024)
     tight.put(b"big", "x" * 1024)  # over the retained budget
-    assert tight.get(b"big") is _REDACT_LARGE_CACHE_MISS
+    assert tight.get(b"big") is None
     assert tight._bytes == 0
 
     per_entry = _LargeRedactionMemo(maxsize=8, max_retained_bytes=1 << 20)
     oversized = "x" * (helpers._REDACT_LARGE_CACHE_MAX_ENTRY_BYTES + 1)
     per_entry.put(b"huge", oversized)
-    assert per_entry.get(b"huge") is _REDACT_LARGE_CACHE_MISS
+    assert per_entry.get(b"huge") is None
+
+
+def test_large_memo_miss_is_none_not_a_module_global_sentinel():
+    """The miss value is a value, not an `object()` compared with `is`.
+
+    Another test in the same pytest session reloads `api.helpers`; that
+    rebinds every module global while this test module still holds the old
+    objects, so an identity-compared sentinel read as a HIT on every miss.
+    """
+    memo = _LargeRedactionMemo()
+    assert memo.get(b"absent") is None
+    memo.put(b"key", "redacted")
+    assert memo.get(b"key") == "redacted"
+    assert memo.get(b"other") is None
 
 
 def test_oversized_string_still_redacts_without_being_retained():
