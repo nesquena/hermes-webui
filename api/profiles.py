@@ -1680,19 +1680,20 @@ def turn_terminal_env(home: Path, server: dict[str, str]) -> dict[str, str]:
     *server* holds the server's own values (:func:`server_terminal_env`). The profile's settings, read
     now with the Agent's own functions, go over them. For the profile the server runs as, that is its
     env files, then its config.yaml. For any other it is config.yaml, then the env files. What the
-    administrator sets goes last. A setting left blank counts: it clears the server's value.
+    administrator sets now goes last. A setting left blank counts: it clears the server's value.
     """
     home = Path(home).expanduser()
     # WebUI also passes on settings the Agent's own function doesn't, such as local_persistent.
-    start = {**server, **_profile_config_terminal_env(home, _read_profile_dotenv(home))}
+    left, administrator = _administrator_settings()
+    start = {**_with_terminal_layer(server, left), **_profile_config_terminal_env(home, _read_profile_dotenv(home))}
     if home.resolve() == _server_profile_home().resolve():
         values = _with_agent_env_load({**operator_env(), **start}, home)
-        values = _with_administrator_settings(_with_agent_config_bridge(values, home, values))
+        values = _with_terminal_layer(_with_agent_config_bridge(values, home, values), administrator)
         return {k: v for k, v in values.items() if k.startswith('TERMINAL_')}
     own, _managed, refs = _agent_dotenv_layers(home)
     values = _with_agent_config_bridge(start, home, refs, own_only=True)
     values.update({k: v for k, v in _read_profile_dotenv(home).items() if '${' not in v})
-    values = _with_administrator_settings(_with_agent_env_load(values, home))
+    values = _with_terminal_layer(_with_agent_env_load(values, home), administrator)
     image = values.get('TERMINAL_DOCKER_IMAGE')
     if image and ('TERMINAL_DOCKER_IMAGE' in own or image != server.get('TERMINAL_DOCKER_IMAGE')):
         values['TERMINAL_DOCKER_IMAGE_PINNED'] = '1'  # chosen, not a default: the Agent moves its container to it
@@ -1733,19 +1734,25 @@ def _server_terminal_settings(home: Path) -> tuple[dict[str, str], dict[str, str
     return settings
 
 
-def _with_administrator_settings(values: dict[str, str]) -> dict[str, str]:
-    """*values* under what the administrator sets now (:func:`_administrator_terminal_env`). A setting
-    that is removed, or whose file goes away or can't be read, stays as last read, as it does in the
-    server's environment."""
+def _administrator_settings() -> tuple[dict[str, str | dict], dict[str, str | dict]]:
+    """What the administrator has set since the server's values were read, then what they set now
+    (:func:`_administrator_terminal_env`). As in the server's environment, a setting that is gone, or
+    whose file can't be read, stays only where the profile sets nothing itself."""
     home = _server_profile_home()
     settings = _server_terminal_settings(home)
-    env, server, pinned = settings
-    pinned = {**pinned, **_administrator_terminal_env(home, env)}
+    env, server, left = settings
+    now = _administrator_terminal_env(home, env)
+    left = {**left, **now}
     if _server_terminal_cache.get(home) is settings:  # not after a switch or a save dropped it meanwhile
-        _server_terminal_cache[home] = env, server, pinned
+        _server_terminal_cache[home] = env, server, left
+    return left, now
+
+
+def _with_terminal_layer(values: dict[str, str], layer: dict[str, str | dict]) -> dict[str, str]:
+    """*values* under *layer*; the entries of a mapping in it add to those in *values*."""
     return {**values, **{
         name: json.dumps({**_json_mapping(values.get(name)), **value}) if isinstance(value, dict) else value
-        for name, value in pinned.items()
+        for name, value in layer.items()
     }}
 
 

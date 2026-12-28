@@ -168,15 +168,31 @@ def test_the_administrators_config_goes_over_a_named_profiles(tmp_path, monkeypa
     assert json.loads(values["TERMINAL_DOCKER_ENV"]) == {"A": "own", "B": "admin"}
 
 
-def test_the_administrators_env_file_still_wins_after_it_goes_away(tmp_path, monkeypatch):
+def test_an_administrators_setting_that_goes_away_stays_only_where_the_profile_sets_none(tmp_path, monkeypatch):
     pytest.importorskip("terminal_backends.terminal_scope")
-    managed = _profile_home(tmp_path, "managed", dotenv="TERMINAL_ENV=docker\n")
+    managed = _profile_home(tmp_path, "managed", dotenv="TERMINAL_ENV=docker\nTERMINAL_TIMEOUT=77\n")
     monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
     monkeypatch.setattr(profiles, "_server_profile_home", lambda: tmp_path / "server")
+    monkeypatch.setattr(profiles, "operator_env", lambda: {})
     work = _profile_home(tmp_path, "work", dotenv="TERMINAL_ENV=local\n")
-    assert profiles.turn_terminal_env(work, profiles.server_terminal_env())["TERMINAL_ENV"] == "docker"
+    expected = {"TERMINAL_ENV": "docker", "TERMINAL_TIMEOUT": "77"}
+    assert _pick(profiles.turn_terminal_env(work, profiles.server_terminal_env()), expected) == expected
     (managed / ".env").unlink()
-    assert profiles.turn_terminal_env(work, profiles.server_terminal_env())["TERMINAL_ENV"] == "docker"
+    expected["TERMINAL_ENV"] = "local"
+    assert _pick(profiles.turn_terminal_env(work, profiles.server_terminal_env()), expected) == expected
+
+
+def test_a_switch_while_the_administrators_settings_are_read_isnt_undone(tmp_path, monkeypatch):
+    monkeypatch.setattr(profiles, "_server_profile_home", lambda: tmp_path / "server")
+    profiles.server_terminal_env()
+
+    def read_during_a_switch(_home, _refs):
+        profiles._server_terminal_cache.clear()  # as _reload_dotenv() does
+        return {}
+
+    monkeypatch.setattr(profiles, "_administrator_terminal_env", read_during_a_switch)
+    profiles._administrator_settings()
+    assert profiles._server_terminal_cache == {}
 
 
 @pytest.mark.parametrize("profile", ["server", "work"])
@@ -189,7 +205,7 @@ def test_an_administrators_edit_while_the_server_runs_reaches_every_profile(
     tmp_path, monkeypatch, name, setting, last, profile
 ):
     pytest.importorskip("terminal_backends.terminal_scope")
-    own = {"config": LOCAL, "dotenv": "TERMINAL_ENV=local\n"}
+    own = {"config": MODAL, "dotenv": "TERMINAL_ENV=modal\n"}
     homes = {name: _profile_home(tmp_path, name, **own) for name in ("server", "work")}
     server, chat, managed = homes["server"], homes[profile], _profile_home(tmp_path, "managed")
     monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
@@ -206,7 +222,9 @@ def test_an_administrators_edit_while_the_server_runs_reaches_every_profile(
     (managed / name).unlink()
     if last == "broken":
         (managed / name).mkdir()  # can't be read, whatever user runs the tests
-    assert profiles.turn_terminal_env(chat, profiles.server_terminal_env())["TERMINAL_ENV"] == "docker"
+    values = profiles.turn_terminal_env(chat, profiles.server_terminal_env())
+    # The profile's own setting applies again; one it doesn't have stays, as in the server's environment.
+    assert (values["TERMINAL_ENV"], values["TERMINAL_DOCKER_IMAGE"]) == ("modal", "second")
 
 
 def test_an_administrators_reference_takes_the_servers_value_not_the_live_environments(tmp_path, monkeypatch):
@@ -992,6 +1010,7 @@ def real_turns(request, monkeypatch):
 
 
 DOCKER = "terminal:\n  backend: docker\n"
+MODAL = "terminal:\n  backend: modal\n"
 LOCAL = "terminal:\n  backend: local\n"
 
 
@@ -1191,14 +1210,19 @@ def test_a_profiles_secret_sources_are_read_before_its_first_chat(tmp_path, monk
     env_loader = pytest.importorskip("hermes_cli.env_loader")
     if not hasattr(env_loader, "hydrate_profile_secret_sources"):
         pytest.skip("the installed Agent reads them another way")
-    supplied = {}
-    _secret_sources(monkeypatch, env_loader, supplied)
-    monkeypatch.setattr(env_loader, "get_secret_source_values", lambda _home: dict(supplied))
-    monkeypatch.setattr(env_loader, "get_secret_source_record", lambda _home: (dict(supplied), frozenset()), raising=False)
-    monkeypatch.setattr(env_loader, "hydrate_profile_secret_sources", lambda _home: supplied.update(TERMINAL_ENV="docker"))
+    work, supplied = _profile_home(tmp_path, "work"), {}
+
+    def fetch(home):
+        if home == work:
+            supplied[home] = {"TERMINAL_ENV": "docker"}
+
+    monkeypatch.setattr(env_loader, "get_secret_source_values", lambda home: dict(supplied.get(home, {})))
+    monkeypatch.setattr(
+        env_loader, "get_secret_source_record", lambda home: (dict(supplied.get(home, {})), frozenset()), raising=False)
+    monkeypatch.setattr(env_loader, "hydrate_profile_secret_sources", fetch)
     forgotten = []
     monkeypatch.setattr(env_loader, "reset_secret_source_cache", forgotten.append)
-    assert profiles.turn_terminal_env(_profile_home(tmp_path, "work"), {})["TERMINAL_ENV"] == "docker"
+    assert profiles.turn_terminal_env(work, {})["TERMINAL_ENV"] == "docker"
     # Only the server's own profile needs the Agent's load after this; another would be read in every chat.
     assert forgotten == []
 
