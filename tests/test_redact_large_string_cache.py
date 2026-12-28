@@ -1,28 +1,42 @@
-"""Large strings must NOT be memoized by input text alone.
+"""Large-string redaction memo is policy-scoped and bounded.
 
-``_redact_fn_cached`` memoizes strings up to 16,384 characters. An earlier
-revision of this branch added a second LRU for larger strings, keyed only on
-the text. That is unsafe: ``agent.redact.register_redaction_patterns()`` lets
-a plugin extend the secret matcher at runtime, and the installed registry
-exposes no policy generation the cache key could include and no hook that
-could clear the cache. A large blob primed BEFORE such a registration would
-keep being served with the newly-registered secret intact through session,
-SSE and public-share projections.
+``_redact_fn_cached`` memoizes strings up to 16,384 characters in
+``_redact_fn_lru``. Strings above that cap dominate the cost of a large
+session (measured: 59 large strings, 29 unique, 1.68 s per request on a real
+22 MB session), so they are memoized in a second store belonging to the same
+redaction policy state.
 
-Until the agent registry exposes a generation, strings above the small-cache
-threshold fail closed: they run the full redactor on every call.
+That store is only safe because it is BOUND TO THE POLICY:
+
+* ``agent.redact.register_redaction_patterns()`` lets a plugin extend the
+  secret matcher at runtime (rebinds ``_PREFIX_RE``/``_PREFIX_SUBSTRINGS``);
+* ``register_vault_redaction_value()`` adds an exact vault secret to a
+  per-profile registry and rebinds NO prefix global.
+
+``_sync_redaction_policy()`` builds a fresh memo whenever the policy identity
+moves (prefix objects or vault registry digest), so a blob primed before such
+a registration is never served again — and an in-flight computation under the
+old policy lands in the retired memo.
 
 Contract verified here:
   1. a large string is redacted exactly like the uncached redactor;
-  2. no module-level cache retains a large string (only the small LRU exists
-     and it never sees a string above the threshold);
-  3. production-registry regression: prime a large string carrying a token
-     the redactor does not know yet, register a runtime pattern for it, and
-     the NEXT ``redact_session_data`` response is redacted.
+  2. a repeated call on the same large string is a memo hit (one redactor
+     call) and never touches the small-string LRU;
+  3. plugin pattern registration retires the memo (fail-closed);
+  4. vault value registration retires the memo (fail-closed);
+  5. the memo is bounded by entry count, per-entry size and retained bytes;
+  6. an in-flight old-policy result is never served after registration;
+  7. production-registry regression: prime a large string carrying a token the
+     redactor does not know yet, register a runtime pattern for it, and the
+     NEXT ``redact_session_data`` response is redacted.
 """
+import functools
 import inspect
 import sys
+import threading
+import types
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -30,7 +44,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from api import helpers  # noqa: E402
 from api.helpers import (  # noqa: E402
+    _LargeRedactionMemo,
     _REDACT_CACHE_MAX_TEXT_LEN,
+    _REDACT_LARGE_CACHE_MISS,
     _redact_fn_cached,
     _redact_fn_uncached,
     _redact_text,
@@ -49,12 +65,112 @@ def _isolate_small_cache():
 
 
 def _big(secret: str, size: int) -> str:
-    """String of exactly ``size`` characters carrying ``secret``."""
+    """String of exactly ``size`` characters carrying ``secret`` near the middle.
+
+    The secret sits at the midpoint so truncating the filler never drops it
+    (the old helper appended the secret after ``size`` characters of filler,
+    which silently truncated it out and made the "secret absent" assertion
+    vacuous).
+    """
     unit = "lorem ipsum dolor sit amet "
-    filler = unit * (size // len(unit) + 1)
-    text = (filler + secret + filler)[:size]
-    assert len(text) == size
+    filler = unit * (size // len(unit) + 2)
+    wrapped = f" {secret} "  # stub prefix matcher needs word boundaries
+    head = filler[: size // 2]
+    tail = filler[: size - len(head) - len(wrapped)]
+    text = head + wrapped + tail
+    assert len(text) == size and secret in text
     return text
+
+
+# ── 1/2. Memoization within one policy ──────────────────────────────────────
+
+_STUB_SOURCE = r'''
+import re
+
+_BUILTIN = r"zzbuiltin_[A-Za-z0-9]{12,}"
+_PLUGIN_PREFIX_PATTERNS = []
+_VAULT_REDACTION_VALUES = {}
+CALLS = []
+GATE = {}
+
+
+def _compile(patterns):
+    return re.compile(r"(?<![A-Za-z0-9_-])(" + "|".join(patterns) + r")(?![A-Za-z0-9_-])")
+
+
+_PREFIX_RE = _compile([_BUILTIN])
+_PREFIX_SUBSTRINGS = ("zzbuiltin_",)
+
+
+def vault_scope():
+    return "profile-test"
+
+
+def vault_values(scope):
+    return tuple(_VAULT_REDACTION_VALUES.get(scope) or ())
+
+
+def register_vault_redaction_value(value):
+    _VAULT_REDACTION_VALUES.setdefault(vault_scope(), {})[value] = None
+
+
+def redact_sensitive_text(text, force=False):
+    CALLS.append(text)
+    prefix_re, substrings = _PREFIX_RE, _PREFIX_SUBSTRINGS  # snapshot, like one call does
+    vault = vault_values(vault_scope())
+    gate = GATE.pop(text, None)
+    if gate is not None:
+        gate["barrier"].wait()  # the OLD policy is snapshotted
+        gate["release"].wait(5)
+    for value in vault:
+        if value in text:
+            text = text.replace(value, "[vault-redacted]")
+    if any(p in text for p in substrings):
+        text = prefix_re.sub("[stub-redacted]", text)
+    return text
+
+
+def register_redaction_patterns(patterns, source="plugin"):
+    global _PREFIX_RE, _PREFIX_SUBSTRINGS
+    _PLUGIN_PREFIX_PATTERNS.extend(patterns)
+    combined = [_BUILTIN] + _PLUGIN_PREFIX_PATTERNS
+    _PREFIX_RE = _compile(combined)
+    _PREFIX_SUBSTRINGS = tuple(p.split("[", 1)[0] for p in combined)
+    return len(patterns)
+'''
+
+_STUB_TOKEN = "acme_live_" + "Q7r8S9t0U1v2W3x4"
+_STUB_PATTERN = r"acme_live_[A-Za-z0-9]{16}"
+_VAULT_SECRET = "hunter2-" + "vault-password-9f8e7d"
+
+
+def _stub_agent_module(source=_STUB_SOURCE):
+    module = types.ModuleType("agent.redact")
+    exec(compile(source, "<stub agent.redact>", "exec"), module.__dict__)
+    return module
+
+
+def _build_with_stub(module):
+    agent_module = types.ModuleType("agent")
+    agent_module.redact = module
+    stub_modules = {"agent": agent_module, "agent.redact": module}
+    with mock.patch.dict(sys.modules, stub_modules):
+        return helpers._build_redact_fn(), stub_modules
+
+
+@pytest.fixture
+def stub_redactor():
+    """api.helpers redacts through a stub agent module (no reload)."""
+    module = _stub_agent_module()
+    redact_fn, stub_modules = _build_with_stub(module)
+    assert redact_fn.__name__ == "_combined_redact"
+    lru = functools.lru_cache(maxsize=64)(redact_fn)
+    with mock.patch.dict(sys.modules, stub_modules), mock.patch.object(
+        helpers, "_redact_fn_uncached", redact_fn
+    ), mock.patch.object(helpers, "_redact_fn_lru", lru):
+        helpers._redact_fn_lru.cache_clear()
+        yield module
+        helpers._redact_fn_lru.cache_clear()
 
 
 def test_large_string_redaction_matches_uncached():
@@ -64,22 +180,21 @@ def test_large_string_redaction_matches_uncached():
     assert SECRET not in _redact_fn_cached(text)
 
 
-def test_large_string_is_never_memoized():
-    """Above the threshold the redactor runs every time: no cache hit, no
-    cache entry, on any module-level LRU."""
-    text = _big(SECRET, _REDACT_CACHE_MAX_TEXT_LEN + 7000)
+def test_large_string_is_memoized_within_one_policy(stub_redactor):
+    token = "zzbuiltin_" + "A" * 16  # the stub's builtin pattern redacts it
+    text = _big(token, _REDACT_CACHE_MAX_TEXT_LEN + 7000)
 
     first = _redact_fn_cached(text)
-    second = _redact_fn_cached(text)
+    assert token not in first
+    assert stub_redactor.CALLS.count(text) == 1
 
+    second = _redact_fn_cached(text)
     assert second == first
+    assert stub_redactor.CALLS.count(text) == 1, "second call must be a memo hit"
+
     info = helpers._redact_fn_lru.cache_info()
     assert info.hits == 0 and info.misses == 0 and info.currsize == 0, (
         "large string reached the small-string LRU"
-    )
-    assert not hasattr(helpers, "_redact_fn_large_lru"), (
-        "a text-keyed large-string cache is back; it must carry a redaction "
-        "policy generation before it can exist"
     )
 
 
@@ -93,7 +208,94 @@ def test_small_strings_still_use_the_small_cache():
     assert helpers._redact_fn_lru.cache_info().hits >= 1
 
 
-# ── Production-registry regression ─────────────────────────────────────────
+# ── 3/4. Policy changes retire the memo ─────────────────────────────────────
+
+
+def test_plugin_registration_retires_the_large_memo(stub_redactor):
+    text = _big(_STUB_TOKEN, _REDACT_CACHE_MAX_TEXT_LEN + 3000)
+    primed = _redact_fn_cached(text)
+    assert _STUB_TOKEN in primed, "the stub does not know this token shape yet"
+    assert stub_redactor.CALLS.count(text) == 1
+
+    assert stub_redactor.register_redaction_patterns([_STUB_PATTERN]) == 1
+
+    after = _redact_fn_cached(text)
+    assert _STUB_TOKEN not in after
+    assert stub_redactor.CALLS.count(text) == 2, "memo was not retired by the registration"
+
+
+def test_vault_registration_retires_the_large_memo(stub_redactor):
+    text = _big(_VAULT_SECRET, _REDACT_CACHE_MAX_TEXT_LEN + 3000)
+    assert _VAULT_SECRET in _redact_fn_cached(text)
+    assert stub_redactor.CALLS.count(text) == 1
+
+    stub_redactor.register_vault_redaction_value(_VAULT_SECRET)
+
+    after = _redact_fn_cached(text)
+    assert _VAULT_SECRET not in after, "a vault secret registered after priming was served"
+    assert "[vault-redacted]" in after
+
+
+def test_in_flight_old_policy_result_is_not_served_after_registration(stub_redactor):
+    """A thread computes TEXT under the old policy, a registration lands while
+    it is inside the redactor, and its stale result must not be served."""
+    text = _big(_STUB_TOKEN, _REDACT_CACHE_MAX_TEXT_LEN + 2000)
+    barrier = threading.Barrier(2, timeout=5)
+    release = threading.Event()
+    stub_redactor.GATE[text] = {"barrier": barrier, "release": release}
+    results = {}
+
+    def compute_under_old_policy():
+        results["a"] = _redact_fn_cached(text)
+
+    worker = threading.Thread(target=compute_under_old_policy, daemon=True)
+    worker.start()
+    try:
+        barrier.wait()
+        assert stub_redactor.register_redaction_patterns([_STUB_PATTERN]) == 1
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    assert results["a"] == text, "precondition: A really computed under the old policy"
+
+    after = _redact_fn_cached(text)
+    assert _STUB_TOKEN not in after, "a pre-registration result was served after registration"
+
+
+# ── 5. Bounds ───────────────────────────────────────────────────────────────
+
+
+def test_large_memo_is_bounded_by_entries_and_bytes():
+    memo = _LargeRedactionMemo(maxsize=2, max_retained_bytes=1 << 20)
+    memo.put(b"a", "x" * 100)
+    memo.put(b"b", "y" * 100)
+    assert memo.get(b"a") == "x" * 100  # refresh recency
+    memo.put(b"c", "z" * 100)
+    assert memo.get(b"b") is _REDACT_LARGE_CACHE_MISS, "oldest entry must be evicted"
+    assert memo.get(b"a") == "x" * 100 and memo.get(b"c") == "z" * 100
+
+    tight = _LargeRedactionMemo(maxsize=8, max_retained_bytes=1024)
+    tight.put(b"big", "x" * 1024)  # over the retained budget
+    assert tight.get(b"big") is _REDACT_LARGE_CACHE_MISS
+    assert tight._bytes == 0
+
+    per_entry = _LargeRedactionMemo(maxsize=8, max_retained_bytes=1 << 20)
+    oversized = "x" * (helpers._REDACT_LARGE_CACHE_MAX_ENTRY_BYTES + 1)
+    per_entry.put(b"huge", oversized)
+    assert per_entry.get(b"huge") is _REDACT_LARGE_CACHE_MISS
+
+
+def test_oversized_string_still_redacts_without_being_retained():
+    text = _big(SECRET, helpers._REDACT_LARGE_CACHE_MAX_ENTRY_BYTES + 1000)
+    out = _redact_fn_cached(text)
+    assert SECRET not in out
+    assert out == _redact_fn_uncached(text)
+    memo = helpers._current_redaction_policy()[6]
+    assert memo._bytes == 0
+
+
+# ── 7. Production-registry regression ───────────────────────────────────────
 # Uses the REAL installed agent.redact registry (skipped when the agent is not
 # importable): the module-level `_redact_fn_uncached` is `_combined_redact`
 # only when `agent.redact` imported at helpers import time.
