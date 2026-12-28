@@ -1566,10 +1566,15 @@ def _agent_checkout_dotenv(home: Path, own: dict[str, str]) -> dict[str, str]:
 
 def _agent_source_values(home: Path) -> tuple[dict[str, str], dict[str, str]]:
     """What the profile's configured secret sources supply: the values that fill gaps in the
-    ``.env``, then those a source sets over it. The Agent fetches them once per profile."""
+    ``.env``, then those a source sets over it. The Agent fetches them once per profile.
+
+    For the profile the server runs as, the Agent also puts them in the server's environment, but not
+    once they count as fetched. When this read is the first (a source added while the server runs, or
+    a switch to this profile), it is forgotten again, so the Agent's own load still does that."""
     try:
         from hermes_cli import env_loader
 
+        loaded = env_loader.get_secret_source_values(home)
         hydrate = getattr(env_loader, 'hydrate_profile_secret_sources', None)
         if hydrate is not None:
             hydrate(home)
@@ -1577,6 +1582,8 @@ def _agent_source_values(home: Path) -> tuple[dict[str, str], dict[str, str]]:
         # An older Agent doesn't say which ones win; a source only supplies what it applied.
         record = getattr(env_loader, 'get_secret_source_record', None)
         over = record(home)[1] if record else frozenset(values)
+        if values and not loaded and Path(home).resolve() == _server_profile_home().resolve():
+            env_loader.reset_secret_source_cache(home)
     except Exception:
         return {}, {}
     return {k: v for k, v in values.items() if k not in over}, {k: v for k, v in values.items() if k in over}

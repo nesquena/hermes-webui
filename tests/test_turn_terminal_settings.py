@@ -1140,6 +1140,31 @@ def test_a_profiles_secret_sources_are_read_before_its_first_chat(tmp_path, monk
     assert profiles.turn_terminal_env(_profile_home(tmp_path, "work"), {})["TERMINAL_ENV"] == "docker"
 
 
+def test_the_server_profiles_new_secret_source_still_reaches_the_servers_environment(tmp_path, monkeypatch):
+    env_loader = pytest.importorskip("hermes_cli.env_loader")
+    pytest.importorskip("agent.secret_sources.command")
+    if not hasattr(env_loader, "hydrate_profile_secret_sources"):
+        pytest.skip("this Agent reads secret sources at startup only")
+    helper = tmp_path / "helper.sh"
+    helper.write_text("#!/bin/sh\necho ISSUE_SOURCE_VALUE=from-source\necho TERMINAL_ENV=docker\n", encoding="utf-8")
+    helper.chmod(0o700)
+    home = _profile_home(
+        tmp_path, "server", config=f"secrets:\n  command:\n    enabled: true\n    command: {helper}\n")
+    for name in ("ISSUE_SOURCE_VALUE", "TERMINAL_ENV"):
+        monkeypatch.setenv(name, "x")  # so that both are restored afterwards
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(profiles, "_server_profile_home", lambda: home)
+    monkeypatch.setattr(profiles, "operator_env", lambda: {})
+    try:
+        for _chat in range(2):  # the first read, then one after the Agent's own load
+            assert profiles.turn_terminal_env(home, profiles.server_terminal_env())["TERMINAL_ENV"] == "docker"
+            env_loader.load_hermes_dotenv(hermes_home=home)  # as the chat does when it starts its MCP servers
+            assert os.environ.get("ISSUE_SOURCE_VALUE") == "from-source"
+    finally:
+        env_loader.reset_secret_source_cache(home)
+
+
 @pytest.mark.parametrize("dotenv,backend", [(None, "docker"), ("TERMINAL_TIMEOUT=9\n", "local")], ids=["no env", "env"])
 def test_the_agent_checkouts_env_file_counts_as_when_the_agent_loads_it(tmp_path, monkeypatch, dotenv, backend):
     env_loader = pytest.importorskip("hermes_cli.env_loader")
