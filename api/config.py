@@ -3354,14 +3354,14 @@ def _get_provider_base_url(provider_id):
     Returns the URL stripped of trailing ``/`` if configured, otherwise None.
     """
     prov_cfg = _get_provider_cfg(provider_id)
-    explicit = (prov_cfg.get("base_url") or "").strip().rstrip("/")
+    explicit = str(prov_cfg.get("base_url") or "").strip().rstrip("/")
     if explicit:
         return explicit
     model_cfg = cfg.get("model", {}) or {}
     if isinstance(model_cfg, dict):
         model_provider = str(model_cfg.get("provider") or "").strip().lower()
         if model_provider == str(provider_id).strip().lower():
-            model_base = (model_cfg.get("base_url") or "").strip().rstrip("/")
+            model_base = str(model_cfg.get("base_url") or "").strip().rstrip("/")
             if model_base:
                 return model_base
     return None
@@ -5229,16 +5229,15 @@ _MANAGED_KEY_REF_RE = re.compile(r"\$\{\s*(?:env:)?\s*([A-Za-z_][A-Za-z0-9_]*)\s
 
 
 def _managed_provider_route(provider_id: object, config_data: dict | None = None) -> dict | None:
-    """The managed-scope record a refused ``custom:<slug>`` route falls back to (#9120).
+    """The managed-scope record for a ``custom:<slug>`` no profile record owns (#9120).
 
     The Agent merges its managed scope (``/etc/hermes/config.yaml``) over the
     profile's config.yaml, and its ``save_config()`` strips the managed leaves from
     the profile file, so a provider pinned only there is invisible to WebUI. Ask
-    only where master refuses the route because no profile record owns it; every
-    route master builds is decided before this and never reaches it.
+    only for a name no profile record owns (:func:`_profile_record_owns`).
 
     Returns ``base_url``, ``api_key``, ``api_mode``, ``keyless`` and ``record``,
-    all from ONE managed record, or None (master's refusal stands) when the Agent
+    all from ONE managed record, or None (the route is what it was without it) when the Agent
     has no managed-scope module or no managed ``providers`` / ``custom_providers``
     record names the route (the profile-record matcher: a ``custom_providers`` row
     comes before a ``providers`` key, and two rows or two spellings of one key stay
@@ -5247,8 +5246,9 @@ def _managed_provider_route(provider_id: object, config_data: dict | None = None
     supplies itself: a literal ``api_key``, or a ``key_env`` / ``${VAR}`` whose
     value is in the managed ``.env``. A value from the profile's ``.env`` or the
     process environment is never sent to a managed address, and ``key_cmd``,
-    credential pools and ACP transports are not followed. A record declaring no
-    credential at all is keyless, as a profile record would be.
+    credential pools and ACP transports are not followed. A record with no
+    ``api_key`` or ``key_env`` is keyless; unlike for a profile record, no
+    environment variable is tried for it.
     """
     pid = str(provider_id or "").strip().lower()
     slug = _custom_provider_slug_key(pid) if pid.startswith("custom:") else ""
@@ -5309,22 +5309,23 @@ def _managed_provider_route(provider_id: object, config_data: dict | None = None
     }
 
 
-def _is_model_section_without_address(source: str, base_url: object) -> bool:
-    """True for a profile ``model:`` section that names a provider but no address.
+def _profile_record_owns(pid: str, config_data: dict) -> bool:
+    """Whether the profile has its own provider record for ``pid``.
 
-    It can't serve a route (master refuses it), and saving another default model
-    leaves one behind when the section still holds the previous provider's
-    ``api_key`` or ``api_mode``, so it doesn't stand in the way of a managed
-    record (#9120).
+    Its ``model:`` section doesn't count, nor an unnamed ``providers.custom`` record
+    that section points at: they pick a provider, and an address or key there may be
+    left from the one before. The Agent also uses the managed record over them (#9120).
     """
-    return source == "model" and not base_url
+    return _select_custom_provider_record(
+        pid, _custom_provider_slug_key(pid), {**config_data, "model": {}}
+    )[0] is not None
 
 
 def _managed_only_providers(config_data: dict):
     """Yield ``(provider_id, entry, route)`` for each provider only the Agent's
-    managed scope pins (#9120): a name no profile record owns (a ``model:``
-    section without an address doesn't count), with the managed record its chat
-    falls back to (:func:`_managed_provider_route`).
+    managed scope pins (#9120): a name no profile record owns
+    (:func:`_profile_record_owns`), with the managed record its chat uses
+    (:func:`_managed_provider_route`).
     """
     try:
         from hermes_cli.managed_scope import load_managed_config
@@ -5344,16 +5345,9 @@ def _managed_only_providers(config_data: dict):
             continue
         done.add(pid)
         try:
-            record, source = _select_custom_provider_record(
-                pid, _custom_provider_slug_key(pid), config_data
-            )[:2]
+            route = None if _profile_record_owns(pid, config_data) else _managed_provider_route(pid, config_data)
         except Exception:
             continue
-        if record is not None and not _is_model_section_without_address(
-            source, _custom_record_base_url(record)
-        ):
-            continue
-        route = _managed_provider_route(pid, config_data)
         if route is not None:
             yield pid, entry, route
 
@@ -5820,11 +5814,11 @@ def _custom_provider_runtime_bundle_with_provenance(
         return bundle, None
 
     unowned = custom["status"] in CUSTOM_SELECTION_UNOWNED
-    if unowned or _is_model_section_without_address(custom["source"], custom["base_url"]):
-        # #9120: before refusing, the record the Agent's managed scope pins for
-        # this name. Its address AND its key come from that one record, and
-        # nothing from the ambient runtime (whose pool and transport belong to
-        # whatever it resolved). Only this refusal changes; no other route does.
+    if unowned or not _profile_record_owns(custom["provider_id"], get_config()):
+        # #9120: the record the Agent's managed scope pins for this name. Its
+        # address AND its key come from that one record, and nothing from the
+        # profile's ``model:`` section or the ambient runtime (whose pool and
+        # transport belong to whatever it resolved). Without one, go on as before.
         managed = _managed_provider_route(lookup)
         if managed is not None:
             bundle.update(

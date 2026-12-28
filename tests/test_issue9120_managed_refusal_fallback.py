@@ -1,15 +1,15 @@
-"""#9120: a chat route master refuses falls back to the Agent's managed-scope record.
+"""#9120: a custom provider no profile record owns uses the Agent's managed-scope record.
 
 The Agent merges its managed scope (``HERMES_MANAGED_DIR`` / ``/etc/hermes``) over
 the profile's config.yaml and strips the managed leaves from the profile file when
 it saves, so a provider pinned there is invisible to WebUI. Only a named
-``custom:<slug>`` that no profile record serves takes its address AND its key from
-the managed record; a model picked under such a provider always goes to it. The
-catalog only adds such providers.
+``custom:<slug>`` that no profile record owns takes its address AND its key from
+the managed record; a model picked under such a provider always goes to it. A
+``model:`` section picks a provider and owns none. The catalog only adds providers.
 
 "Master" below is the same code with the fallback switched off
-(``_managed_provider_route`` returning None), computed in the same test: every
-setup master routes must give the identical (model, base_url, api_key) and
+(``_managed_provider_route`` returning None), computed in the same test: a setup
+with its own record must give the identical (model, base_url, api_key) and
 catalog either way, and the fallback must not even be consulted for it.
 """
 
@@ -416,8 +416,9 @@ def test_a_managed_key_needs_its_own_address(installation, monkeypatch, name):
     ({"api": URL, "api_key": MANAGED_KEY}, MANAGED_KEY),
     ({"url": URL, "api_key": "${env:LITELLM_API_KEY}"}, MANAGED_KEY),
     ({"base_url": URL, "api_key_env": "LITELLM_API_KEY"}, MANAGED_KEY),
+    ({"api": URL, "api_key": "${CORP_KEY}", "key_env": "LITELLM_API_KEY"}, MANAGED_KEY),
     ({"api": URL}, config.KEYLESS_CUSTOM_API_KEY),
-], ids=["literal", "env template", "api_key_env", "keyless"])
+], ids=["literal", "env template", "api_key_env", "key_env after an unset template", "keyless"])
 def test_the_key_comes_from_the_managed_record_or_the_managed_env(installation, monkeypatch, record, expected_key):
     installation.apply(
         profile={"model": {"provider": PID, "default": "m1"}},
@@ -427,6 +428,8 @@ def test_the_key_comes_from_the_managed_record_or_the_managed_env(installation, 
         managed_env=MANAGED_ENV,
     )
     assert chat(monkeypatch, installation.work, "m1", PID) == (200, None, [("m1", URL, expected_key)])
+    custom = config._custom_provider_runtime_bundle_with_provenance(PID, None, None)[1]
+    assert custom["keyless"] is (expected_key == config.KEYLESS_CUSTOM_API_KEY)
 
 
 def test_a_managed_custom_providers_row_supplies_the_whole_connection(installation):
@@ -532,13 +535,67 @@ def test_a_managed_model_saved_as_the_default_keeps_working(installation, monkey
     assert chat(monkeypatch, installation.work, "m2", PID) == (200, None, [("m2", URL, MANAGED_KEY)])
 
 
-def test_a_model_section_with_its_own_address_keeps_its_route(installation, monkeypatch):
+OTHER_CONNECTION = {
+    "address and key": {"model": {"base_url": PROFILE_URL, "api_key": PROFILE_KEY}},
+    "address": {"model": {"base_url": PROFILE_URL}},
+    "address that isn't text": {"model": {"base_url": 5}},
+    "unnamed custom record": {"providers": {"custom": {"base_url": PROFILE_URL, "api_key": PROFILE_KEY}}},
+}
+
+
+@pytest.mark.parametrize("left", list(OTHER_CONNECTION))
+def test_a_connection_left_in_the_model_section_doesnt_own_the_provider(installation, monkeypatch, left):
+    profile = {**OTHER_CONNECTION[left], "model": {
+        "provider": PID, "default": "m1", **OTHER_CONNECTION[left].get("model", {})}}
     installation.apply(
-        profile={"model": {"provider": PID, "default": "m1", "base_url": PROFILE_URL, "api_key": PROFILE_KEY}},
+        profile=profile, managed_config={"providers": {"litellm": ISSUE_RECORD}}, managed_env=MANAGED_ENV,
+    )
+    for model in ("m1", "m2"):
+        assert chat(monkeypatch, installation.work, model, PID) == (200, None, [(model, URL, MANAGED_KEY)])
+    ambient = {"provider": "custom", "base_url": PROFILE_URL, "api_key": PROFILE_KEY}
+    bundle, custom = config._custom_provider_runtime_bundle_with_provenance(PID, PROFILE_KEY, PROFILE_URL, ambient)
+    assert (bundle["base_url"], bundle["api_key"]) == (URL, MANAGED_KEY)
+    assert PROFILE_KEY not in repr((bundle, custom)) and PROFILE_URL not in repr((bundle, custom))
+    if left != "address that isn't text":  # the model list can't be read then, as on master
+        assert ids_for(catalog(), PID) == ["m1", "m2"]
+
+
+@pytest.mark.parametrize("managed", [
+    {"api": URL, "key_env": "CORP_KEY"},  # no value in the managed .env
+    {"key_env": "LITELLM_API_KEY"},  # no address
+    {"api": URL, "key_cmd": "false"},
+    None,
+], ids=["key without a value", "no address", "key_cmd", "no record of that name"])
+@pytest.mark.parametrize("left", list(OTHER_CONNECTION))
+def test_without_a_usable_managed_record_the_route_is_masters(installation, monkeypatch, left, managed):
+    profile = {**OTHER_CONNECTION[left], "model": {
+        "provider": PID, "default": "m1", **OTHER_CONNECTION[left].get("model", {})}}
+    installation.apply(
+        profile=profile, managed_config={"providers": {"litellm" if managed else "other": managed or ISSUE_RECORD}},
+        managed_env=MANAGED_ENV,
+    )
+    send = lambda: chat(monkeypatch, installation.work, "m1", PID)  # noqa: E731
+    result = send()
+    assert result == as_master(monkeypatch, send)
+    assert result[0] == (400 if left == "address that isn't text" else 200)
+
+
+def test_a_new_profile_with_a_managed_default_doesnt_use_the_earlier_address(installation, monkeypatch):
+    installation.apply(
+        profile={"model": {"provider": "deepseek", "default": "deepseek-chat", "base_url": PROFILE_URL}},
         managed_config={"providers": {"litellm": ISSUE_RECORD}},
         managed_env=MANAGED_ENV,
     )
-    assert chat(monkeypatch, installation.work, "m1", PID) == (200, None, [("m1", PROFILE_URL, PROFILE_KEY)])
+    profiles._write_model_defaults_to_config(installation.home, default_model="m2", model_provider=PID)
+    installation.apply()
+    for model in ("m1", "m2"):
+        assert chat(monkeypatch, installation.work, model, PID) == (200, None, [(model, URL, MANAGED_KEY)])
+
+
+def test_a_provider_the_given_config_switches_off_isnt_listed(installation):
+    installation.apply(profile={}, managed_config={"providers": {"litellm": ISSUE_RECORD}}, managed_env=MANAGED_ENV)
+    assert [pid for pid, _, _ in config._managed_only_providers({})] == [PID]
+    assert list(config._managed_only_providers({"providers": {"litellm": {"enabled": False}}})) == []
 
 
 def test_the_list_without_live_probes_has_the_managed_models_too(installation):
@@ -637,6 +694,7 @@ def test_silent_managed_addresses_keep_the_profile_models_listed(installation, m
     ({}, ["live-a", "live-b"]),
     ({"default_model": "own"}, ["live-a", "live-b", "own"]),  # a default model isn't a list
     ({"models": {"old": {}}, "models_discovered": True}, ["live-a", "live-b", "old"]),  # a saved live list
+    ({"key_env": ""}, ["live-a", "live-b"]),  # no key: none is sent
 ])
 def test_a_managed_provider_without_models_is_probed_at_its_own_address_with_its_own_key(
     installation, default, ids,
@@ -673,7 +731,7 @@ def test_a_managed_provider_without_models_is_probed_at_its_own_address_with_its
     finally:
         server.shutdown()
         server.server_close()
-    assert seen == [("/v1/models", f"Bearer {MANAGED_KEY}")]
+    assert seen == [("/v1/models", None if "key_env" in default else f"Bearer {MANAGED_KEY}")]
 
 
 # ── degrade cleanly ──────────────────────────────────────────────────────────
