@@ -85,6 +85,8 @@ def _production_disclosure_prelude() -> str:
     ]
     optional = (
         "_toolGroupCallKeys",
+        "_readToolGroupChoice",
+        "_writeToolGroupChoice",
         "_toolGroupDisclosureKey",
         "_readToolGroupDisclosureState",
         "_writeToolGroupDisclosureState",
@@ -517,6 +519,57 @@ def test_latest_explicit_choice_wins_after_the_group_grows():
         "afterAppend": [{"open": False, "rows": 4}],
         # The answered turn defaults to closed, so only the saved choice can open it.
         "afterReopen": [{"open": True, "rows": 4}],
+    }
+
+
+def test_latest_click_wins_across_tabs_with_different_loaded_windows():
+    # A refreshed tab closes the group with calls 1-4 loaded, then an older tab that still
+    # shows only calls 1-2 reopens it. The later click must win on reload.
+    body = f"""
+        {_GROUP_STATES}
+        let clock = 1700000000000;
+        Date.now = () => (clock += 1000);
+        const inner = () => elements.msgInner.querySelector('.tool-group[data-tool-worklog-tool-group="1"]');
+        _toggleInnerClosed(inner());
+        _wipeDom();
+        S.messages = {json.dumps(EARLIER_CALLS)};
+        renderMessages();
+        if (!inner().classList.contains('open')) _toggleToolWorklogGroup(inner().querySelector('.tool-group-head'));
+        else {{ _toggleInnerClosed(inner()); _toggleToolWorklogGroup(inner().querySelector('.tool-group-head')); }}
+        _wipeDom();
+        S.messages = {json.dumps(EARLIER_CALLS + LATER_CALLS)};
+        renderMessages();
+        console.log(JSON.stringify({{ groups: groupStates(), saved: _readToolGroupDisclosureState(inner()) }}));
+    """
+    assert _run(RUNNING_SUBAGENT, EARLIER_CALLS + LATER_CALLS, body) == {
+        "groups": [{"open": True, "rows": 4}],
+        "saved": "open",
+    }
+
+
+def test_collapse_survives_when_the_group_outgrows_the_loaded_window():
+    # None of the calls on screen at the click are loaded later, and neither is the turn's start.
+    much_later = [_tool_only_call(8), _tool_result(8), _tool_only_call(9), _tool_result(9)]
+    body = f"""
+        {_GROUP_STATES}
+        const inner = () => elements.msgInner.querySelector('.tool-group[data-tool-worklog-tool-group="1"]');
+        _toggleInnerClosed(inner());
+        const revisit = (messages) => {{ _wipeDom(); S.messages = messages; renderMessages(); return groupStates(); }};
+        const outgrown = revisit({json.dumps(much_later)});
+        // A new turn whose start is loaded is a different group, so it still opens by default.
+        const newTurn = revisit({json.dumps([USER, *much_later])});
+        // Reopening the group restores the default for windows that start mid-turn.
+        _wipeDom();
+        S.messages = {json.dumps(EARLIER_CALLS)};
+        renderMessages();
+        _toggleInnerClosed(inner());
+        _toggleToolWorklogGroup(inner().querySelector('.tool-group-head'));
+        console.log(JSON.stringify({{ outgrown, newTurn, afterReopen: revisit({json.dumps(much_later)}) }}));
+    """
+    assert _run(RUNNING_SUBAGENT, EARLIER_CALLS, body) == {
+        "outgrown": [{"open": False, "rows": 2}],
+        "newTurn": [{"open": True, "rows": 2}],
+        "afterReopen": [{"open": True, "rows": 2}],
     }
 
 

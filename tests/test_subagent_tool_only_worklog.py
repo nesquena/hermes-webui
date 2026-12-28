@@ -314,6 +314,8 @@ def test_default_auto_open_is_never_persisted_and_explicit_open_survives_switch_
         "_readActivityDisclosureState",
         "_writeActivityDisclosureState",
         "_toolGroupCallKeys",
+        "_readToolGroupChoice",
+        "_writeToolGroupChoice",
         "_toolGroupDisclosureKey",
         "_readToolGroupDisclosureState",
         "_writeToolGroupDisclosureState",
@@ -362,7 +364,7 @@ def test_default_auto_open_is_never_persisted_and_explicit_open_survives_switch_
           autoAttr,
           keysAfterDefault,
           attrAfterExplicitOpen,
-          savedCount: Object.keys(_store).length,
+          savedKeys: Object.keys(_store).map(k => k.split(':').slice(2).join(':')).sort(),
           survivedOpen: afterReloadAndThinking.classList.contains('open'),
           survivedAria: afterReloadAndThinking.querySelector('.tool-group-head')?.getAttribute('aria-expanded'),
         }}));
@@ -372,7 +374,7 @@ def test_default_auto_open_is_never_persisted_and_explicit_open_survives_switch_
         "autoAttr": "1",
         "keysAfterDefault": [],
         "attrAfterExplicitOpen": None,
-        "savedCount": 1,
+        "savedKeys": ["tool-group:call:t3", "tool-group:open-turn"],
         "survivedOpen": True,
         "survivedAria": "true",
     }

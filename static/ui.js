@@ -16402,23 +16402,40 @@ function _toolGroupDisclosureKey(tg){
   }
   return '';
 }
-// Newest call first: the most recent explicit choice is saved under the latest call.
+// Explicit inner tool-group choices are stored as `open@<ms>` or `closed@<ms>`.
+function _readToolGroupChoice(key){
+  const storageKey=_activityDisclosureStorageKey(key);
+  if(!storageKey) return null;
+  try{
+    const m=/^(open|closed)(?:@(\d+))?$/.exec(localStorage.getItem(storageKey)||'');
+    return m?{state:m[1],at:Number(m[2]||0)}:null;
+  }catch(_){return null;}
+}
+function _writeToolGroupChoice(key, open){
+  const storageKey=_activityDisclosureStorageKey(key);
+  if(!storageKey) return;
+  try{localStorage.setItem(storageKey, `${open?'open':'closed'}@${Date.now()}`);}catch(_){}
+}
+// Tabs can load different windows of one group, so the latest click wins, not the newest call.
 function _readToolGroupDisclosureState(tg){
-  if(typeof _readActivityDisclosureState!=='function') return null;
   const calls=_toolGroupCallKeys(tg);
-  for(let i=calls.length-1;i>=0;i--){
-    const saved=_readActivityDisclosureState(calls[i]);
-    if(saved) return saved;
+  const keys=calls.length?calls:[_toolGroupDisclosureKey(tg)];
+  let latest=null;
+  for(let i=keys.length-1;i>=0;i--){
+    const choice=_readToolGroupChoice(keys[i]);
+    if(choice&&(!latest||choice.at>latest.at)) latest=choice;
   }
-  const key=calls.length?'':_toolGroupDisclosureKey(tg);
-  return key?_readActivityDisclosureState(key):null;
+  return latest?latest.state:null;
 }
 // Save under the last call: every loaded window that reaches the group's tail contains it.
 function _writeToolGroupDisclosureState(tg, open){
   const calls=_toolGroupCallKeys(tg);
   const key=calls.length?calls[calls.length-1]:_toolGroupDisclosureKey(tg);
-  if(!key||typeof _writeActivityDisclosureState!=='function') return;
-  _writeActivityDisclosureState(key, open);
+  if(!key) return;
+  _writeToolGroupChoice(key, open);
+  const turn=tg.closest&&tg.closest('.assistant-turn');
+  const inner=typeof $==='function'?$('msgInner'):null;
+  if(turn&&inner&&_subagentOpenWorklogTurn(inner)===turn) _writeToolGroupChoice('tool-group:open-turn', open);
 }
 // Expand inner tool groups in an open subagent worklog when no thinking or prose rows exist.
 function _openToolOnlySubagentWorklog(group){
@@ -16426,6 +16443,9 @@ function _openToolOnlySubagentWorklog(group){
   if(group.getAttribute('data-collapsed')==='true'||(group.classList&&group.classList.contains('tool-call-group-collapsed'))) return;
   const list=_toolWorklogListEl(group);
   if(!list||list.querySelector('.agent-activity-thinking,.wl-reason')) return;
+  // Without the turn's start loaded, this may be the group the user already collapsed: leave it closed.
+  const turnStartLoaded=(Array.isArray(S.messages)?S.messages:[]).some(m=>m&&m.role==='user');
+  if(!turnStartLoaded&&(_readToolGroupChoice('tool-group:open-turn')||{}).state==='closed') return;
   list.querySelectorAll('.tool-group[data-tool-worklog-tool-group="1"],.tool-worklog-tool-group').forEach(tg=>{
     const saved=typeof _readToolGroupDisclosureState==='function'?_readToolGroupDisclosureState(tg):null;
     if(saved==='closed'||saved==='open') return;

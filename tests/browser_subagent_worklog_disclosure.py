@@ -438,6 +438,18 @@ def _run_checks(page, fixtures: dict[str, dict], screenshot_dir: Path | None) ->
     if len(after_tail) != 1 or after_tail[0]["open"] is not False or after_tail[0]["aria"] != "false":
         failures.append(f"check6: a later mid-turn window reopened the collapsed group: {after_tail}")
 
+    # The group outgrows the window: none of the calls on screen at the click are loaded.
+    nav("other-webui")
+    fixtures["child-running"]["messages"] = [_tool_call(35), _tool_result(35), _tool_call(36), _tool_result(36)]
+    fixtures["child-running"].pop("all_messages", None)
+    fixtures["child-running"]["messages_offset"] = 29
+    fixtures["child-running"]["session"]["message_count"] = 33
+    fixtures["child-running"]["session"]["updated_at"] = 1700000340.0
+    nav("child-running", force=True)
+    after_outgrown = inspect_all_inner()
+    if len(after_outgrown) != 1 or after_outgrown[0]["open"] is not False:
+        failures.append(f"check6: the collapsed group reopened after outgrowing the window: {after_outgrown}")
+
     # Restore child-running fixture
     fixtures["child-running"].pop("all_messages", None)
     fixtures["child-running"].pop("messages_truncated", None)
