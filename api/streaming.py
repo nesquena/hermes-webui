@@ -539,12 +539,20 @@ def _agent_terminal_scope_module():
     except Exception:
         return None
     needed = (
-        'prepare_profile_terminal_scope',
+        'build_profile_terminal_scope',
         'set_terminal_scope',
         'reset_terminal_scope',
-        'TerminalPolicyRefusal',
+        'TerminalPolicyUnavailable',
     )
     return mod if all(hasattr(mod, name) for name in needed) else None
+
+
+def _unreadable_place(exc) -> str:
+    """The file, and for a YAML error the line, behind a refusal from the Agent's policy builder."""
+    named = re.match(r'cannot \w+ (.+?(?:config\.yaml|\.env))(?=:|$)', str(exc))
+    mark = getattr(exc.__cause__, 'problem_mark', None)
+    place = named.group(1) if named else 'its config.yaml or .env'
+    return f'{place}, line {mark.line + 1}' if mark is not None else place
 
 
 def _install_turn_terminal_scope(profile_home, workspace):
@@ -575,20 +583,21 @@ def _install_turn_terminal_scope(profile_home, workspace):
         logger.warning("Could not read the server's terminal settings; using the environment", exc_info=True)
         return None, None
     try:
-        prepared = mod.prepare_profile_terminal_scope(profile_home, env_overlay=dict(server_env))
+        # Built for its check of the profile's files; the values come from turn_terminal_env.
+        mod.build_profile_terminal_scope(profile_home, env_overlay=dict(server_env))
+    except mod.TerminalPolicyUnavailable as exc:
+        # The Agent's reason quotes the broken line, which may hold a password: name the place only.
+        raise TurnTerminalPolicyUnavailable(
+            f"The terminal settings of this chat's profile could not be read ({_unreadable_place(exc)}). "
+            "Fix the file, then send the message again."
+        ) from None
     except Exception:
-        # Not a refusal (those come back as a value): an Agent this code does not
-        # fit. Keep the behaviour from before per-turn terminal policies.
+        # Not a refusal: an Agent this code does not fit. Keep the behaviour
+        # from before per-turn terminal policies.
         logger.warning("Could not build the terminal policy for %s; using the environment", profile_home, exc_info=True)
         return None, None
-    if isinstance(prepared, mod.TerminalPolicyRefusal):
-        raise TurnTerminalPolicyUnavailable(
-            "The terminal settings of this chat's profile could not be read "
-            f"({getattr(prepared, 'reason', 'unknown reason')}). "
-            "Fix the profile's config.yaml or .env, then send the message again."
-        )
     try:
-        prepared = turn_terminal_env(Path(profile_home), server_env, prepared)
+        prepared = turn_terminal_env(Path(profile_home), server_env)
     except Exception:
         logger.warning("Could not read the terminal settings for %s; using the environment", profile_home, exc_info=True)
         return None, None
@@ -15555,6 +15564,13 @@ def _run_agent_streaming(
                 _SKILL_HOME_MODULE_PATCH_LOCK.acquire()
                 _acquired_streaming_skill_home_patch_lock = True
 
+        # The terminal tool reads this turn's own settings, not whichever chat
+        # mirrored its settings into os.environ last. Installed after the home
+        # override above; reset before it in the outer finally. Before the env
+        # mutation below: this can refuse the turn, and only the inner finally
+        # restores os.environ.
+        _turn_terminal_scope = _install_turn_terminal_scope(_profile_home, s.workspace)
+
         # Still set process-level env as fallback for tools that bypass thread-local
         # Acquire lock only for the env mutation, then release before the agent runs.
         # The finally block re-acquires to restore — keeping critical sections short
@@ -15593,10 +15609,6 @@ def _run_agent_streaming(
                 # If either module is static/missing/raises, the legacy path
                 # above has already snapshotted and patched under this lock.
         # Lock released — agent runs without holding it
-        # The terminal tool reads this turn's own settings, not whichever chat
-        # mirrored its settings into os.environ last. Installed after the home
-        # override above; reset before it in the outer finally.
-        _turn_terminal_scope = _install_turn_terminal_scope(_profile_home, s.workspace)
         # ── MCP Server Discovery (lazy import, idempotent) ──
         # MUST run AFTER the HERMES_HOME mutation above — `discover_mcp_tools()`
         # reads `~/.hermes/config.yaml` via `get_hermes_home()`, which uses
