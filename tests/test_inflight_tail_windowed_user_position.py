@@ -931,6 +931,63 @@ assert.strictEqual(messages.filter(m => m.role === 'user').length, 1);
     _run(script)
 
 
+def test_reload_never_treats_steer_rows_as_main_prompt_boundaries():
+    """Persisted and INFLIGHT steer rows must not become the turn's main prompt."""
+    helper_src = _helper_src()
+    script = r"""
+const assert = require('assert');
+let _oldestIdx = 0;
+var S = {session:{pending_started_at:100}};
+HELPERS
+function runCase(offset, base, inflight) {
+  _oldestIdx = offset;
+  S = {session:{pending_started_at:100}};
+  const dropped = _dropCurrentTurnAssistantMessages(base);
+  return _mergeInflightTailMessages(dropped, inflight, 100, false);
+}
+const zero = runCase(0, [
+  {role:'user', content:'prompt', id:'p', timestamp:100},
+  {role:'user', content:'steer', id:'s', display_kind:'steer', timestamp:110},
+  {role:'assistant', content:'answer', id:'a1', timestamp:111},
+  {role:'tool', content:'tool', id:'t', timestamp:112},
+], [
+  {role:'user', content:'prompt', id:'p', timestamp:100},
+  {role:'assistant', _live:true, content:'live', id:'live1', timestamp:113},
+]);
+assert.deepStrictEqual(zero.map(m=>m.id), ['p','s','t','live1'],
+  'a persisted steer must not hide the original prompt from dedupe');
+const priorProse = runCase(0, [
+  {role:'user', content:'prompt', id:'p', timestamp:100},
+  {role:'assistant', content:'pre-steer prose', id:'a0', timestamp:105},
+  {role:'user', content:'steer', id:'s', display_kind:'steer', timestamp:110},
+  {role:'assistant', content:'post-steer prose', id:'a1', timestamp:111},
+  {role:'tool', content:'tool', id:'t', timestamp:112},
+], [
+  {role:'user', content:'prompt', id:'p', timestamp:100},
+  {role:'assistant', _live:true, content:'live', id:'livePrior', timestamp:113},
+]);
+assert.deepStrictEqual(priorProse.map(m=>m.id), ['p','a0','s','t','livePrior'],
+  'pre-steer activity must remain while the current prompt is deduped');
+const windowed = runCase(5, [
+  {role:'user', content:'steer', id:'s', display_kind:'steer', timestamp:110},
+  {role:'assistant', content:'answer', id:'a1', timestamp:111},
+  {role:'tool', content:'tool', id:'t', timestamp:112},
+], [
+  {role:'user', content:'prompt', id:'p', timestamp:100},
+  {role:'assistant', _live:true, content:'live1', id:'live1', timestamp:113},
+  {role:'user', content:'[OUT-OF-BAND USER MESSAGE] newer steer [/OUT-OF-BAND USER MESSAGE]', id:'s2', timestamp:114},
+  {role:'assistant', _live:true, content:'live2', id:'live2', timestamp:115},
+]);
+assert.deepStrictEqual(windowed.map(m=>m.id), ['p','s','t','live1','s2','live2'],
+  'the main prompt leads the window; newer steers stay in tail order');
+assert.strictEqual(windowed[0]._displayOnlyRow, true,
+  'the outside-window main prompt is display-only');
+assert.strictEqual(windowed.find(m=>m.id==='s2')._displayOnlyRow, undefined,
+  'a steer is never marked as a recovered main prompt');
+""".replace("HELPERS", helper_src)
+    _run(script)
+
+
 def test_zero_offset_load_places_prompt_before_persisted_turn_rows():
     """A full (zero-offset) load of a young session must still place the prompt
     by turn ownership.
