@@ -8261,7 +8261,10 @@ def set_auxiliary_model(task: str, provider: str, model: str, advanced: dict | N
             # advanced dialog re-posts the provider/model it displayed (#8032).
             slot_cfg["provider"] = _preserve_env_ref(slot_cfg.get("provider"), provider, normalize=str.strip)
             slot_cfg["model"] = _preserve_env_ref(slot_cfg.get("model"), model, normalize=str.strip)
-            if provider and (provider.startswith("custom:") or provider == "custom"):
+            managed_only = any(
+                pid == provider.lower() for pid, _, _ in _managed_only_providers(_expand_env_vars(config_data))
+            )
+            if not managed_only and (provider.startswith("custom:") or provider == "custom"):
                 # Resolve the auxiliary slot's base_url against the SELECTED
                 # provider, not the active main provider. A bare
                 # resolve_model_provider(model) ignores `provider` and routes the
@@ -8337,6 +8340,10 @@ def set_auxiliary_model(task: str, provider: str, model: str, advanced: dict | N
                 except ValueError as exc:
                     msg = str(exc).replace("advanced model options", "advanced auxiliary options")
                     raise ValueError(msg) from exc
+            if managed_only:
+                # #9120: the Agent takes the address from the managed record. One in the slot
+                # (from its earlier provider, or the options dialog) would replace it.
+                slot_cfg.pop("base_url", None)
             aux_cfg[task] = slot_cfg
             config_data["auxiliary"] = aux_cfg
 

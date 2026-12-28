@@ -592,6 +592,39 @@ def test_a_new_profile_with_a_managed_default_doesnt_use_the_earlier_address(ins
         assert chat(monkeypatch, installation.work, model, PID) == (200, None, [(model, URL, MANAGED_KEY)])
 
 
+OTHER = {"name": "corp", "base_url": PROFILE_URL, "api_key": PROFILE_KEY, "models": ["m1"]}
+
+
+@pytest.mark.parametrize("profile, advanced", [
+    ({"model": {"provider": "deepseek", "default": "d", "base_url": PROFILE_URL}}, None),
+    ({"model": {"provider": "deepseek", "default": "d"}, "custom_providers": [OTHER]}, None),
+    ({"model": {"provider": "deepseek", "default": "d"}, "custom_providers": [
+        {**OTHER, "name": "Foo Bar"}, {**OTHER, "name": "foo-bar"}]}, None),
+    ({"model": {"provider": "deepseek", "default": "d"}, "auxiliary": {"compression": {
+        "provider": "custom:corp", "model": "x", "base_url": PROFILE_URL}}}, None),
+    ({"model": {"provider": "deepseek", "default": "d"}}, {"base_url": PROFILE_URL, "timeout": "30"}),
+], ids=["active provider", "other provider with the model", "two others with one name",
+        "task's earlier provider", "options dialog"])
+def test_an_auxiliary_task_saves_no_other_address_for_a_managed_provider(installation, profile, advanced):
+    installation.apply(
+        profile=profile, managed_config={"providers": {"litellm": ISSUE_RECORD}}, managed_env=MANAGED_ENV,
+    )
+    config.set_auxiliary_model("compression", PID, f"@{PID}:m1", advanced=advanced)
+    saved = yaml.safe_load((installation.home / "config.yaml").read_text(encoding="utf-8"))["auxiliary"]["compression"]
+    assert saved == {"provider": PID, "model": "m1", **({"timeout": 30} if advanced else {})}
+
+
+@pytest.mark.parametrize("advanced, saved_url", [(None, PROFILE_URL), ({"base_url": OTHER_URL}, OTHER_URL)])
+def test_an_auxiliary_task_keeps_the_address_of_a_profile_provider(installation, advanced, saved_url):
+    installation.apply(
+        profile={"model": {"provider": "deepseek", "default": "d"}, "custom_providers": [{**OTHER, "name": "litellm"}]},
+        managed_config={"providers": {"litellm": ISSUE_RECORD}}, managed_env=MANAGED_ENV,
+    )
+    config.set_auxiliary_model("compression", PID, "m1", advanced=advanced)
+    saved = yaml.safe_load((installation.home / "config.yaml").read_text(encoding="utf-8"))["auxiliary"]["compression"]
+    assert saved["base_url"] == saved_url
+
+
 def test_a_provider_the_given_config_switches_off_isnt_listed(installation):
     installation.apply(profile={}, managed_config={"providers": {"litellm": ISSUE_RECORD}}, managed_env=MANAGED_ENV)
     assert [pid for pid, _, _ in config._managed_only_providers({})] == [PID]
