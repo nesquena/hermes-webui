@@ -2379,6 +2379,10 @@ def _classify_provider_error(
         # credential self-heal, which re-resolves a provider and is exactly the
         # re-routing this verdict exists to prevent.
         return _custom_provider_route_classification(exc)
+    if isinstance(exc, TurnTerminalPolicyUnavailable):
+        # Its message names a file and a line number ("line 401"): never read those as
+        # a provider's status code.
+        return {'label': 'Error', 'type': 'error', 'hint': ''}
     _result_is_compression_snapshot_stale = (
         _result_reports_compression_snapshot_stale(result)
     )

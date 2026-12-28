@@ -1267,8 +1267,33 @@ def test_real_overlapping_chats_each_run_with_their_own_backend(real_turns, star
     _assert_runs(real_turns.seen(turns["default"]), "local", turns["default"].workspace)
 
 
-def test_real_unreadable_profile_config_fails_the_turn_with_a_clear_message(real_turns, caplog):
-    work = real_turns.add("work", config="terminal: [backend\n", dotenv="WEBUI_TEST_PROFILE_VALUE=work\n")
+def test_real_streaming_turn_leaves_no_policy_bound_in_its_thread(real_turns):
+    ts = importlib.import_module("terminal_backends.terminal_scope")
+    work = real_turns.add("work", config=DOCKER)
+    work.gate.proceed.set()
+    left = []
+
+    def run():
+        streaming._run_agent_streaming(
+            session_id=work.sid, msg_text="hello", model="test-model", model_provider="test-provider",
+            workspace=work.workspace, stream_id=work.stream_id,
+        )
+        left.append(ts.get_terminal_scope())
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(15)
+    assert real_turns.seen(work)["backend"] == "docker"
+    assert left == [None]
+
+
+# Line numbers that are also a provider's status codes.
+@pytest.mark.parametrize("line", [2, 401, 404, 429])
+def test_real_unreadable_profile_config_fails_the_turn_with_a_clear_message(real_turns, caplog, line):
+    work = real_turns.add(
+        "work", config="# filler\n" * (line - 2) + "terminal: [backend\nzz: 1\n",
+        dotenv="WEBUI_TEST_PROFILE_VALUE=work\n",
+    )
     before = dict(os.environ)
     thread = threading.Thread(
         target=streaming._run_agent_streaming,
@@ -1293,7 +1318,8 @@ def test_real_unreadable_profile_config_fails_the_turn_with_a_clear_message(real
             errors.append(item[1])
     assert errors, "no error reached the user"
     message = str(errors[-1].get("message", "")) + str(errors[-1].get("details", ""))
-    assert "terminal settings" in message and "config.yaml, line " in message
+    assert "terminal settings" in message and f"config.yaml, line {line})" in message
+    assert errors[-1]["type"] == "error" and not errors[-1].get("hint")
     assert "[backend" not in message + caplog.text  # the file's own text stays out
     # The refused turn leaves the server's environment as it found it.
     assert {k for k in before.keys() | os.environ.keys() if before.get(k) != os.environ.get(k)} == set()
@@ -1335,6 +1361,45 @@ def test_real_sync_chat_runs_with_its_profiles_backend(monkeypatch, tmp_path):
     assert handler.status == 200
     _assert_runs(seen, "docker", str(tmp_path))
     assert ts.get_terminal_scope() is None
+
+
+def test_sync_chat_keeps_its_own_session_key_when_another_chat_starts(monkeypatch, tmp_path):
+    pytest.importorskip("approval.context")
+    from approval.context import get_current_session_key
+    from tools.context import propagate_context_to_thread
+
+    seen = []
+
+    class Agent:
+        def __init__(self, **_kwargs):
+            pass
+
+        def run_conversation(self, **kwargs):
+            # What a streamed chat starting now does to the environment.
+            monkeypatch.setenv("HERMES_SESSION_KEY", "another-chat")
+            thread = threading.Thread(
+                target=propagate_context_to_thread(lambda: seen.append(get_current_session_key(default="")))
+            )
+            thread.start()
+            thread.join(10)
+            return {
+                "messages": [
+                    {"role": "user", "content": kwargs["persist_user_message"]},
+                    {"role": "assistant", "content": "ok"},
+                ],
+                "final_response": "ok",
+                "completed": True,
+            }
+
+    outer = streaming._set_turn_session_identity("before")
+    try:
+        handler, sid = _drive_sync_chat(monkeypatch, tmp_path, Agent)
+        after = get_current_session_key(default="")
+    finally:
+        streaming._reset_turn_session_identity(outer)
+    assert handler.status == 200
+    assert seen == [sid]
+    assert after == "before", "the chat's session key was left bound"
 
 
 @pytest.mark.parametrize("module_reloaded", [False, True], ids=["same-module", "module-reloaded"])

@@ -33308,9 +33308,21 @@ def _handle_chat_sync(handler, body):
             )
             # The terminal tool reads this chat's own profile settings, not
             # whichever chat mirrored its settings into os.environ last. Bound
-            # after the home scope, released before it (ExitStack order).
-            from api.streaming import _install_turn_terminal_scope, _reset_turn_terminal_scope
+            # after the home scope, released before it (ExitStack order). The
+            # session's identity goes with it: the Agent records a chat's current
+            # folder under its session key, which os.environ gives as the chat
+            # that started last.
+            from api.streaming import (
+                _install_turn_terminal_scope,
+                _reset_turn_session_identity,
+                _reset_turn_terminal_scope,
+                _set_turn_session_identity,
+            )
 
+            _sync_turn_scope.callback(
+                _reset_turn_session_identity,
+                _set_turn_session_identity(_sync_session_id, workspace),
+            )
             _sync_turn_scope.callback(
                 _reset_turn_terminal_scope,
                 *_install_turn_terminal_scope(_sync_profile_home, workspace),
