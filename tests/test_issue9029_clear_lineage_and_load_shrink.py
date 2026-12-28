@@ -387,3 +387,95 @@ def test_stale_tail_reload_without_concurrent_shrink_still_replaces(
     assert [row["content"] for row in reloaded.messages] == ["q1", "a1", "q2", "a2"]
     with models.LOCK:
         assert SESSIONS[CONTROL_SID] is reloaded
+
+
+def test_shrink_that_completes_inside_the_load_window_is_not_replaced(
+    tmp_path, monkeypatch
+):
+    """A shrink that starts AND saves while the GET is loading still wins.
+
+    Same arrival order as the parked-shrink case, but the producer's save lands
+    before the GET resumes: the pending marker is already cleared at decision
+    time, so only the shrink generation carried by the cached object still
+    shows that the cache moved on while the GET was reading the older file.
+    """
+    sid = "issue9029-shrink-completes-during-load"
+    session_dir = tmp_path / "sessions"
+    disk_rows = [
+        _msg("user", "q1", 1.0, "u1"),
+        _msg("assistant", "a1", 2.0, "a1"),
+        _msg("user", "q2", 3.0, "u2"),
+        _msg("assistant", "a2", 4.0, "a2"),
+    ]
+    seed = Session(
+        session_id=sid,
+        title="issue 9029 shrink completes during load",
+        workspace=str(session_dir.parent),
+        messages=disk_rows,
+        context_messages=disk_rows,
+    )
+    seed.save()
+
+    cached_rows = disk_rows + [_msg("user", "q2", 5.0, "u2-optimistic")]
+    cached = Session(
+        session_id=sid,
+        title="issue 9029 shrink completes during load",
+        workspace=str(session_dir.parent),
+        messages=cached_rows,
+        context_messages=cached_rows,
+    )
+    assert getattr(cached, "_intentional_shrink_pending_count", None) is None
+    SESSIONS.clear()
+    with models.LOCK:
+        SESSIONS[sid] = cached
+
+    loaded = threading.Event()
+    released = threading.Event()
+    seen: dict = {}
+    load_state = {"armed": False}
+    real_load = Session.load
+
+    def load(cls, session_id, *args, **kwargs):
+        session = real_load(session_id, *args, **kwargs)
+        if load_state["armed"] and not load_state.get("fired") and session_id == sid:
+            load_state["fired"] = True
+            seen["disk_at_load"] = [row["content"] for row in session.messages]
+            loaded.set()
+            assert released.wait(WAIT), "the parked GET was never released"
+        return session
+
+    def _get():
+        try:
+            seen["session"] = models.get_session(sid)
+        except BaseException as exc:  # surfaced on the main thread
+            seen["error"] = exc
+
+    monkeypatch.setattr(Session, "load", classmethod(load))
+    load_state["armed"] = True
+    thread = threading.Thread(target=_get, name="get-9029-load-shrink-save", daemon=True)
+    thread.start()
+    try:
+        assert loaded.wait(WAIT), "the GET never loaded the sidecar"
+        shrink_snapshot = snapshot_intentional_shrink_state(cached)
+        truncate_session_at_keep(cached, 1)
+        save_intentional_shrink(cached, shrink_snapshot)
+        assert getattr(cached, "_intentional_shrink_pending_count", None) is None
+    finally:
+        load_state["armed"] = False
+        released.set()
+        thread.join(WAIT)
+        assert not thread.is_alive(), "the parked GET never returned"
+
+    assert "error" not in seen, seen.get("error")
+    assert seen["disk_at_load"] == ["q1", "a1", "q2", "a2"]
+    assert [row["content"] for row in _load_disk(session_dir, sid)] == ["q1"]
+    assert seen["session"] is cached, (
+        "the pre-load snapshot let the older file replace a shrink the load outlived"
+    )
+    assert [row["content"] for row in seen["session"].messages] == ["q1"]
+
+    after = models.get_session(sid)
+    assert after is cached
+    assert [row["content"] for row in after.messages] == ["q1"]
+    after.save()
+    assert [row["content"] for row in _load_disk(session_dir, sid)] == ["q1"]

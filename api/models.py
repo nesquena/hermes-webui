@@ -7654,6 +7654,7 @@ def _resolve_session_once(
                 raise _FullSessionResolveRequired
             try:
                 pre_load_shrink_snapshot = _pending_intentional_shrink_snapshot(cached)
+                pre_load_transcript_generation = getattr(cached, 'transcript_generation', 0)
                 disk_session = Session.load(sid)
                 if _cache_has_stale_unsaved_user_tail(
                     cached,
@@ -7675,6 +7676,8 @@ def _resolve_session_once(
                         )
                         if (
                             SESSIONS.get(sid) is cached
+                            and getattr(cached, 'transcript_generation', 0)
+                            == pre_load_transcript_generation
                             and not (post_gen is not None and post_gen != pre_gen)
                         ):
                             SESSIONS[sid] = disk_session
