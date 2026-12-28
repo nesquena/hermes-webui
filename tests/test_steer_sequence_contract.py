@@ -84,6 +84,36 @@ def test_real_agent_row_append_emits_webui_activation():
     assert agent._pending_steer is None
 
 
+def test_real_agent_and_webui_activate_one_steer_per_boundary():
+    """Two queued steers require two real agent/WebUI activation boundaries."""
+    run_agent = pytest.importorskip("run_agent")
+    from agent.agent_runtime_helpers import apply_pending_steer_to_tool_results
+
+    agent = object.__new__(run_agent.AIAgent)
+    agent._pending_steer = None
+    agent._pending_steer_lock = threading.Lock()
+    agent._pending_steer_parts = []
+    agent.steer("first steer")
+    agent.steer("second steer")
+    events = []
+    streaming._install_webui_steer_hooks(
+        agent, lambda event, data: events.append((event, data)), "integration-session"
+    )
+
+    first_messages = [{"role": "tool", "content": "first tool", "tool_call_id": "1"}]
+    apply_pending_steer_to_tool_results(agent, first_messages, num_tool_msgs=1)
+    assert "first steer" in first_messages[-1]["content"]
+    assert agent._pending_steer == "second steer"
+
+    second_messages = [{"role": "tool", "content": "second tool", "tool_call_id": "2"}]
+    apply_pending_steer_to_tool_results(agent, second_messages, num_tool_msgs=1)
+    assert "second steer" in second_messages[-1]["content"]
+    assert agent._pending_steer is None
+    assert [data["text"] for event, data in events if event == "steer_delivered"] == [
+        "first steer", "second steer"
+    ]
+
+
 def test_completion_returns_never_drained_steer_as_leftover(worker_scene):
     scene = worker_scene
 
