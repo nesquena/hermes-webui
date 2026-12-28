@@ -293,6 +293,20 @@ def test_unmatched_drain_flag_is_pruned_when_pending_entry_is_gone():
     assert m["result"]["flags"] == [], m["result"]
 
 
+def test_unmatched_drain_id_flag_is_pruned_without_reusing_another_attempt():
+    """ID flags need the same lifecycle pruning as legacy text flags."""
+    ops = """
+    window._steerPending = [
+      {id:'2', text:'keep', sessionId:'sess-1', permanent:false}
+    ];
+    window._steerDrainPromotedIds = new Set(['sess-1|1', 'sess-1|2']);
+    _steerPendingList();
+    _result = { flags: Array.from(window._steerDrainPromotedIds) };
+    """
+    m = _run_node(_steer_harness(ops))
+    assert m["result"]["flags"] == ["sess-1|2"], m["result"]
+
+
 def test_remove_steer_indicator_scoped_to_session():
     """A failure in chat B must not remove chat A's pending steer when the
     labels are identical (file-only 'Attached files: notes.txt')."""

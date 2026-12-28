@@ -1876,6 +1876,19 @@ function _steerPendingList(){
       if(!keys.has(key)) window._steerDrainPromoted.delete(key);
     }
   }
+  if(window._steerDrainPromotedIds){
+    const curSid=_currentSessionId();
+    const keys=new Set();
+    for(const s of window._steerPending.filter(s=>s&&!s.permanent)){
+      if(!s.id) continue;
+      keys.add((s.sessionId||'')+'|'+s.id);
+      // Keep the active-session alias for legacy pending entries.
+      if(!s.sessionId&&curSid) keys.add(curSid+'|'+s.id);
+    }
+    for(const key of [...window._steerDrainPromotedIds]){
+      if(!keys.has(key)) window._steerDrainPromotedIds.delete(key);
+    }
+  }
   return window._steerPending;
 }
 function _steerSegCount(){
