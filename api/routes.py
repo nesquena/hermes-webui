@@ -33321,7 +33321,7 @@ def _handle_chat_sync(handler, body):
 
             _sync_turn_scope.callback(
                 _reset_turn_session_identity,
-                _set_turn_session_identity(_sync_session_id, workspace),
+                _set_turn_session_identity(_sync_session_id, workspace, wakeups=False),
             )
             _sync_turn_scope.callback(
                 _reset_turn_terminal_scope,

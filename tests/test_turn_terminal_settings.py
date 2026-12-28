@@ -1137,7 +1137,11 @@ def test_a_profiles_secret_sources_are_read_before_its_first_chat(tmp_path, monk
     monkeypatch.setattr(env_loader, "get_secret_source_values", lambda _home: dict(supplied))
     monkeypatch.setattr(env_loader, "get_secret_source_record", lambda _home: (dict(supplied), frozenset()), raising=False)
     monkeypatch.setattr(env_loader, "hydrate_profile_secret_sources", lambda _home: supplied.update(TERMINAL_ENV="docker"))
+    forgotten = []
+    monkeypatch.setattr(env_loader, "reset_secret_source_cache", forgotten.append)
     assert profiles.turn_terminal_env(_profile_home(tmp_path, "work"), {})["TERMINAL_ENV"] == "docker"
+    # Only the server's own profile needs the Agent's load after this; another would be read in every chat.
+    assert forgotten == []
 
 
 def test_the_server_profiles_new_secret_source_still_reaches_the_servers_environment(tmp_path, monkeypatch):
@@ -1366,9 +1370,13 @@ def test_real_sync_chat_runs_with_its_profiles_backend(monkeypatch, tmp_path):
 def test_sync_chat_keeps_its_own_session_key_when_another_chat_starts(monkeypatch, tmp_path):
     pytest.importorskip("approval.context")
     from approval.context import get_current_session_key
+    from gateway.session_context import _SESSION_UI_SESSION_ID
     from tools.context import propagate_context_to_thread
 
     seen = []
+
+    def in_tool_thread():
+        seen.append((get_current_session_key(default=""), _SESSION_UI_SESSION_ID.get()))
 
     class Agent:
         def __init__(self, **_kwargs):
@@ -1377,9 +1385,7 @@ def test_sync_chat_keeps_its_own_session_key_when_another_chat_starts(monkeypatc
         def run_conversation(self, **kwargs):
             # What a streamed chat starting now does to the environment.
             monkeypatch.setenv("HERMES_SESSION_KEY", "another-chat")
-            thread = threading.Thread(
-                target=propagate_context_to_thread(lambda: seen.append(get_current_session_key(default="")))
-            )
+            thread = threading.Thread(target=propagate_context_to_thread(in_tool_thread))
             thread.start()
             thread.join(10)
             return {
@@ -1398,7 +1404,9 @@ def test_sync_chat_keeps_its_own_session_key_when_another_chat_starts(monkeypatc
     finally:
         streaming._reset_turn_session_identity(outer)
     assert handler.status == 200
-    assert seen == [sid]
+    # The return address for background results stays as it was: set to this chat, a finished
+    # subagent would start a streamed turn that saves over the synchronous one.
+    assert seen == [(sid, "before")]
     assert after == "before", "the chat's session key was left bound"
 
 

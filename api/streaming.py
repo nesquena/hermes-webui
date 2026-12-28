@@ -4247,7 +4247,7 @@ def _reset_streaming_hermes_home_override(override_mod, override_token, override
 # the _run_agent_streaming thread (concurrent tool batches use
 # contextvars.copy_context() so children inherit this binding); binding the
 # context-local here makes the capture task/thread-local and race-immune.
-def _set_turn_session_identity(session_id: str, workspace: str = ""):
+def _set_turn_session_identity(session_id: str, workspace: str = "", *, wakeups: bool = True):
     """Bind THIS turn's session identity to the current (task/thread-local)
     context and return an opaque token for _reset_turn_session_identity.
 
@@ -4275,6 +4275,11 @@ def _set_turn_session_identity(session_id: str, workspace: str = ""):
         concurrent turns overwrite; this contextvar is task-local, so it is
         race-immune for exactly the reason the three bindings above are.
 
+    *wakeups* False leaves ``_SESSION_UI_SESSION_ID`` unbound. The synchronous
+    route needs that: a finished background task would otherwise start a streamed
+    turn in the session, and a synchronous turn does not count as active, so the
+    two would save over each other.
+
     It deliberately does NOT call ``gateway.session_context.set_session_vars``:
     that blanket setter also zeroes the platform/chat_id/user contextvars,
     flipping ``HERMES_SESSION_PLATFORM`` from its env fallback (``'webui'``,
@@ -4296,11 +4301,12 @@ def _set_turn_session_identity(session_id: str, workspace: str = ""):
         tokens["session_key"] = _SK.set(sid)
     except Exception:
         logger.debug("per-turn _SESSION_KEY bind failed", exc_info=True)
-    try:
-        from gateway.session_context import _SESSION_UI_SESSION_ID as _UI_SID
-        tokens["ui_session_id"] = _UI_SID.set(sid)
-    except Exception:
-        logger.debug("per-turn _SESSION_UI_SESSION_ID bind failed", exc_info=True)
+    if wakeups:
+        try:
+            from gateway.session_context import _SESSION_UI_SESSION_ID as _UI_SID
+            tokens["ui_session_id"] = _UI_SID.set(sid)
+        except Exception:
+            logger.debug("per-turn _SESSION_UI_SESSION_ID bind failed", exc_info=True)
     if workspace:
         # Bound via the ContextVar directly, not ``set_session_cwd``, so the
         # reset below can use reset-token semantics like every sibling above.
