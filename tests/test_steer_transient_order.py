@@ -416,25 +416,31 @@ def test_two_steer_boundaries_keep_each_response_after_its_box(steer_page):
 
 
 def test_token_before_steer_is_not_lost_when_steer_precedes_render(steer_page):
-    """A fast token -> steer -> tool sequence must not orphan the token render."""
+    """A fast token -> steer -> tool sequence must not orphan or duplicate the paragraph."""
     steer_page.evaluate(_COMPACT_SETUP)
-    _emit(steer_page, "token", {
-        "text": "PRE-STEER PARAGRAPH", "session_id": "probe", "stream_id": "stream-probe",
-    })
-    _emit(steer_page, "steer_delivered", {
-        "text": "STEER TEXT", "session_id": "probe", "stream_id": "stream-probe", "phase": "drain",
-    })
-    _emit(steer_page, "tool", {
-        "name": "terminal", "tid": "qa-tool", "args": {"command": "pwd"},
-        "session_id": "probe", "stream_id": "stream-probe",
-    })
-    steer_page.wait_for_timeout(300)
-    state = steer_page.evaluate("""() => {
-      const blocks=document.querySelector('#liveAssistantTurn .assistant-turn-blocks');
+    state = steer_page.evaluate("""async () => {
+      const emit=(name,data)=>fixtureStream().emit(name,data);
       const visible=(el)=>!!el&&el.isConnected&&!!el.getClientRects().length&&!el.hidden&&getComputedStyle(el).display!=='none';
-      const visibleText=blocks?Array.from(blocks.querySelectorAll('.assistant-segment,.tool-card-row,.steer-inline-box'))
-        .filter(visible).map(el=>el.innerText||el.textContent||'').join(' '):'';
-      return {visibleText:visibleText.replace(/\\s+/g,' '),toolVisible:visibleText.includes('Running pwd')};
+      const snapshot=()=>{
+        const blocks=document.querySelector('#liveAssistantTurn .assistant-turn-blocks');
+        return blocks?Array.from(blocks.querySelectorAll('.assistant-segment,.tool-card-row,.steer-inline-box'))
+          .filter(visible).map(el=>({cls:el.className,text:(el.innerText||el.textContent||'').replace(/\\s+/g,' ')})):[];
+      };
+      const frames=[]; let sampling=true;
+      const sample=()=>{if(!sampling)return;frames.push(snapshot());requestAnimationFrame(sample);};
+      emit('token',{text:'PRE-STEER PARAGRAPH',session_id:'probe',stream_id:'stream-probe'});
+      emit('steer_delivered',{text:'STEER TEXT',session_id:'probe',stream_id:'stream-probe',phase:'drain'});
+      emit('tool',{name:'terminal',tid:'qa-tool',args:{command:'pwd'},session_id:'probe',stream_id:'stream-probe'});
+      requestAnimationFrame(sample);
+      await new Promise(resolve=>setTimeout(resolve,300));
+      sampling=false;
+      return {frames,final:snapshot()};
     }""")
-    assert "PRE-STEER PARAGRAPH" in state["visibleText"], state
-    assert state["toolVisible"], state
+    final_text = " ".join(row["text"] for row in state["final"])
+    assert "PRE-STEER PARAGRAPH" in final_text, state
+    assert "Running pwd" in final_text, state
+    duplicate_frames = [
+        frame for frame in state["frames"]
+        if sum("PRE-STEER PARAGRAPH" in row["text"] for row in frame) > 1
+    ]
+    assert not duplicate_frames, duplicate_frames
