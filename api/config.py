@@ -7598,74 +7598,13 @@ def configured_reasoning_effort_for_model(
         if per_model is None:
             # Fallback candidate list.  Mirror the core resolver's shapes so an
             # install without the companion agent tree resolves the same
-            # overrides.  Exact/full-id candidates come FIRST so a full-id
-            # override always outranks a bare-tail one.
-            candidates = []
-            if orig_model.startswith("@") and ":" in orig_model:
-                # The caller's own @-qualified spelling (e.g.
-                # ``@openrouter:gpt-5.4-mini``) is the most specific form it
-                # gave us: keep it (and its lowercase form) so an override key
-                # written in the SAME @ form wins over the stripped bare-id
-                # candidates below (greptile P1). The bare form still follows,
-                # so a bare override key keeps matching an @-qualified model.
-                candidates.extend([orig_model, orig_model.lower()])
-            candidates.extend([model, model.lower()])
-            # Slash-qualified ids (``openai/gpt-5.4-mini``,
-            # ``openrouter/anthropic/claude-opus-4.5``) must also match a bare
-            # override key.  Without these the override was silently dropped
-            # and the global effort won.  Emit the aggregator-stripped middle
-            # form before the bare tail so the more specific id wins.
-            for _cand in list(candidates):
-                if "/" not in _cand:
-                    continue
-                _parts = _cand.split("/")
-                if len(_parts) >= 3:
-                    candidates.append("/".join(_parts[1:]))
-                candidates.append(_parts[-1])
-
-            # Provider-qualified OVERRIDE KEYS must match an unqualified model id
-            # (and an aggregator-wrapped one), mirroring the core resolver's
-            # "known prefixes added" variants.  A bare model ``gpt-5.4-mini``
-            # with override ``openai/gpt-5.4-mini: low`` previously resolved to
-            # the global ``high`` because only the model side was expanded.
-            # Prefix lists are module-level so the setter-side enumeration
-            # stays pinned to the same equivalence class.
-
-            def _fallback_provider_prefixes(cand: str) -> list[str]:
-                """Provider-prefixed spellings of one BARE candidate.
-
-                Mirrors the core resolver's "known prefixes added" pass so a
-                no-core install resolves a provider-qualified override key
-                (``openai/gpt-5.4-mini``) for a bare model id the same way core
-                does. Only unqualified candidates are prefixed.
-                """
-                if not cand or "/" in cand:
-                    return []
-                return [f"{_p}/{cand}" for _p in _MODEL_PREFIX_PROVIDERS]
-
-            def _fallback_aggregator_prefixes(cand: str) -> list[str]:
-                """Aggregator-prefixed spellings of one single-slash candidate.
-
-                Covers aggregator-qualified override keys
-                (``openrouter/openai/gpt-5.4-mini``) matched against a model id
-                that lost its aggregator segment. Runs over the provider-prefixed
-                forms too, exactly like the core resolver's two prefix passes.
-                """
-                if not cand or cand.count("/") != 1:
-                    return []
-                return [f"{_agg}/{cand}" for _agg in _MODEL_PREFIX_AGGREGATORS]
-
-            # Pass 1: provider prefixes over the base candidates...
-            _provider_qualified: list[str] = []
-            for _cand in list(candidates):
-                _provider_qualified.extend(_fallback_provider_prefixes(_cand))
-            candidates.extend(_provider_qualified)
-            # Pass 2: aggregator prefixes over every single-slash candidate,
-            # INCLUDING the provider-qualified forms pass 1 just added.
-            _aggregator_qualified: list[str] = []
-            for _cand in list(candidates):
-                _aggregator_qualified.extend(_fallback_aggregator_prefixes(_cand))
-            candidates.extend(_aggregator_qualified)
+            # overrides.  The ONE generator is shared with the setter-side
+            # enumeration (_reasoning_override_variants_for_model: dot/dash
+            # derivatives, slash tails, known provider and aggregator prefixes)
+            # so reader and writer cannot drift apart (#7170 review).
+            candidates = _reasoning_override_variants_for_model(
+                model, orig_model=orig_model
+            )
 
             def _fallback_parse(raw):
                 """Parse an override value with CORE semantics.
