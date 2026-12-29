@@ -45,7 +45,7 @@ vm.createContext(ctx);
 // (_mediaTokenParts) whether a token is consumed. Load that one function from ui.js.
 const uiPath = require('path').join(require('path').dirname(process.argv[2]), 'ui.js');
 if (fs.existsSync(uiPath)) {
-  const ui = fs.readFileSync(uiPath, 'utf8'), at = ui.indexOf('function _mediaTokenParts(');
+  const ui = fs.readFileSync(uiPath, 'utf8').replace(/\r\n/g, '\n'), at = ui.indexOf('function _mediaTokenParts(');
   if (at >= 0) vm.runInContext(ui.slice(at, ui.indexOf('\n}\n', at) + 3), ctx);
 }
 vm.runInContext(src, ctx);
@@ -132,6 +132,22 @@ def test_source_drops_markup_that_never_shows_as_words(call):
     # the fence line itself), so it stays a word.
     assert got["mermaid"] == 1
     assert {"bold", "e", "mc2", "https", "com", "a", "png", "done", "graph", "tmp", "r", "txt"} <= set(got)
+
+
+@pytest.mark.parametrize("line_ending", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_media_token_parser_loads_with_either_source_line_ending(call, tmp_path, line_ending):
+    share = tmp_path / "share.js"
+    share.write_bytes(SHARE_JS.read_bytes())
+    ui = (ROOT / "static" / "ui.js").read_bytes().replace(b"\r\n", b"\n")
+    (tmp_path / "ui.js").write_bytes(ui.replace(b"\n", line_ending))
+    request = [{"fn": "_shareSourceWords", "args": ["MEDIA:https://e.com/a.png"]}]
+    result = subprocess.run(
+        [call.node, str(call.driver), str(share)],
+        input=json.dumps(request), capture_output=True, text=True, timeout=120, check=True,
+    )
+    words = json.loads(result.stdout)[0]["value"]
+    assert "media" not in words
+    assert "https" in words
 
 
 def test_shown_fence_languages_stay_words_and_hidden_ones_count(call):

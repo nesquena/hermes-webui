@@ -457,8 +457,10 @@ production systems or makes external calls, enable approval controls.
 Secrets stay on your hardware. Hermes does not phone home; it calls whatever model APIs you
 configure directly.
 
-Multiple profiles give isolation between users or projects. A shared server can have separate
-profiles with separate memory, separate skills, and separate history.
+Profiles separate projects and agent setups: each profile has its own configuration, memory and
+skills. They aren't an access-control boundary between people, so for users who must not see
+each other's work, run separate instances in separate OS accounts or containers. The
+[remote access guide](remote-access.md) covers what that takes.
 
 ---
 

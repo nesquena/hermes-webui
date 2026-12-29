@@ -439,6 +439,19 @@ if _AGENT_DIR is not None:
     if str(_AGENT_DIR) not in sys.path:
         sys.path.append(str(_AGENT_DIR))
     _HERMES_FOUND = True
+    # Agent v0.23.6 moved many modules (tools.async_delegation ->
+    # agent.subagents.background, tools.mcp_tool -> tools.mcp.client, ...) and
+    # serves the old names only through its compat finder, which it installs on
+    # the first import of one of its old-path shim files. Install it here, once,
+    # so WebUI's old-name imports do not depend on what was imported before them.
+    # Agents without hermes_agent.compat are untouched; on any other Agent this
+    # is the same finder its own shims install.
+    try:
+        from api.agent_compat import install_agent_module_aliases
+
+        install_agent_module_aliases()
+    except Exception:
+        logger.warning("Hermes Agent module-move aliases unavailable", exc_info=True)
 else:
     _HERMES_FOUND = False
 
@@ -3806,14 +3819,14 @@ def resolve_model_provider(
                 return _finalize(
                     model_id,
                     _active_custom_slug,
-                    (_active_owner.get('base_url') or '').strip() or None,
+                    _custom_record_base_url(_active_owner),
                 )
         for entry in custom_providers:
             if not isinstance(entry, dict):
                 continue
             entry_model = (entry.get('model') or '').strip()
             entry_name = (entry.get('name') or '').strip()
-            entry_base_url = (entry.get('base_url') or '').strip()
+            entry_base_url = _custom_record_base_url(entry) or ''
             entry_model_ids = set()
             if entry_model:
                 entry_model_ids.add(entry_model)
@@ -3938,7 +3951,7 @@ def resolve_model_provider(
                 _custom_provider_slug_key(provider_hint),
             )
             if entry is not None:
-                base_url = str(entry.get('base_url') or '').strip() or None
+                base_url = _custom_record_base_url(entry)
             else:
                 base_url = _get_provider_base_url(provider_hint)
         else:
@@ -3990,8 +4003,8 @@ def resolve_model_provider(
                 for _entry in _custom_cfg:
                     if isinstance(_entry, dict) and _entry.get("name", "").strip() == prefix:
                         _slug = _custom_provider_slug_from_name(prefix)
-                        _base = (_entry.get("base_url") or "").strip()
-                        return _finalize(model_id, _slug, _base or None)
+                        _base = _custom_record_base_url(_entry)
+                        return _finalize(model_id, _slug, _base)
 
         # If a custom endpoint base_url is configured, don't reroute through OpenRouter
         # just because the model name contains a slash (e.g. google/gemma-4-26b-a4b).
@@ -4134,10 +4147,22 @@ def resolve_model_provider(
 
 
 def _custom_record_base_url(record: object) -> str | None:
-    """Return a custom record's OWN endpoint, or None when it declares none."""
+    """Return a custom record's OWN endpoint, or None when it declares none.
+
+    Only a ``str`` declares an endpoint. ``base_url`` comes from YAML, where a
+    bare ``123`` parses as an ``int`` (#8982): coercing it with ``str()`` turned
+    a broken setting into the endpoint ``"123"``, so the record still counted as
+    endpoint-owning and its credential travelled with that non-URL to
+    ``get_model_context_length()``. A non-string value is not an endpoint, so it
+    is reported exactly like an absent one and the merge refuses the route
+    before any credential is paired with a URL nobody declared.
+    """
     if not isinstance(record, dict):
         return None
-    return str(record.get("base_url") or "").strip() or None
+    raw_base_url = record.get("base_url")
+    if not isinstance(raw_base_url, str):
+        return None
+    return raw_base_url.strip() or None
 
 
 def _resolve_custom_record_key(
@@ -6649,6 +6674,20 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _urlopen_no_redirect(req, timeout):
+    """Open a model-discovery probe without following redirects.
+
+    Probes stay on the URL the user configured: a 3xx surfaces as
+    ``HTTPError`` and the probe fails like any other unreachable endpoint, so
+    ``base_url`` should name the final URL. Everything else, proxies and TLS
+    included, is plain ``urllib.request.urlopen``.
+    """
+    # urllib gives up on a request that has already been redirected
+    # max_redirections times, so a full history refuses the first redirect.
+    req.redirect_dict = dict.fromkeys(range(urllib.request.HTTPRedirectHandler.max_redirections))
+    return urllib.request.urlopen(req, timeout=timeout)  # nosec B310
+
+
 def _get_lmstudio_reasoning_probe_api_key(
     config_data: dict | None = None,
     *,
@@ -8494,21 +8533,128 @@ def _apply_advanced_model_options(model_cfg: dict, advanced: dict | None) -> Non
         model_cfg["api_key"] = api_key
 
 
+def _local_custom_provider_aliases(display_name: object, provider_key: object = "") -> frozenset[str]:
+    """Copy of the Agent's ``hermes_cli.providers.custom_provider_aliases`` for Agents without it."""
+    aliases: set[str] = set()
+    for value in (display_name, provider_key):
+        raw = str(value or "").strip().lower()
+        if not raw:
+            continue
+        normalized = raw.replace(" ", "-")
+        slug = normalized if normalized.startswith("custom:") else f"custom:{normalized}"
+        aliases.update({raw, normalized, slug})
+        if normalized.startswith("custom:"):
+            suffix = normalized.split(":", 1)[1]
+            if suffix:
+                aliases.update({suffix, f"custom:{normalized}"})
+    return frozenset(aliases)
+
+
+_custom_provider_aliases = None  # resolved on first use: Agent helper, else the local copy
+
+
+def _provider_record_aliases(display_name: object, provider_key: object = "") -> frozenset[str]:
+    """Every provider id the Agent routes to one configured record.
+
+    Same answer as the Agent's ``hermes_cli.providers.custom_provider_aliases``
+    (used when importable): the lower-cased name and key, their space-to-hyphen
+    forms, the ``custom:`` slug, and for a ``custom:``-prefixed name its suffix.
+    """
+    global _custom_provider_aliases
+    helper = _custom_provider_aliases
+    if helper is None:
+        try:
+            from hermes_cli.providers import custom_provider_aliases as helper
+        except Exception:
+            helper = None
+        if not callable(helper):
+            helper = _local_custom_provider_aliases
+        _custom_provider_aliases = helper
+    try:
+        return frozenset(helper(str(display_name or ""), str(provider_key or "")))
+    except Exception:
+        return _local_custom_provider_aliases(display_name, provider_key)
+
+
+def _declared_provider_names(config_obj: object) -> set[str]:
+    """Provider ids a config declares, switched-off records included.
+
+    Every id the Agent routes to a native ``providers:`` record (by its mapping
+    key or its ``name``) or to a ``custom_providers`` entry (by its ``name``),
+    in the Agent's own alias forms (#9323). Whether a record is switched off
+    decides routing, not whether the name is declared.
+    """
+    names: set[str] = set()
+    if not isinstance(config_obj, dict):
+        return names
+
+    def _text(value: object) -> str:
+        return value.strip() if isinstance(value, str) else ""
+
+    native = config_obj.get("providers")
+    if isinstance(native, dict):
+        for key, record in native.items():
+            key_text = _text(key)
+            name_text = _text(record.get("name")) if isinstance(record, dict) else ""
+            if key_text or name_text:
+                names.update(_provider_record_aliases(name_text or key_text, key_text))
+    legacy = config_obj.get("custom_providers")
+    if isinstance(legacy, list):
+        for record in legacy:
+            if isinstance(record, dict) and _text(record.get("name")):
+                # The Agent drops a legacy row's own ``provider_key`` (hermes_cli.config.get_compatible_custom_providers),
+                # so only its ``name`` routes.
+                names.update(_provider_record_aliases(_text(record.get("name"))))
+    return names
+
+
 def _provider_is_config_declared(provider_id: str, config_obj: dict) -> bool:
     """True when *provider_id* names a provider declared in this profile's config.
 
     A ``providers:`` or ``custom_providers`` entry may be named
-    ``<built-in>:<suffix>`` (e.g. ``openrouter:eu``). The Agent resolves that
-    name as its own endpoint, so a save must persist it verbatim instead of
-    splitting it into the built-in prefix. Both the raw file this save loaded and
-    the runtime config count: a name given as a ``${VAR}`` reference matches only
-    once expanded. A lookup failure keeps it verbatim.
+    ``<built-in>:<suffix>`` (e.g. ``openrouter:eu``), as its native mapping key
+    or as a record's ``name``. The Agent resolves that name as its own
+    endpoint, so a save must persist it verbatim instead of splitting it into
+    the built-in prefix. A switched-off record still declares its name: it is
+    kept as written so the Agent refuses it, not rewritten to the public
+    built-in (#9323). The file this save loaded counts both raw and
+    ``${VAR}``-expanded (with the process env, and with the active profile's
+    own ``.env``), so a name given as a reference matches once expanded. So does the Agent's managed-scope config
+    merged over it (raw and expanded). The runtime config counts too, when it is
+    this profile's (another profile's cached config declares nothing here): a source
+    can only keep a name, never strip one, so a runtime config older than the
+    file fails toward keeping it, and the Agent refuses an id it can't route.
+    Any spelling the Agent routes to the record counts (see
+    ``_provider_record_aliases``). A lookup failure keeps it verbatim.
     """
+    # The Agent's rule on both sides: it normalises the requested id this way and looks it up among each record's
+    # aliases (hermes_cli.runtime_provider_custom). The id itself is still saved exactly as selected.
+    wanted = str(provider_id or "").strip().lower().replace(" ", "-")
+    if not wanted:
+        return False
     try:
-        return bool(
-            _named_custom_provider_slug_for_provider(provider_id, config_obj)
-            or _named_custom_provider_slug_for_provider(provider_id, cfg)
-        )
+        # The Agent resolves providers with its managed-scope config.yaml merged over the profile's, so a record
+        # declared only there counts too.
+        managed = _with_managed_scope(config_obj)
+        # The runtime config is a process-wide cache of whichever profile loaded last; only the profile being
+        # saved may declare a name through it.
+        runtime_cfg = cfg if _cfg_path == _get_config_path() else {}
+        views = (config_obj, runtime_cfg) if managed is config_obj else (config_obj, runtime_cfg, managed)
+        if any(_named_custom_provider_slug_for_provider(provider_id, view) for view in views):
+            return True
+        sources = [config_obj, _expand_env_vars(config_obj), runtime_cfg]
+        if managed is not config_obj:
+            sources += [managed, _expand_env_vars(managed)]
+        try:  # a profile picked per request never loads its own .env into os.environ
+            from api.profiles import expand_profile_config
+
+            home = _get_config_path().parent
+            sources.append(expand_profile_config(home, config_obj))
+            if managed is not config_obj:
+                sources.append(expand_profile_config(home, managed))
+        except Exception:
+            logger.debug("default-model save: profile env expansion unavailable", exc_info=True)
+        return any(wanted in _declared_provider_names(source) for source in sources)
     except Exception:
         return True
 
@@ -11839,7 +11985,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
             # Keep synchronous/full-cap continuation semantics. A bounded
             # attempt gets the remaining caller window, not just its fair slice.
             if _models_rebuild_deadline is None or _models_rebuild_abandoned.is_set():
-                with urllib.request.urlopen(req, timeout=timeout) as response:  # nosec B310
+                with _urlopen_no_redirect(req, timeout=timeout) as response:
                     return json.loads(response.read().decode("utf-8"))
             remaining = max(timeout, _models_rebuild_deadline - time.monotonic() - 0.05)
             request_timeout = min(CUSTOM_MODELS_ENDPOINT_TIMEOUT_SECONDS, remaining)
@@ -11847,7 +11993,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
 
             def read():
                 try:
-                    with urllib.request.urlopen(req, timeout=request_timeout) as response:  # nosec B310
+                    with _urlopen_no_redirect(req, timeout=request_timeout) as response:
                         outcome["data"] = json.loads(response.read().decode("utf-8"))
                 except Exception as exc:
                     outcome["error"] = exc

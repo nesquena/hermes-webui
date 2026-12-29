@@ -238,6 +238,8 @@ def test_a_fallback_reading_is_not_reused_once_the_agent_reader_is_available(mon
     monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME_DOTENV", profiles._read_dotenv_values(alpha / ".env"))
     monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME_LAUNCHER_DOTENV",
                         profiles._launcher_dotenv_values(alpha / ".env"))
+    # WebUI's own shell reading would match the shell export by itself; leave it out so only the Agent's can.
+    monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME_SHELL_DOTENV", {})
     monkeypatch.setattr(profiles, "_NAMED_LAUNCH_HOME_AGENT_READINGS", {})
     # Called before the Agent is importable: WebUI's fallback reader.
     monkeypatch.setattr(profiles, "_agent_env_file_reader", lambda: profiles._read_dotenv_values)
@@ -245,6 +247,30 @@ def test_a_fallback_reading_is_not_reused_once_the_agent_reader_is_available(mon
     # The Agent's reader is available afterwards (stand-in with the Agent's reading of that line).
     monkeypatch.setattr(profiles, "_agent_env_file_reader", lambda: lambda path: {"ANTHROPIC_API_KEY": shell_export})
     assert profiles._matches_launch_home_env("ANTHROPIC_API_KEY", shell_export), "the fallback reading was reused"
+
+
+# Agent v0.23.6 (upstream dee3121831ff) reads .env with python-dotenv, which decodes a double-quoted \t; up to
+# v0.23.5 its reader kept it literal, as `set -a; . file` does. WebUI's own shell reading covers both.
+@pytest.mark.parametrize("agent_reading", ["decoded", "literal"], ids=["agent-v0.23.6", "agent-v0.23.5"])
+def test_a_shell_sourced_launch_value_is_recognised_whichever_way_the_agent_reads_the_file(monkeypatch, tmp_path,
+                                                                                          agent_reading):
+    from api import profiles
+
+    alpha = tmp_path / "profiles" / "alpha"
+    _write(alpha / ".env", 'ANTHROPIC_API_KEY="DUMMY_KEY\\tPROFILE_A" # provider key\n')
+    shell_export, ctl_sh_export = "DUMMY_KEY\\tPROFILE_A", "DUMMY_KEY\tPROFILE_A"
+    agent_value = ctl_sh_export if agent_reading == "decoded" else shell_export
+    monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME", str(alpha))
+    monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME_DOTENV", profiles._read_dotenv_values(alpha / ".env"))
+    monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME_LAUNCHER_DOTENV",
+                        profiles._launcher_dotenv_values(alpha / ".env"))
+    monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME_SHELL_DOTENV",
+                        profiles._shell_sourced_dotenv_values(alpha / ".env"))
+    monkeypatch.setattr(profiles, "_NAMED_LAUNCH_HOME_AGENT_READINGS", {})
+    monkeypatch.setattr(profiles, "_agent_env_file_reader", lambda: lambda path: {"ANTHROPIC_API_KEY": agent_value})
+    assert profiles._matches_launch_home_env("ANTHROPIC_API_KEY", shell_export), "the shell's export"
+    assert profiles._matches_launch_home_env("ANTHROPIC_API_KEY", ctl_sh_export), "ctl.sh's export"
+    assert not profiles._matches_launch_home_env("ANTHROPIC_API_KEY", "DUMMY_OPERATOR_OVERRIDE")
 
 
 # Gateway URL/key provenance (#8432) reads the launch home's .env the same ways.

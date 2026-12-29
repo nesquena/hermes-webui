@@ -3132,6 +3132,17 @@ $('msg').addEventListener('keydown',e=>{
     }
   }
 });
+// Focus leaving the composer closes its slash/path suggestions: only #msg drives
+// the list, so left open it floats over the page and a later Enter in the
+// composer picks a row the user walked away from. Picking a row keeps focus
+// (its mousedown is prevented); a press on the list itself (its scrollbar) or
+// switching windows keeps the list, as before.
+$('msg').addEventListener('blur',()=>{
+  const dd=$('cmdDropdown');
+  if(!dd||!dd.classList.contains('open')||!document.hasFocus()||dd.matches(':hover')) return;
+  hideCmdDropdown();
+  if(typeof markSlashDropdownDismissed==='function') markSlashDropdownDismissed();
+});
 // B14: Cmd/Ctrl+K creates a new chat from anywhere
 // True when Enter belongs to the focused element rather than to a page-level
 // shortcut: text entry, and anything a keyboard user activates with Enter
@@ -3304,12 +3315,25 @@ $('msg').addEventListener('paste',e=>{
     const pasteTs=Date.now();
     const files=imageItems.map((i,idx)=>{
       const blob=i.getAsFile();
+      // A clipboard can advertise an image item whose data never materialized
+      // (delayed-render screenshot tools, cloud clipboards, some browser
+      // implementations). Two shapes occur in practice: `getAsFile()` returns
+      // null, or it returns a zero-length Blob — real browsers do the latter
+      // for a declared image with no payload. `new File([null], ...)` and
+      // `new File([emptyBlob], ...)` both yield a broken attachment whose name
+      // still looks like a screenshot, so skip both rather than fabricate one.
+      // A legitimate image is never zero bytes.
+      if(!blob||blob.size===0)return null;
       const ext=i.type.split('/')[1]||'png';
       const suffix=imageItems.length>1?`-${idx+1}`:'';
       return new File([blob],`screenshot-${pasteTs}${suffix}.${ext}`,{type:i.type});
-    });
-    addFiles(files);
-    setStatus(t('image_pasted')+files.map(f=>f.name).join(', '));
+    }).filter(Boolean);
+    if(files.length){
+      addFiles(files);
+      setStatus(t('image_pasted')+files.map(f=>f.name).join(', '));
+    }else{
+      setStatus(t('image_paste_failed'),'error');
+    }
     return;
   }
   const plainText=e.clipboardData?.getData('text/plain')||'';

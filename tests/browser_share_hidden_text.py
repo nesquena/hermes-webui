@@ -33,6 +33,11 @@ import time
 import urllib.error
 import urllib.request
 
+if __package__:  # python -m tests.<gate> (package import); else run as a script from tests/
+    from ._browser_child_env import browser_child_env
+else:
+    from _browser_child_env import browser_child_env
+
 MARK = "zqmark"
 
 
@@ -62,7 +67,6 @@ HIDING = [
     f"\\( see `{MARK}` \\)",
     f"a $b $${MARK}$$ c$ d",
     f"<pre>a `{MARK}` b</pre>",
-    f"- see\u2028{MARK} here",
     f"visible word {MARK} and a hidden copy <!-- {MARK} -->",
     # A bare link shows its address once; a hidden copy of an address word still counts.
     f"see https://example.com/{MARK} <!-- {MARK} -->",
@@ -166,6 +170,10 @@ ORDINARY = [
     "HTML: `<span>Hello</span><span>world</span>`. See [documentation](https://example.org/html).",
     "```html\n<b>bold</b><i>it</i>\n```",
     "2023. Launched\n2024. Grew",
+    # A list item containing U+2028 or U+2029 renders (it used to be dropped, which hid its words), so it
+    # keeps its formatting, and the page's word check confirms every word is shown.
+    "- see\u2028zqword here",
+    "1. first\u2029item\n2. second",
     # Markers, task boxes, a mermaid fence and links written inside code are shown as written; a
     # link labelled with a code span of its own address shows the address once.
     "Use `MEDIA: path/to/file.png` in a reply to attach a file.",
@@ -287,11 +295,9 @@ def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     server_py = os.path.join(repo_root, "server.py")
     state_dir = tempfile.mkdtemp(prefix="hermes-share-gate-")
-    env = os.environ.copy()
-    for k in list(env):
-        if k.endswith("_API_KEY"):
-            env.pop(k, None)
-    env.update({
+    # One isolated child env: no inherited HERMES_* override or provider key
+    # reaches the server, and every state path stays inside state_dir.
+    env = browser_child_env(state_dir, extra={
         "HERMES_WEBUI_PORT": str(PORT),
         "HERMES_WEBUI_HOST": "127.0.0.1",
         "HERMES_WEBUI_STATE_DIR": state_dir,
