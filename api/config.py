@@ -11059,7 +11059,18 @@ class _OriginBoundRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-_CUSTOM_PROBE_OPENER = urllib.request.build_opener(_OriginBoundRedirectHandler())
+def _catalog_probe_opener():
+    """Build the origin-bound catalog opener for the CURRENT proxy environment.
+
+    Built per call, not at import: urllib's ``ProxyHandler`` snapshots
+    ``getproxies()`` when the opener is constructed, while
+    ``init_profile_state()`` loads the active profile's ``.env`` (including
+    ``HTTPS_PROXY``) into ``os.environ`` only at the end of this module's
+    import and again on a profile switch. A module-level opener captured the
+    pre-profile proxy set and reported a proxy-only custom gateway as
+    unreachable (#9225 review).
+    """
+    return urllib.request.build_opener(_OriginBoundRedirectHandler())
 
 
 def _open_catalog_probe(req, timeout):
@@ -11073,12 +11084,15 @@ def _open_catalog_probe(req, timeout):
     other urllib caller on the default handler policy while a catalog probe
     still cannot carry its record's credential off the declared origin.
 
+    The opener is built per call so it reads the proxy environment in force
+    now (see ``_catalog_probe_opener``).
+
     Tests replace THIS seam to observe catalog traffic. Patching
     ``urllib.request.urlopen`` instead bypasses the opener, so the policy
     under test would never execute and the suite would read green while the
     protection was gone.
     """
-    return _CUSTOM_PROBE_OPENER.open(req, timeout=timeout)
+    return _catalog_probe_opener().open(req, timeout=timeout)
 
 
 def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = False) -> dict:

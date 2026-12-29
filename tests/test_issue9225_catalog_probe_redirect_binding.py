@@ -343,12 +343,87 @@ def test_catalog_probe_transport_is_a_local_seam_not_the_process_default():
     import inspect
     import urllib.request
 
-    # A process-wide install would make the catalog opener the default one.
-    assert getattr(urllib.request, "_opener", None) is not config._CUSTOM_PROBE_OPENER
+    # The transport builds its own opener per call; it never installs it as
+    # the process-wide default.
+    probe_source = inspect.getsource(config._open_catalog_probe)
+    assert "_catalog_probe_opener().open(" in probe_source
+    assert "install_opener(" not in probe_source
+
+    process_default = getattr(urllib.request, "_opener", None)
+    assert process_default is None or not any(
+        isinstance(h, config._OriginBoundRedirectHandler)
+        for h in getattr(process_default, "handlers", ())
+    ), "the catalog redirect policy leaked into the process-wide default opener"
 
     # The catalog path resolves the policy through the explicit seam.
-    assert "_CUSTOM_PROBE_OPENER.open(" in inspect.getsource(config._open_catalog_probe)
     read_probe_source = inspect.getsource(config.get_available_models)
     assert "_open_catalog_probe(" in read_probe_source
     assert "urllib.request.urlopen(req" not in read_probe_source
+
+
+def test_catalog_probe_uses_a_proxy_loaded_after_import(monkeypatch):
+    """Behavioral reproducer for the proxy freeze: a proxy configured after
+    this module's import (as init_profile_state loads the profile .env) must
+    carry the catalog probe.
+
+    A loopback server acts as the HTTP proxy and answers the absolute-URL
+    request; the probe never resolves the proxy-only host itself.
+    """
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    seen = []
+
+    class ProxyHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            seen.append(self.path)
+            body = json.dumps({"data": [{"id": "proxied-model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    proxy_url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        monkeypatch.setenv("HTTP_PROXY", proxy_url)
+        monkeypatch.delenv("no_proxy", raising=False)
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        req = urllib.request.Request("http://gateway.invalid/v1/models")
+        with config._open_catalog_probe(req, timeout=5) as resp:
+            payload = json.loads(resp.read())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+    assert seen, "the catalog probe did not go through the proxy env loaded after import"
+    assert payload == {"data": [{"id": "proxied-model"}]}
+
+
+def test_catalog_probe_opener_reads_the_proxy_environment_at_call_time(monkeypatch):
+    """A profile proxy loaded into os.environ after import reaches the probe.
+
+    urllib's ProxyHandler snapshots getproxies() when the opener is built, and
+    init_profile_state() loads the active profile's .env into os.environ only
+    after api.config has been imported. A module-level opener therefore froze
+    the pre-profile proxy set and a gateway reachable only through the
+    profile's HTTPS_PROXY read as unreachable (#9225 review).
+    """
+    import urllib.request
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    opener = config._catalog_probe_opener()
+    proxy_handlers = [h for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
+    assert proxy_handlers, "the catalog opener carries no ProxyHandler"
+    assert proxy_handlers[0].proxies.get("https") == "http://127.0.0.1:9", (
+        "the catalog opener did not pick up the proxy environment loaded after import: "
+        f"{proxy_handlers[0].proxies!r}"
+    )
 
