@@ -939,7 +939,6 @@ function _resumeDeferredMessageVirtualMeasurement(){
 function _messageJumpScrollOwnsViewport(){
   return typeof _messageJumpScrollOwner!=='undefined'&&!!_messageJumpScrollOwner;
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _scheduleMessageVirtualMeasurementRefresh(windowMetrics){
   if(_messageVirtualScrollActive){
     _messageVirtualDeferredMeasurement=windowMetrics;
@@ -1003,7 +1002,6 @@ function _scheduleMessageVirtualMeasurementRefresh(windowMetrics){
   // external request coalesces into the queued rAF, EXTERNAL wins and the
   // render that fires degrades to an unmarked (burst-resetting) render
   // (#6717 re-gate).
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
   requestAnimationFrame(()=>{
     // Re-check ownership at FIRE time: a jump can begin between this schedule
     // and the next frame, and rendering then would replace the jump's
@@ -1582,7 +1580,6 @@ function _suppressBrowserOverflowAnchor(container){
     else restore();
   };
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _restoreMessageViewportAnchor(anchor, rawIdxDelta){
   const container=$('messages');
   if(!container||!anchor) return false;
@@ -1664,7 +1661,6 @@ function _restoreMessageViewportAnchor(anchor, rawIdxDelta){
   return true;
 }
 let _messageViewportAnchorRemounting=false;
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _remountMessageViewportAnchor(anchor){
   const container=$('messages');
   if(!container||!anchor||_messageViewportAnchorRemounting) return false;
@@ -1708,7 +1704,6 @@ function _remountMessageViewportAnchor(anchor){
   if(hasSessionIdx) return !!container.querySelector(`[data-session-msg-idx="${sessionIdx}"]`);
   return Number.isFinite(targetIdx)&&!!container.querySelector(`[data-msg-idx="${targetIdx}"]`);
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _compensateScrollForMeasurementDelta(renderFn){
   const container=$('messages');
   if(!container) return renderFn();
@@ -2031,7 +2026,6 @@ function _rememberRenderedUserRowIntrinsicHeights(){
     }
   }
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _scheduleMessageVirtualizedRender(force, request){
   const container=$('messages');
   const inner=$('msgInner');
@@ -2058,7 +2052,6 @@ function _scheduleMessageVirtualizedRender(force, request){
     return;
   }
   _messageVirtualRenderQueuedOrigin=requestOrigin;
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
   _messageVirtualScrollRaf=requestAnimationFrame(()=>{
     _messageVirtualScrollRaf=0;
     // The provenance belongs to THIS queued render: it was set when the render
@@ -2233,7 +2226,6 @@ function _updateSessionStartJumpButton(){
   const canRevealStart=hasScrollableHistory||_messageHiddenBeforeCount()>0||!!(typeof _messagesTruncated!=='undefined'&&_messagesTruncated);
   btn.style.display=(hasSession&&canRevealStart&&awayFromStart)?'flex':'none';
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 async function jumpToSessionStart(){
   const container=$('messages');
   if(!container||!S.session) return;
@@ -2329,7 +2321,6 @@ function _highlightQuestionRow(row){
   else start();
 }
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 async function jumpToTurnQuestion(questionRawIdx, assistantRawIdx, opts){
   const container=$('messages');
   if(!container||typeof questionRawIdx!=='number'||questionRawIdx<0) return;
@@ -8912,7 +8903,6 @@ function _freshProgrammaticScrollActive(){
   }
   return true;
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _deferClearProgrammaticScroll(ms){clearTimeout(_programmaticScrollResetTimer);_programmaticScrollResetTimer=setTimeout(()=>{_programmaticScroll=false;},ms||80);}
 let _messageJumpScrollGeneration=0;
 let _messageJumpScrollOwner=null;
@@ -8921,7 +8911,6 @@ function _messageJumpSessionId(){
   if(typeof S!=='undefined'&&S.session&&S.session.session_id) return String(S.session.session_id);
   return '';
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _scheduleMessageJumpScrollReconcile(generation,ms){
   if(!_messageJumpScrollOwner||_messageJumpScrollOwner.generation!==generation) return;
   clearTimeout(_messageJumpScrollSettleTimer);
@@ -8950,7 +8939,6 @@ function _beginMessageJumpScroll(container){
   _scheduleMessageJumpScrollReconcile(generation,300);
   return generation;
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _finishMessageJumpScroll(generation){
   const owner=_messageJumpScrollOwner;
   if(!owner||owner.generation!==generation) return;
@@ -9157,7 +9145,6 @@ function _logOpposingDir(kind,detail){
 // code is correct this log stays empty. Inspect via window.__scrollDirWatch.
 let _watchLastTop=null;
 const _scrollDirWatch=[];
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _watchScrollDirection(){
   const el=(typeof document!=='undefined')?document.getElementById('messages'):null;
   if(el){
@@ -10427,7 +10414,6 @@ let _bottomRecheckTimer=0;
 // intrinsic-size reserves), leaving the reader ABOVE the real tail. Re-check the
 // actual bottom once layout settles; if the real tail is still below us, resume
 // the chase to it so the fine scroll never stops short of the bottom.
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _scheduleBottomRecheck(el){
   if(_bottomRecheckTimer) clearTimeout(_bottomRecheckTimer);
   const recheckSid=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||'';
@@ -10438,7 +10424,6 @@ function _scheduleBottomRecheck(el){
   // and the cycle repeats. Re-checking repeatedly until the reader is at the
   // real tail guarantees the catch-up completes.
   let retries=0;
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
   const tick=()=>{
     _bottomRecheckTimer=0;
     // This callback belongs to the session and element that scheduled it.
@@ -10587,7 +10572,6 @@ const GLIDE_CREEP_VEL=15;
 // on the next convergence), worklog settle shrinks 575-951px, spike re-collapse
 // is hundreds-to-thousands of px.
 const GLIDE_FLOOR_RESET_PX=60;
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _smoothFollowBottom(el, fixedTarget, stopOnConverge, owner){
   const ownerIsCurrent=()=>!owner || (typeof _scrollContentOwnerIsCurrent==='function'&&_scrollContentOwnerIsCurrent(owner));
   if(!ownerIsCurrent())return;
@@ -10618,7 +10602,6 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge, owner){
   // fractional position across frames; scrollTop gets the rounded value for display.
   el.__smoothFollowPos=el.scrollTop;
   let _last=0;
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
   const step=(ts)=>{
     if(!ownerIsCurrent()){_smoothFollowRAF=0;return;}
     if(_messageUserUnpinned||!_scrollPinned){ _smoothFollowRAF=0; return; }
@@ -10641,7 +10624,6 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge, owner){
       const retryDelay=(typeof MESSAGE_TOUCH_SCROLL_SUPPRESS_MS==='number'?MESSAGE_TOUCH_SCROLL_SUPPRESS_MS:1200)+50;
       if(typeof setTimeout==='function'&&!el.__smoothIntentRetryPending){
         el.__smoothIntentRetryPending=true;
-  // !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
       const retry=()=>{
           el.__smoothIntentRetryPending=false;
           if(!ownerIsCurrent())return;
@@ -11020,7 +11002,6 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge, owner){
   };
   _smoothFollowRAF=requestAnimationFrame(step);
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _setMessageScrollToBottom(instant){
   const el=$('messages');
   if(!el) return;
@@ -11084,7 +11065,6 @@ function _followMessagesAfterDomReplace(){
   }
   return false;
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _settleMessageScrollToBottom(force, explicit){
   // `explicit` = a user-invoked scroll-to-bottom (End button / scrollToBottom()).
   // When explicit, late-layout settling runs even if Auto-follow is OFF — the
@@ -11135,7 +11115,6 @@ function _settleMessageScrollToBottom(force, explicit){
   // Instance-owned cleanup: close over THIS observer so a stale callback (from a
   // superseded settle) only ever disconnects its own observer, never the newer
   // active one that may now be in the global _settleRO. (Codex review #3.)
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
   const ro=new ResizeObserver(()=>{
     if(token!==_bottomSettleToken){ ro.disconnect(); if(_settleRO===ro) _settleRO=null; return; }
     if(!canWrite()){
@@ -11146,7 +11125,6 @@ function _settleMessageScrollToBottom(force, explicit){
     // Write scrollTop once per frame — ResizeObserver batches multiple
     // notifications per frame, so this is at most one write per frame.
     cancelAnimationFrame(_settleRAF);
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     _settleRAF=requestAnimationFrame(()=>{
       if(token!==_bottomSettleToken) return;
       if(!canWrite()){ ro.disconnect(); if(_settleRO===ro) _settleRO=null; _programmaticScroll=false; return; }
@@ -11154,7 +11132,6 @@ function _settleMessageScrollToBottom(force, explicit){
     });
     // After 300ms of quiet, disconnect — layout is stable.
     clearTimeout(_settleTimer);
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     _settleTimer=setTimeout(()=>{
       if(token!==_bottomSettleToken) return;
       if(!canWrite()){ ro.disconnect(); if(_settleRO===ro) _settleRO=null; _programmaticScroll=false; return; }
@@ -11178,7 +11155,6 @@ function _settleMessageScrollToBottom(force, explicit){
   // that case. The token check inside _settleFinalScroll makes this a no-op if a
   // newer settle started, and it self-skips if the user unpinned. (Review #2/#3.)
   clearTimeout(_settleFinalTimer);
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
   _settleFinalTimer=setTimeout(()=>{
     if(token!==_bottomSettleToken) return;
     ro.disconnect(); if(_settleRO===ro) _settleRO=null;
@@ -11202,7 +11178,6 @@ function _settleFinalScroll(token){
   // Snap to the tail via the Glide API (carries the programmatic latch + #3319 retry).
   jumpToBottom();
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function scrollIfPinned(){
   if(!window._autoScrollFollow) return;
   // A jump-to-question owner is mid-flight: it deliberately holds the reader at
@@ -11289,7 +11264,6 @@ function scrollIfPinned(){
 // asBottom uses the bottom-oriented stop (500ms minimum + recheck) so virtualized
 // rows lay out before the chase stops; a fixed target stops as soon as it is stable
 // there. chase:true ignores the fixed target and follows the growing tail.
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _moveMessages(target, opts){
   opts=opts||{};
   const owner=opts.owner||null;
@@ -11353,7 +11327,6 @@ function _moveMessages(target, opts){
   // rAF retry (#3319): a snap can land on a collapsed scrollHeight (virtualized
   // rows with zero intrinsic-size reserve); re-apply once the layout settles. If
   // the reader unpinned mid-move (or this is an unpinned restore), just defer.
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
   requestAnimationFrame(()=>{
     if(!ownerIsCurrent()){_deferClearProgrammaticScroll();return;}
     const currentEl=document.getElementById('messages');
@@ -11370,11 +11343,9 @@ function _moveMessages(target, opts){
 }
 function glideTo(y){ _moveMessages(y, {}); }
 function glideToAbsolute(y){ _moveMessages(y, {}); }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function glideToBottom(){ const el=document.getElementById('messages'); if(!el) return; _moveMessages(el.scrollHeight-el.clientHeight, {asBottom:true}); }
 function glideToTop(){ _moveMessages(0, {}); }
 function glideToRelative(d){ const el=document.getElementById('messages'); if(!el) return; _moveMessages(el.scrollTop + d, {}); }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function followTail(){ const el=document.getElementById('messages'); if(!el) return; _moveMessages(el.scrollHeight-el.clientHeight, {chase:true, asBottom:true}); }
 // Append scrolling content without poking scroll state at the call site.
 // The owner identifies the session and the specific load generation. The
@@ -11437,7 +11408,6 @@ function appendScrollContent(target, node, opts){
 }
 function jumpTo(y){ _moveMessages(y, {instant:true}); }
 function jumpToAbsolute(y, opts){ _moveMessages(y, Object.assign({instant:true}, opts||{})); }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function jumpToBottom(){ const el=document.getElementById('messages'); if(!el) return; _moveMessages(el.scrollHeight-el.clientHeight, {instant:true, asBottom:true}); }
 function jumpToTop(){ _moveMessages(0, {instant:true}); }
 function jumpToRelative(d){ const el=document.getElementById('messages'); if(!el) return; _moveMessages(el.scrollTop + d, {instant:true}); }
@@ -17528,7 +17498,6 @@ function _thinkingRowIsLive(row){
   if(row.getAttribute('data-thinking-active')==='1') return true;
   return !!(row.closest&&row.closest('[data-live-anchor-scene-owner="1"],[data-live-tool-call-group="1"],[data-live-assistant-turn="1"]'));
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _bindThinkingTailFollow(body, atTail){
   if(!body||typeof body.addEventListener!=='function') return;
   // atTail===undefined: a live body's own write seeds follow=true only when
@@ -17548,7 +17517,6 @@ function _bindThinkingTailFollow(body, atTail){
     body._thinkingTailFollow=room-(Number(body.scrollTop)||0)<=_THINKING_TAIL_STICK_PX;
   },{passive:true});
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _thinkingCardOpened(card){
   // Shared by _toggleThinkingCard and _setTransparentCardOpen. The open
   // transition animates the body height from zero, so measuring immediately
@@ -19858,7 +19826,6 @@ function _prepareLiveAnchorScrollRebuildGuard(scrollSnapshot){
     },
   };
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _restoreLiveAnchorScrollSnapshotAfterRebuild(scrollSnapshot, scrollRebuildGuard){
   if(!scrollSnapshot) return;
   const hasHeightGuard=!!(scrollRebuildGuard&&scrollRebuildGuard.release);
@@ -19870,7 +19837,6 @@ function _restoreLiveAnchorScrollSnapshotAfterRebuild(scrollSnapshot, scrollRebu
   // the temporary pin and restore synchronously in this callback; the restore
   // reads the resulting scrollHeight, forcing the new layout instead of
   // leaving the held min-height visible for a second frame.
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
   requestAnimationFrame(()=>{
     if(hasHeightGuard) scrollRebuildGuard.release();
     // Re-read reader state at the rAF boundary before using the captured snapshot.
@@ -20027,7 +19993,6 @@ function _liveSteerCompactSections(blocks, rows, activityKey){
   });
   return sections;
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function renderLiveAnchorActivityScene(streamId, scene, opts){
   opts=opts||{};
   // A tail-floor spacer is scroll-only layout and can sit between the live turn
@@ -23327,10 +23292,8 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
 // through the entire session. Re-apply the bottom-relative gap one frame later, once
 // the rebuilt rows have been measured and scrollHeight is truthful, so a pinned reader
 // stays near the tail instead of being stranded at the top.
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _reapplyBottomRelativeScrollAfterLayout(el, preBottom){
   if(!el) return;
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
   requestAnimationFrame(()=>{
     const currentEl=typeof $==='function'?$('messages'):el;
     if(!currentEl||currentEl!==el||!el.isConnected) return;
@@ -23352,7 +23315,6 @@ function _reapplyBottomRelativeScrollAfterLayout(el, preBottom){
     }
   });
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _restoreMessageScrollSnapshot(snapshot){
   const el=$('messages');
   if(!el||!snapshot) return;
@@ -23590,7 +23552,6 @@ function _desktopAnchorRealignDelta(container, anchor){
   const currentOffset=rect.top-containerRect.top;
   return currentOffset-capturedOffset;
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _restoreMessageScrollSnapshotSameFrame(snapshot){
   const el=$('messages');
   if(!el||!snapshot) return;
@@ -23925,7 +23886,6 @@ function _assistantTurnAnchorSettledFinalAnswer(message, content, context){
 // parked in history is never moved (orthogonal to the unpinned jump-back class). The
 // _programmaticScroll latch (armed at the wipe) keeps the scroll listener from misreading
 // this write as a manual unpin. Idempotent: a no-op once scrollTop already equals the max.
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _reanchorPinnedTailAfterRender(wasNearTail){
   if(!wasNearTail) return;
   const el=$('messages');
@@ -23943,7 +23903,6 @@ function _reanchorPinnedTailAfterRender(wasNearTail){
     jumpToBottom();
   }
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _scrollAfterMessageRender(preserveScroll, scrollSnapshot){
   // Terminal stream renders can happen after S.activeStreamId is cleared.
   // In that case, preserveScroll asks the normal pin-state helper to decide:
@@ -24281,7 +24240,6 @@ function _commitMessageRenderSwap(host, next){
   return host;
 }
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function renderMessages(options){
   _lastMessageRenderAt=performance.now();
   // typeof guard: node harnesses extract renderMessages() without its helpers (#6717).
@@ -26346,7 +26304,6 @@ function renderMessages(options){
   // (typeof guards mirror the _deferClearProgrammaticScroll call below so standalone
   // renderMessages() test harnesses that don't define these helpers still run.)
   if(typeof queueMicrotask==='function' && typeof _reanchorPinnedTailAfterRender==='function'){
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     queueMicrotask(()=>_reanchorPinnedTailAfterRender(_preWipeNearTail));
   }
   _recycleStash.clear();

@@ -1718,7 +1718,6 @@ function _yieldToPaint(){
   });
 }
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 async function send(){
   if(S.session&&S.session.chat_read_only_reason){
     return;
@@ -6735,7 +6734,6 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   let _cachedParsed=null;
   let _cachedParsedText='';
   let _cachedParsedReasoning='';
-  // !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _scheduleRender(parsed){
     // If caller provides a pre-computed parse result, cache it for _doRender.
     if(parsed){
@@ -6760,7 +6758,6 @@ function _scheduleRender(parsed){
     // performance.now() is monotonic so tab suspend/resume and NTP adjustments
     // cannot produce negative or enormous deltas.
     const sinceLastMs=performance.now()-_lastRenderMs;
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     const _doRender=()=>{
       _pendingRafHandle=null;
       _renderPending=false;
@@ -6958,7 +6955,6 @@ function _snapToTailIfPinned(snapshot){
     });
   }
 
-  // !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _wireSSE(source){
     // Capture the stream's session/load ownership before any event callback or
     // recovery await can outlive a same-session reload.
@@ -7266,7 +7262,6 @@ function _wireSSE(source){
     // the fixes below (_streamFinalized guard + cancelAnimationFrame in the
     // terminal handlers) address it without needing a reset here.
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('token',e=>{
       if(_terminalStateReached||_streamFinalized) return;
       const d=JSON.parse(e.data);
@@ -7291,7 +7286,6 @@ function _wireSSE(source){
       }
     });
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('interim_assistant',e=>{
       if(_terminalStateReached||_streamFinalized) return;
       const d=JSON.parse(e.data);
@@ -7376,7 +7370,6 @@ function _wireSSE(source){
       _scheduleRender();
     });
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('reasoning',e=>{
       if(_terminalStateReached||_streamFinalized) return;
       if(!_ownsActiveStreamOrBackground()) return;
@@ -7393,7 +7386,6 @@ function _wireSSE(source){
       }
     });
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('tool',e=>{
       if(_terminalStateReached||_streamFinalized) return;
       if(!S.session||S.session.session_id!==activeSid||S.activeStreamId!==streamId) return;
@@ -7432,7 +7424,6 @@ function _wireSSE(source){
       scrollIfPinned();
     });
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('tool_complete',e=>{
       if(_terminalStateReached||_streamFinalized) return;
       if(!S.session||S.session.session_id!==activeSid||S.activeStreamId!==streamId) return;
@@ -7512,7 +7503,6 @@ function _wireSSE(source){
       if(typeof scheduleTodosRefresh==='function') scheduleTodosRefresh();
     });
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('approval',e=>{
       const d=JSON.parse(e.data);
       _applyToAnchor('approval',d,e);
@@ -7523,7 +7513,6 @@ function _wireSSE(source){
       // reload) dedupes through the same per-id gate.
     });
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('clarify',e=>{
       const d=JSON.parse(e.data);
       _applyToAnchor('clarify',d,e);
@@ -7675,7 +7664,6 @@ function _wireSSE(source){
       }
     });
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('done',e=>{
       if(_streamFinalized) return;
       _stopProcessingPromptHeartbeat();
@@ -8105,7 +8093,6 @@ function _wireSSE(source){
       _finishDone();
     });
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('stream_end',async e=>{
       if(_streamFinalized){
         _closeSource(source);
@@ -8138,7 +8125,6 @@ function _wireSSE(source){
       _finalizeStreamEndFallback(source);
     });
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('pending_steer_leftover',e=>{
       // Terminal leftover: restore as editable pending input on completion,
       // cancellation, or error. Never auto-queue or auto-resend it.
@@ -8160,7 +8146,6 @@ function _wireSSE(source){
       }catch(_){}
     });
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('steer_delivered',e=>{
       // A steer was activated after the agent appended its standalone row.
       // Emit the visual boundary so it leaves the pending list and its response
@@ -8364,7 +8349,6 @@ function _wireSSE(source){
       }catch(_){}
     });
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('compressing',e=>{
       // Context auto-compression is starting. Surface the same calm running
       // compression card as manual /compress while the summarizer LLM call runs.
@@ -8395,7 +8379,6 @@ function _wireSSE(source){
       snapshotLiveTurn();
     });
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('compressed',e=>{
       // Context was auto-compressed during this turn. Keep the live timeline
       // honest by transitioning the running divider into a completed divider;
@@ -8451,7 +8434,6 @@ function _wireSSE(source){
       }catch(_){}
     });
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('apperror',e=>{
       if(_bailOutOfTerminalEventsFromStaleStream(source)) return;
       _clearStreamEndRecovery();
@@ -8622,7 +8604,6 @@ function _wireSSE(source){
       }catch(_){}
     });
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('error',async e=>{
       if(_bailOutOfTerminalEventsFromStaleStream(source) && !_streamFinalized){
         return;
@@ -8742,7 +8723,6 @@ function _wireSSE(source){
       _handleStreamError(source);
     });
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('cancel',e=>{
       if(_bailOutOfTerminalEventsFromStaleStream(source)) return;
       _clearStreamEndRecovery();
@@ -9473,7 +9453,6 @@ function transcript(){
 
 let _composerAutoResizeRaf=0;
 let _composerLastResizeValue='';
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function autoResize(){
   if(_composerAutoResizeRaf && typeof cancelAnimationFrame==='function'){
     cancelAnimationFrame(_composerAutoResizeRaf);
@@ -9573,11 +9552,9 @@ function autoResize(){
   // ResizeObserver is the safety net for growth paths that don't route here.
   if(el.offsetHeight>_prevComposerH && typeof _repinMessagesAfterComposerResize==='function') _repinMessagesAfterComposerResize();
 }
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function scheduleComposerAutoResize(){
   if(typeof requestAnimationFrame!=='function'){autoResize();return;}
   if(_composerAutoResizeRaf) return;
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
   _composerAutoResizeRaf=requestAnimationFrame(()=>{
     _composerAutoResizeRaf=0;
     autoResize();
@@ -10169,7 +10146,6 @@ function _approvalMessagesNearBottom(messages) {
   return messages.scrollHeight - messages.scrollTop - messages.clientHeight < 150;
 }
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _syncApprovalTranscriptSpace(card, opts) {
   opts = opts || {};
   const messages = $("messages");
@@ -10198,7 +10174,6 @@ function _syncApprovalTranscriptSpace(card, opts) {
   const collapsed = card.classList.contains("collapsed");
   messages.classList.add("approval-open");
   messages.classList.toggle("approval-collapsed", collapsed);
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
   const measure = () => {
     if (!card.classList.contains("visible")) return;
     const currentMessages = $("messages");
@@ -11319,7 +11294,6 @@ function _clarifyMessagesNearBottom(messages) {
   return messages.scrollHeight - messages.scrollTop - messages.clientHeight < 150;
 }
 
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _syncClarifyTranscriptSpace(card, opts) {
   opts = opts || {};
   const messages = $("messages");
@@ -11348,7 +11322,6 @@ function _syncClarifyTranscriptSpace(card, opts) {
   const collapsed = card.classList.contains("collapsed");
   messages.classList.add("clarify-open");
   messages.classList.toggle("clarify-collapsed", collapsed);
-// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
   const measure = () => {
     if (!card.classList.contains("visible")) return;
     const currentMessages = $("messages");
