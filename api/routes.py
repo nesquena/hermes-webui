@@ -15423,8 +15423,11 @@ def _request_path_prefix(handler) -> str:
 
     Honored only when the socket peer is loopback or an allowlisted proxy
     (``HERMES_WEBUI_TRUSTED_PROXY_CIDRS``), so a direct client cannot spoof the
-    value into the OIDC redirect_uri. Trailing slashes are stripped; malformed
-    values fall back to '' (root mount), keeping nginx root deployments intact.
+    value into the OIDC redirect_uri. Values that are not a plain ``/``-rooted
+    path of token-like segments (``//host``, ``..``, ``%2f``, whitespace, ...)
+    are rejected, because the prefix ends up in a ``Location`` header. Trailing
+    slashes are stripped; malformed values fall back to '' (root mount), keeping
+    nginx root deployments intact.
     """
     raw = str(handler.headers.get("X-Forwarded-Prefix") or "").split(",")[0].strip()
     if not raw or raw == "/":
@@ -15437,7 +15440,9 @@ def _request_path_prefix(handler) -> str:
     if not raw.startswith("/"):
         raw = "/" + raw
     raw = raw.rstrip("/")
-    if any(ord(ch) < 32 or ch.isspace() or ch in "\"'\\" for ch in raw):
+    if not re.fullmatch(r"(?:/[A-Za-z0-9._~-]+)+", raw):
+        return ""
+    if any(segment in (".", "..") for segment in raw.split("/")):
         return ""
     return raw
 

@@ -63,6 +63,11 @@ def _clean_proxy_env(monkeypatch):
         ("", ""),
         ("/has space", ""),
         ('/quo"te', ""),
+        ("//evil.example", ""),
+        ("/a//b", ""),
+        ("/a/../b", ""),
+        ("/a/.", ""),
+        ("/a%2f..%2fb", ""),
     ],
 )
 def test_request_path_prefix_normalizes_trusted_header(raw, expected):
@@ -151,6 +156,15 @@ def test_prefixed_login_redirect_keeps_mount_root():
         {"Host": "hermes.example", "X-Forwarded-Prefix": "/hermes"}
     )
     assert routes._prefixed_login_redirect(handler, "/") == "/hermes/"
+
+
+def test_prefixed_login_redirect_rejects_hostile_prefix():
+    import api.routes as routes
+
+    handler = RouteFakeHandler(
+        {"Host": "hermes.example", "X-Forwarded-Prefix": "//evil.example"}
+    )
+    assert routes._prefixed_login_redirect(handler, "/chat/abc") == "/chat/abc"
 
 
 def test_oidc_callback_redirect_keeps_subpath_prefix(monkeypatch):
