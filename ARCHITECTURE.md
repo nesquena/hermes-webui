@@ -187,6 +187,11 @@ WARNING: These env vars are process-global. Two concurrent chat requests will cl
 each other. This is safe only for single-user, single-concurrent-request use.
 See Architecture Phase B for the fix.
 
+The terminal settings are the exception. Each turn also binds its own TERMINAL_* values,
+TERMINAL_CWD included (_install_turn_terminal_scope() in api/streaming.py). The terminal tools
+and execute_code read those first, so overlapping chats keep their own backend, settings and
+folder. An Agent without per-context terminal policies still reads os.environ.
+
 ---
 
 ## 4. Server Architecture: Current State
@@ -1255,6 +1260,9 @@ Replace process-global env vars with thread-local or explicit parameter passing.
 
 Root cause: TERMINAL_CWD, HERMES_EXEC_ASK, HERMES_SESSION_KEY are set via os.environ
 in _run_agent_streaming(). Two concurrent sessions clobber each other.
+
+Done for the terminal settings: each turn binds its own through the Agent's per-context
+terminal policy (see "Per-request environment variables"). The other variables remain.
 
 Fix options (in order of preference):
 

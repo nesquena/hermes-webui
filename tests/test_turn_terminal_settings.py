@@ -286,6 +286,40 @@ def test_reading_the_servers_secret_source_leaves_it_to_the_agents_own_load(setu
     assert env_loader.get_secret_source_values(home) == {"TERMINAL_ENV": "docker"}
 
 
+def test_two_chats_at_once_both_get_the_servers_secret_source(setup, source, monkeypatch):
+    # Without a lock, the second finds nothing once the first has made the Agent forget its fetch.
+    from hermes_cli import env_loader
+
+    source("server", "TERMINAL_ENV=docker", over=True)
+    fetched, both_fetched, first_is_done = [], threading.Event(), threading.Event()
+    fetch = env_loader.hydrate_profile_secret_sources
+
+    def slow_fetch(home):
+        values = fetch(home)
+        fetched.append(threading.current_thread())
+        if len(fetched) == 1:
+            both_fetched.wait(0.5)
+        else:
+            both_fetched.set()
+            first_is_done.wait(5)
+        return values
+
+    monkeypatch.setattr(env_loader, "hydrate_profile_secret_sources", slow_fetch)
+    got = {}
+
+    def chat(name):
+        got[name] = setup.backend("server")
+        if threading.current_thread() is fetched[0]:
+            first_is_done.set()
+
+    threads = [threading.Thread(target=chat, args=(name,)) for name in ("a", "b")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert got == {"a": "docker", "b": "docker"}
+
+
 # References.
 
 
@@ -403,6 +437,17 @@ def test_a_reference_can_name_the_chats_own_folder(setup, monkeypatch, profile):
         "TERMINAL_DOCKER_IMAGE": "/chat/config", "TERMINAL_MODAL_IMAGE": "/chat/env", "TERMINAL_SSH_KEY": "/chat/admin",
         # As on master, a named profile's list takes values only from the profile or the administrator.
         "TERMINAL_DOCKER_VOLUMES": json.dumps(["/chat:/work" if profile == "server" else "${TERMINAL_CWD}:/work"]),
+    }
+    assert _pick(setup.chat(profile, {"TERMINAL_CWD": "/chat"}), expected) == expected
+
+
+@pytest.mark.parametrize("profile", ["server", "work"])
+def test_a_folder_the_env_file_sets_counts_from_its_line_on(setup, profile):
+    # As on master. A line above it names the chat's own folder.
+    setup.write(profile, config="terminal:\n  docker_image: ${TERMINAL_CWD}\n", dotenv=(
+        "TERMINAL_MODAL_IMAGE=${TERMINAL_CWD}/above\nTERMINAL_CWD=/set\nTERMINAL_SSH_KEY=${TERMINAL_CWD}/below\n"))
+    expected = {
+        "TERMINAL_MODAL_IMAGE": "/chat/above", "TERMINAL_SSH_KEY": "/set/below", "TERMINAL_DOCKER_IMAGE": "/set",
     }
     assert _pick(setup.chat(profile, {"TERMINAL_CWD": "/chat"}), expected) == expected
 

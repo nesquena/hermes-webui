@@ -17,7 +17,7 @@ import re
 import shutil
 import sys
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Optional
 
@@ -1519,6 +1519,7 @@ def _profile_config_terminal_env(home: Path, dotenv: dict[str, str]) -> dict[str
 
 _server_env: dict[str, str] | None = None
 _server_env_lock = threading.Lock()
+_server_sources_lock = threading.Lock()
 
 
 def _remember_server_env() -> dict[str, str]:
@@ -1550,20 +1551,22 @@ def _secret_source_values(home: Path, *, server: bool = False) -> tuple[dict[str
     """What the profile's configured secret sources supply: values that fill gaps, then those set over its ``.env``.
 
     The Agent fetches them once per profile. For the profile the server runs as, its own load also puts
-    them in ``os.environ``, but skips that once they count as fetched. So a fetch made here first is forgotten.
+    them in ``os.environ``, but skips that once they count as fetched. So a fetch made here first is forgotten,
+    under a lock: another chat must not look in between and find nothing.
     """
     from hermes_cli import env_loader
 
     # An older Agent has neither function: it can't say whether they are loaded, nor which ones win.
     ready = getattr(env_loader, 'secret_sources_ready', env_loader.get_secret_source_values)
     record = getattr(env_loader, 'get_secret_source_record', None)
-    fetch = not (server and ready(home))
-    if fetch:
-        env_loader.hydrate_profile_secret_sources(home)
-    values = env_loader.get_secret_source_values(home)
-    over = record(home)[1] if record else values
-    if server and fetch:
-        env_loader.reset_secret_source_cache(home)
+    with _server_sources_lock if server else nullcontext():
+        fetch = not (server and ready(home))
+        if fetch:
+            env_loader.hydrate_profile_secret_sources(home)
+        values = env_loader.get_secret_source_values(home)
+        over = record(home)[1] if record else values
+        if server and fetch:
+            env_loader.reset_secret_source_cache(home)
     return {k: v for k, v in values.items() if k not in over}, {k: v for k, v in values.items() if k in over}
 
 
@@ -1596,7 +1599,8 @@ def turn_terminal_env(home: Path, chat_env: dict[str, str] | None = None) -> dic
     lookup = {**server, **over, **(chat_env or {})}
 
     # A reference in the profile's files may name a line further down in its .env.
-    below = {k: v for k, v in _read_profile_dotenv(home).items() if '${' not in v}
+    # The chat's own folder is already set by then, so such a line doesn't replace it.
+    below = {k: v for k, v in _read_profile_dotenv(home).items() if '${' not in v and k not in (chat_env or {})}
     dotenv, _ = resolve_home_dotenv_layers(
         home, include_managed=False, lookup_env={**lookup, **below, 'HERMES_HOME': str(home)})
     fills, over = ({}, over) if is_server else _secret_source_values(home)
