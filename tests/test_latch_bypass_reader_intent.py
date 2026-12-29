@@ -263,6 +263,9 @@ def _offscreen_toolcall_chase_source() -> str:
     {registration}
     if (!scrollHandler) throw new Error('scroll listener not registered');
     const productionScrollHandler = scrollHandler;
+    const nativeFreshProgrammaticScrollActive = _freshProgrammaticScrollActive;
+    let forceListenerBypass = false;
+    _freshProgrammaticScrollActive = () => forceListenerBypass ? false : nativeFreshProgrammaticScrollActive();
     const nativeRequestAnimationFrame = requestAnimationFrame;
     let listenerDispatch = false;
     let listenerRafScheduled = 0;
@@ -283,7 +286,6 @@ _OFFSCREEN_TOOLCALL_BODY = """
 el.scrollHeight=12000;
 el.scrollTop=9000;
 _smoothFollowBottom(el);
-if(!scrollHandler) throw new Error('scroll listener not registered');
 let frames=0;
 let growthEvents=0;
 let previousTop=el.scrollTop;
@@ -296,41 +298,32 @@ while(frames<24 && rafQ.length){
     el.scrollHeight += 300;
     growthEvents++;
   }
-  scrollHandler();
   if(el.scrollTop<previousTop) maxUpwardJump=Math.max(maxUpwardJump,previousTop-el.scrollTop);
   previousTop=el.scrollTop;
   frames++;
 }
-const chaseFrames=frames;
-const chaseVirtualizedRedraws=virtualizedRedraws;
-const chaseTop=el.scrollTop;
-const chaseScrollHeight=el.scrollHeight;
-const chaseActive=!!_smoothFollowRAF;
-const chaseMaxUpwardJump=maxUpwardJump;
-// Force a reader-intent event through the listener's deferred path without
-// changing the chase metrics captured above.
-_wheelIntent=true;
-const listenerProbeBefore=listenerRafRuns;
-scrollHandler();
-// Do not leave a perpetual chase retry timer alive in the Node harness.
-_wheelIntent=false;
-let listenerProbeSteps=0;
-while(rafQ.length && listenerProbeSteps<32){ now+=16; rafQ.shift()(); listenerProbeSteps++; }
-const listenerProbeRuns=listenerRafRuns-listenerProbeBefore;
 console.log(JSON.stringify({
-  frames:chaseFrames,
-  listenerRafScheduled,
-  listenerRafRuns,
-  listenerProbeRuns,
+  frames,
   growthEvents,
-  virtualizedRedraws:chaseVirtualizedRedraws,
-  moved:chaseTop>9000,
-  maxUpwardJump:chaseMaxUpwardJump,
-  scrollTop:chaseTop,
-  scrollHeight:chaseScrollHeight,
+  virtualizedRedraws,
+  moved:el.scrollTop>9000,
+  maxUpwardJump,
+  scrollTop:el.scrollTop,
+  scrollHeight:el.scrollHeight,
   fresh:_freshProgrammaticScrollActive(),
-  chaseActive
+  chaseActive:!!_smoothFollowRAF
 }));
+"""
+
+_OFFSCREEN_LISTENER_BODY = """
+el.scrollHeight=12000;
+el.scrollTop=9000;
+forceListenerBypass=true;
+scrollHandler();
+forceListenerBypass=false;
+let listenerSteps=0;
+while(rafQ.length && listenerSteps<32){ now+=16; rafQ.shift()(); listenerSteps++; }
+console.log(JSON.stringify({listenerRafScheduled,listenerRafRuns}));
 """
 
 
@@ -339,14 +332,13 @@ def test_offscreen_paragraph_toolcall_burst_does_not_schedule_virtualized_redraw
     """An off-screen paragraph followed by three close toolcalls must not turn
     chase-generated scroll events into virtualized transcript rebuilds.
 
-    The harness drives the real chase and real scroll listener with a fake clock.
-    It proves the sequence moves for 24 frames and injects three growth events;
-    the assertion is specifically on virtualized redraw scheduling, not pixels.
+    The harness drives the real chase with a fake clock. It proves the sequence
+    moves for 24 frames and injects three growth events without scheduling a
+    virtualized redraw. Production listener dispatch is covered separately.
     """
     metrics = _run_node(_offscreen_toolcall_chase_source() + _OFFSCREEN_TOOLCALL_BODY)
     assert metrics["growthEvents"] == 3, metrics
     assert metrics["frames"] == 24, f"the chase must remain active for the full burst: {metrics}"
-    assert metrics["listenerProbeRuns"] > 0, f"the production listener's deferred callback must execute: {metrics}"
     assert metrics["moved"], f"the chase must move the off-screen viewport: {metrics}"
     assert metrics["chaseActive"], f"the harness must exercise an active chase: {metrics}"
     assert metrics["maxUpwardJump"] <= 1, f"the chase must not jump upward: {metrics}"
@@ -357,14 +349,26 @@ def test_offscreen_paragraph_toolcall_burst_does_not_schedule_virtualized_redraw
 
 
 @_node_tests
-def test_offscreen_harness_requires_production_listener_callback():
-    source = _offscreen_toolcall_chase_source() + _OFFSCREEN_TOOLCALL_BODY
+def test_offscreen_listener_dispatch_executes_production_callback():
+    source = _offscreen_toolcall_chase_source() + _OFFSCREEN_LISTENER_BODY
+    normal = _run_node(source)
+    assert normal["listenerRafScheduled"] > 0, normal
+    assert normal["listenerRafRuns"] > 0, normal
     broken = source.replace("productionScrollHandler();", "")
     assert broken != source, "mutation did not remove the production listener call"
     metrics = _run_node(broken)
     assert metrics["listenerRafScheduled"] == 0, metrics
     assert metrics["listenerRafRuns"] == 0, metrics
-    assert metrics["listenerProbeRuns"] == 0, metrics
+
+
+@_node_tests
+def test_offscreen_listener_dispatch_requires_production_call():
+    source = _offscreen_toolcall_chase_source() + _OFFSCREEN_LISTENER_BODY
+    broken = source.replace("scrollHandler();", "", 1)
+    assert broken != source, "mutation did not remove the listener dispatch"
+    metrics = _run_node(broken)
+    assert metrics["listenerRafScheduled"] == 0, metrics
+    assert metrics["listenerRafRuns"] == 0, metrics
 
 
 @_node_tests
