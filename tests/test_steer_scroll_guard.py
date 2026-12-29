@@ -183,3 +183,10 @@ def test_steer_delivery_delegates_without_repinning():
     assert result["moveOptions"]["chase"] is True, result
     assert result["moveOptions"]["asBottom"] is True, result
     assert result["moveOwner"] == {"sessionId": "sess", "loadGeneration": 1}, result
+
+
+def test_steer_recheck_forwards_fresh_owner_validator():
+    source = (ROOT / "static" / "messages.js").read_text(encoding="utf-8")
+    assert "ownerIsCurrent:_scrollOwnerIsCurrent" in source
+    assert "_scheduleBottomRecheck(_el,_scrollOwner,_scrollOwnerIsCurrent)" in source
+    assert "_scheduleBottomRecheck(_el);" not in source

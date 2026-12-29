@@ -10414,9 +10414,16 @@ let _bottomRecheckTimer=0;
 // intrinsic-size reserves), leaving the reader ABOVE the real tail. Re-check the
 // actual bottom once layout settles; if the real tail is still below us, resume
 // the chase to it so the fine scroll never stops short of the bottom.
-function _scheduleBottomRecheck(el){
+function _scheduleBottomRecheck(el, owner, validateOwner){
   if(_bottomRecheckTimer) clearTimeout(_bottomRecheckTimer);
   const recheckSid=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||'';
+  const recheckOwner=owner||null;
+  const ownerIsCurrent=()=>{
+    if(typeof validateOwner==='function')return validateOwner();
+    if(!recheckOwner)return true;
+    return typeof _scrollContentOwnerIsCurrent==='function'&&_scrollContentOwnerIsCurrent(recheckOwner);
+  };
+  if(!ownerIsCurrent())return;
   // Re-check every 400ms until the reader is genuinely at the bottom, up to
   // ~10 retries (4s). A single recheck at 400ms isn't enough: the virtualized
   // rows may not have laid out yet, so the recheck reads a collapsed scrollHeight,
@@ -10426,6 +10433,7 @@ function _scheduleBottomRecheck(el){
   let retries=0;
   const tick=()=>{
     _bottomRecheckTimer=0;
+    if(!ownerIsCurrent())return;
     // This callback belongs to the session and element that scheduled it.
     // A delayed recheck must not act after either ownership changes.
     const currentSid=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||'';
@@ -10453,7 +10461,7 @@ function _scheduleBottomRecheck(el){
       // followed by a lurch — the residual "stalls then catches up" symptom on a
       // re-armed chase. Only clamp upward velocity, which would fight the target.
       if(_smoothFollowVel<0) _smoothFollowVel=0;
-      _smoothFollowBottom(el, actualBottom);
+      _smoothFollowBottom(el, actualBottom, false, recheckOwner, validateOwner);
     }
     // If still not at the bottom and we haven't hit the retry cap, re-check.
     if(actualBottom-el.scrollTop>1 && retries<10){
@@ -10572,8 +10580,11 @@ const GLIDE_CREEP_VEL=15;
 // on the next convergence), worklog settle shrinks 575-951px, spike re-collapse
 // is hundreds-to-thousands of px.
 const GLIDE_FLOOR_RESET_PX=60;
-function _smoothFollowBottom(el, fixedTarget, stopOnConverge, owner){
-  const ownerIsCurrent=()=>!owner || (typeof _scrollContentOwnerIsCurrent==='function'&&_scrollContentOwnerIsCurrent(owner));
+function _smoothFollowBottom(el, fixedTarget, stopOnConverge, owner, validateOwner){
+  const ownerIsCurrent=()=>{
+    if(typeof validateOwner==='function')return validateOwner();
+    return !owner || (typeof _scrollContentOwnerIsCurrent==='function'&&_scrollContentOwnerIsCurrent(owner));
+  };
   if(!ownerIsCurrent())return;
   // A chase is already gliding toward the tail. Let it continue and pick up the
   // new tail on its next frame instead of cancel-and-restart — restarting resets
@@ -10639,7 +10650,7 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge, owner){
             return;
           }
           if(typeof window!=='undefined'&&window._autoScrollFollow===false) return;
-          _smoothFollowBottom(el, null, null, owner);
+          _smoothFollowBottom(el, null, null, owner, validateOwner);
         };
         setTimeout(retry,retryDelay);
       }
@@ -10917,7 +10928,7 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge, owner){
         // session id at the read site instead, so a different session still starts fresh.
         // Safety net: if the bottom still moved after we stopped, the recheck
         // resumes the chase to the actual bottom.
-        if(!stopOnConverge && typeof _scheduleBottomRecheck==='function') _scheduleBottomRecheck(el);
+        if(!stopOnConverge && typeof _scheduleBottomRecheck==='function') _scheduleBottomRecheck(el, owner, validateOwner);
         return;
       }
       // If the reader is stranded far above the real tail (collapsed scrollHeight
@@ -11317,9 +11328,9 @@ function _moveMessages(target, opts){
       if(opts.chase){
         // Streaming follow: chase the GROWING tail (the chase re-reads scrollHeight
         // each frame) with the bottom-oriented stop.
-        _smoothFollowBottom(el, null, false, owner);
+        _smoothFollowBottom(el, null, false, owner, ownerIsCurrent);
       } else {
-        _smoothFollowBottom(el, y, !opts.asBottom, owner);
+        _smoothFollowBottom(el, y, !opts.asBottom, owner, ownerIsCurrent);
       }
     }
   };

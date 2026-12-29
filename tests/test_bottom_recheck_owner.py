@@ -139,3 +139,61 @@ console.log(JSON.stringify({sessionCalls,domCalls,controlCalls}));
     assert out["sessionCalls"] == 0, f"recheck ran after session change: {out}"
     assert out["domCalls"] == 0, f"recheck ran after DOM owner replacement: {out}"
     assert out["controlCalls"] == 1, f"current-owner recheck did not run: {out}"
+
+
+@_node_tests
+def test_bottom_recheck_rechecks_full_owner_and_forwards_validator():
+    recheck_src = function_body(UI_JS, "_scheduleBottomRecheck")
+    script = r"""
+    let nextTimer=0;
+    const timers=new Map();
+    global.setTimeout=(cb,ms)=>{const id=++nextTimer;timers.set(id,{cb,ms});return id;};
+    global.clearTimeout=(id)=>{timers.delete(id);};
+    global.window={_autoScrollFollow:true};
+    let _bottomRecheckTimer=0;
+    let _messageUserUnpinned=false,_scrollPinned=true,_smoothFollowRAF=0;
+    let _smoothFollowVel=0,_smoothFollowAccel=0;
+    let calls=[];
+    function _smoothFollowBottom(el,fixedTarget,stopOnConverge,owner,validateOwner){
+      calls.push({owner,validateOwner});
+    }
+    function _scrollContentOwnerIsCurrent(owner){return true;}
+    const S={session:{session_id:'chat-a'},messages:[{id:1}]};
+    let _loadSessionGeneration=1,_messagesGeneration=1;
+    let currentStreamId='st1';
+    let currentEl=null;
+    global.document={getElementById:(id)=>id==='messages'?currentEl:null};
+    const el={scrollHeight:300,clientHeight:100,scrollTop:0};
+    __RECHECK_SRC__
+    function drainTimers(){
+      const pending=[...timers.values()];
+      timers.clear();
+      pending.forEach((timer)=>timer.cb());
+    }
+    function scenario(invalidate){
+      timers.clear(); _bottomRecheckTimer=0; calls=[];
+      currentStreamId='st1'; _loadSessionGeneration=1; _messagesGeneration=1;
+      S.messages=[{id:1}]; currentEl=el;
+      const owner={sessionId:'chat-a',loadGeneration:1,streamId:'st1',
+        messagesGeneration:1,messages:S.messages,messagesLength:1,lastMessage:S.messages[0]};
+      const validateOwner=()=>currentStreamId===owner.streamId &&
+        _loadSessionGeneration===owner.loadGeneration &&
+        _messagesGeneration===owner.messagesGeneration && S.messages===owner.messages;
+      _scheduleBottomRecheck(el,owner,validateOwner);
+      if(invalidate==='stream') currentStreamId='other';
+      if(invalidate==='load') _loadSessionGeneration=2;
+      if(invalidate==='transcript'){S.messages=[{id:2}];_messagesGeneration=2;}
+      drainTimers();
+      return {calls:calls.length,forwarded:!!(calls[0]&&calls[0].validateOwner===validateOwner)};
+    }
+    const staleStream=scenario('stream'),staleLoad=scenario('load');
+    const staleTranscript=scenario('transcript'),control=scenario('none');
+    console.log(JSON.stringify({staleStream,staleLoad,staleTranscript,control}));
+    """.replace("__RECHECK_SRC__", recheck_src)
+    result = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    for stale in ("staleStream", "staleLoad", "staleTranscript"):
+        assert out[stale]["calls"] == 0, f"stale {stale} recheck restarted a chase: {out}"
+    assert out["control"]["calls"] == 1, f"current-owner recheck did not run: {out}"
+    assert out["control"]["forwarded"] is True, "the chase did not receive the full owner validator"

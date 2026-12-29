@@ -325,6 +325,7 @@ def test_smooth_follow_chase_rejects_stale_owner():
     let _programmaticScroll=false; let _programmaticScrollSetAt=0;
     let _readerScrollDir=0; let _readerScrollDirMs=-Infinity;
     const S={session:{session_id:'a'},activeStreamId:'stream',busy:true};
+    let currentStreamId='stream';
     let _loadSessionGeneration=1;
     function _scrollContentOwnerIsCurrent(owner){
       return !!(owner && S.session && S.session.session_id===owner.sessionId &&
@@ -339,10 +340,11 @@ def test_smooth_follow_chase_rejects_stale_owner():
     const el={scrollHeight:1000,clientHeight:300,scrollTop:0,querySelector:(s)=>(s==='.messages-inner'?_msgInner:null)};
     global.document={createElement:()=>({className:'',style:{},setAttribute(){},parentNode:null}),getElementById:()=>null};
     """ + consts + "\n" + fn_src + r"""
-    const owner={sessionId:'a',loadGeneration:1};
-    _smoothFollowBottom(el,null,false,owner);
+    const owner={sessionId:'a',loadGeneration:1,streamId:'stream'};
+    const ownerIsCurrent=()=>currentStreamId===owner.streamId && _scrollContentOwnerIsCurrent(owner);
+    _smoothFollowBottom(el,null,false,owner,ownerIsCurrent);
     const initialTop=el.scrollTop;
-    _loadSessionGeneration=2;
+    currentStreamId='other';
     el.scrollHeight=2000;
     const cb=pending.shift();
     if(cb)cb();
@@ -351,5 +353,5 @@ def test_smooth_follow_chase_rejects_stale_owner():
     result = _run_node(src)
     assert result["afterRetry"] == result["initialTop"], "a stale chase frame must not write"
     move = function_body(UI_JS, "_moveMessages")
-    assert "_smoothFollowBottom(el, null, false, owner)" in move
-    assert "_smoothFollowBottom(el, y, !opts.asBottom, owner)" in move
+    assert "_smoothFollowBottom(el, null, false, owner, ownerIsCurrent)" in move
+    assert "_smoothFollowBottom(el, y, !opts.asBottom, owner, ownerIsCurrent)" in move

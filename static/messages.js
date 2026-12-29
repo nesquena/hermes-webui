@@ -8333,16 +8333,20 @@ function _wireSSE(source){
             try{
               const _el=document.getElementById('messages');
               const _streaming=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy));
-              const _ownsPane=typeof S!=='undefined'&&S&&S.session&&S.session.session_id===activeSid&&S.activeStreamId===streamId;
-              const _sourceOpen=!source||typeof source.readyState!=='number'||source.readyState===1;
-              if(!_el||!_streaming||!_ownsPane||!_sourceOpen||!_canFollowMessageTail()||!_scrollContentOwnerIsCurrent(_scrollOwner)) return;
+              const _scrollOwnerIsCurrent=()=>{
+                const ownsPane=typeof S!=='undefined'&&S&&S.session&&
+                  S.session.session_id===activeSid&&activeSid===_scrollOwner.sessionId&&S.activeStreamId===streamId;
+                const sourceOpen=!source||typeof source.readyState!=='number'||source.readyState===1;
+                return ownsPane&&sourceOpen&&_scrollContentOwnerIsCurrent(_scrollOwner);
+              };
+              if(!_el||!_streaming||!_canFollowMessageTail()||!_scrollOwnerIsCurrent()) return;
               if(_el.scrollHeight-_el.scrollTop-_el.clientHeight>250) return;
               // Cancel any converged-but-short chase + re-pin + glide to the real
               // bottom; _smoothFollowRAF becomes 0 so the recheck is allowed to glide.
               if(typeof _moveMessages==='function'){
-                _moveMessages(_el.scrollHeight-_el.clientHeight,{asBottom:true,chase:true,pin:false,owner:_scrollOwner});
+                _moveMessages(_el.scrollHeight-_el.clientHeight,{asBottom:true,chase:true,pin:false,owner:_scrollOwner,ownerIsCurrent:_scrollOwnerIsCurrent});
               }
-              if(typeof _scheduleBottomRecheck==='function') _scheduleBottomRecheck(_el);
+              if(typeof _scheduleBottomRecheck==='function') _scheduleBottomRecheck(_el,_scrollOwner,_scrollOwnerIsCurrent);
             }catch(_){}
           }));
         }
