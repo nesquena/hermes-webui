@@ -313,11 +313,16 @@ agent:
 
 A per-model override **always wins over the global `agent.reasoning_effort`**
 for that model. The override key is matched tolerantly against the model id
-that is actually used, so any of these spellings works for the same model:
+that is actually used, so these spellings work for the same model:
 
 - the bare id (`gpt-5.4-mini`) and its lowercase form (`gpt-5.4-mini` is
   matched case-insensitively),
-- the WebUI route-hint form (`@openrouter:gpt-5.4-mini`),
+- the provider-scoped form (`openrouter:gpt-5.4-mini`), matched when the
+  request names the model bare and the provider separately,
+- the WebUI route-hint form (`@openrouter:gpt-5.4-mini`), matched when the
+  request/pick itself carries that hint — a bare `gpt-5.4-mini` request does
+  **not** synthesise an `@` hint, so an `@…` key is not picked up for it even
+  when the provider is `openrouter` (use the bare or `openrouter:` key there),
 - slash-qualified ids (`openai/gpt-5.4-mini`, and the aggregator form
   `openrouter/openai/gpt-5.4-mini` for a model reached through an
   aggregator),

@@ -8159,30 +8159,11 @@ def set_reasoning_effort(
 
     Raises ``ValueError`` on any other unrecognised level so callers can 400.
     """
-    raw = str(effort or "").strip().lower()
-    if raw and raw != "none" and raw not in VALID_REASONING_EFFORTS:
-        raise ValueError(
-            f"Unknown reasoning effort '{effort}'. "
-            f"Valid: none, {', '.join(VALID_REASONING_EFFORTS)}."
-        )
-    model = str(model_id or "").strip()
-    config_path = _active_isolated_config_path()
-    if config_path is None:
-        raise ValueError("The active profile no longer exists.")
-    with _cfg_lock:
-        # RAW load (#8032 write rule): a config write transaction must read
-        # config.yaml UNEXPANDED and save that raw document. Loading the
-        # env-expanded view and saving it back would write the RESOLVED
-        # secret in place of the file's ``${VAR}`` reference (#7170,
-        # droopanu 2026-11-06).
-        config_data = _load_yaml_config_file_raw(config_path)
-        agent_cfg = config_data.get("agent")
-        if not isinstance(agent_cfg, dict):
-            agent_cfg = {}
-        _apply_reasoning_effort(agent_cfg, raw, model, provider_id)
-        config_data["agent"] = agent_cfg
-        _save_yaml_config_file(config_path, config_data)
-    reload_config()
+    raw = normalize_reasoning_effort(effort)
+    # Validation and the config.yaml transaction live in the shared helpers
+    # (normalize_reasoning_effort / write_reasoning_effort), so the profile
+    # default path and the session path cannot drift apart (#7170 review).
+    write_reasoning_effort(raw, None, model_id, provider_id)
     return get_reasoning_status(
         model_id=model_id,
         provider_id=provider_id,
