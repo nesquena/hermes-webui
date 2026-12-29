@@ -393,20 +393,31 @@ def test_smooth_follow_chase_rejects_stale_owner():
     function _recentMessageKeyScrollIntent(){return false;}
     const _msgInner={appendChild(c){c.parentNode=_msgInner;}};
     const el={scrollHeight:1000,clientHeight:300,scrollTop:0,querySelector:(s)=>(s==='.messages-inner'?_msgInner:null)};
-    global.document={createElement:()=>({className:'',style:{},setAttribute(){},parentNode:null}),getElementById:()=>null};
+    global.document={createElement:()=>({className:'',style:{},setAttribute(){},parentNode:null}),getElementById:(id)=>id==='messages'?el:null};
     """ + consts + "\n" + fn_src + r"""
     const owner={sessionId:'a',loadGeneration:1,streamId:'stream'};
     const ownerIsCurrent=()=>currentStreamId===owner.streamId && _scrollContentOwnerIsCurrent(owner);
     _smoothFollowBottom(el,null,false,owner,ownerIsCurrent);
     const initialTop=el.scrollTop;
+    const scheduled=pending.length;
     currentStreamId='other';
     el.scrollHeight=2000;
     const cb=pending.shift();
+    const hadCallback=typeof cb==='function';
     if(cb)cb();
-    console.log(JSON.stringify({initialTop,afterRetry:el.scrollTop,pending:pending.length,raf:_smoothFollowRAF}));
+    console.log(JSON.stringify({initialTop,afterRetry:el.scrollTop,scheduled,hadCallback,pending:pending.length,raf:_smoothFollowRAF}));
     """
     result = _run_node(src)
+    assert result["scheduled"] > 0, "the stale-frame test must queue a real deferred chase: " + str(result)
+    assert result["hadCallback"] is True, "the stale-frame test must execute a real callback: " + str(result)
     assert result["afterRetry"] == result["initialTop"], "a stale chase frame must not write"
+    unchecked_src = src.replace(
+        "const ownerIsCurrent=()=>currentStreamId===owner.streamId && _scrollContentOwnerIsCurrent(owner);",
+        "const ownerIsCurrent=()=>true;",
+    )
+    assert unchecked_src != src, "mutation did not remove the stale-owner check"
+    unchecked = _run_node(unchecked_src)
+    assert unchecked["afterRetry"] != unchecked["initialTop"], "the stale-frame check must be capable of rejecting a write"
     move = function_body(UI_JS, "_moveMessages")
     assert "_smoothFollowBottom(el, null, false, owner, ownerIsCurrent)" in move
     assert "_smoothFollowBottom(el, y, !opts.asBottom, owner, ownerIsCurrent)" in move
