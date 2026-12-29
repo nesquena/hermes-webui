@@ -11399,6 +11399,9 @@ function appendScrollContent(target, node, opts){
   const canFollow=()=>{
     const el=document.getElementById('messages');
     if(!el||opts.follow===false) return null;
+    // Auto-follow off suppresses automatic tail movement, not the append itself.
+    // Without this guard _moveMessages would hard-snap a still-pinned reader.
+    if(typeof window!=='undefined'&&window._autoScrollFollow===false) return null;
     if(typeof _scrollPinned==='undefined'||!_scrollPinned) return null;
     if(typeof _messageUserUnpinned!=='undefined'&&_messageUserUnpinned) return null;
     const recentIntent=(typeof _recentNonMessageScrollIntent==='function'&&_recentNonMessageScrollIntent())||

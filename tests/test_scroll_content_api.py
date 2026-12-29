@@ -73,6 +73,61 @@ def test_append_scroll_content_delegates_follow_to_glide_and_preserves_unpinned(
 
 
 @_node_tests
+def test_append_scroll_content_honors_auto_follow_off_without_repinning():
+    api = function_body(UI_JS, "appendScrollContent")
+    move = function_body(UI_JS, "_moveMessages")
+    src = r"""
+    let writes=0, chases=0;
+    const scroller={scrollHeight:1000,clientHeight:100,_top:800,
+      get scrollTop(){return this._top;},
+      set scrollTop(value){this._top=value;writes++;}};
+    const target={isConnected:true,children:[],appendChild(node){this.children.push(node);scroller.scrollHeight+=100;}};
+    const document={getElementById(id){return id==='messages'?scroller:null;}};
+    const window={_autoScrollFollow:false};
+    const S={session:{session_id:'sess'}};
+    let _loadSessionGeneration=1;
+    function _scrollContentOwnerIsCurrent(owner){
+      return !!(owner && S.session && S.session.session_id===owner.sessionId &&
+        _loadSessionGeneration===owner.loadGeneration);
+    }
+    const owner={sessionId:'sess',loadGeneration:1};
+    let _scrollPinned=true, _messageUserUnpinned=false;
+    let _lastScrollTop=800, _lastMessageClientHeight=100, _nearBottomCount=0;
+    let _programmaticScroll=false, _programmaticScrollSetAt=0;
+    let _smoothFollowRAF=0, _smoothFollowVel=0, _smoothFollowAccel=0;
+    let _lastMessageWheelIntentMs=-Infinity, _lastMessageScrollIntentMs=-Infinity;
+    let _lastMessageKeyScrollIntentMs=-Infinity, _lastMessageTouchScrollIntentMs=-Infinity;
+    let _messageTouchScrollActive=false, _scrollbarDragActive=false;
+    const performance={now(){return 1000;}};
+    const raf=[];
+    function requestAnimationFrame(cb){raf.push(cb);return raf.length;}
+    function cancelAnimationFrame(id){}
+    function _deferClearProgrammaticScroll(){}
+    function _recentNonMessageScrollIntent(){return false;}
+    function _recentMessageScrollIntent(){return false;}
+    function _recentMessageTouchScrollIntent(){return false;}
+    function _recentMessageWheelIntent(){return false;}
+    function _recentMessageKeyScrollIntent(){return false;}
+    function _smoothFollowBottom(){chases++;}
+    """ + move + "\n" + api + r"""
+    appendScrollContent(target,{id:'off'},{follow:true,owner});
+    const off={top:scroller.scrollTop,writes,chases,children:target.children.length,pending:raf.length};
+    window._autoScrollFollow=true;
+    appendScrollContent(target,{id:'on'},{follow:true,owner});
+    const on={top:scroller.scrollTop,writes,chases,children:target.children.length,pending:raf.length};
+    console.log(JSON.stringify({off,on}));
+    """
+    result = _run_node(src)
+    assert result["off"]["children"] == 1, "Auto-follow off must still append the recovery content"
+    assert result["off"]["top"] == 800, result
+    assert result["off"]["writes"] == 0, "Auto-follow off must not hard-snap the pinned reader"
+    assert result["off"]["chases"] == 0, result
+    assert result["off"]["pending"] == 0, "Auto-follow off must not schedule a follow retry"
+    assert result["on"]["children"] == 2, "the positive control must also append"
+    assert result["on"]["chases"] >= 1, "Auto-follow on must retain the Glide follow path"
+
+
+@_node_tests
 def test_steer_recovery_appends_through_scroll_content_api():
     commands = (REPO / "static" / "commands.js").read_text(encoding="utf-8")
     recovery = function_body(commands, "_showSteerRecovery")
