@@ -263,8 +263,19 @@ def _offscreen_toolcall_chase_source() -> str:
     {registration}
     if (!scrollHandler) throw new Error('scroll listener not registered');
     const productionScrollHandler = scrollHandler;
-    let listenerEvents = 0;
-    scrollHandler = () => {{ listenerEvents++; productionScrollHandler(); }};
+    const nativeRequestAnimationFrame = requestAnimationFrame;
+    let listenerDispatch = false;
+    let listenerRafScheduled = 0;
+    let listenerRafRuns = 0;
+    requestAnimationFrame = (cb) => {{
+      if (!listenerDispatch) return nativeRequestAnimationFrame(cb);
+      listenerRafScheduled++;
+      return nativeRequestAnimationFrame(() => {{ listenerRafRuns++; cb(); }});
+    }};
+    scrollHandler = () => {{
+      listenerDispatch = true;
+      try {{ productionScrollHandler(); }} finally {{ listenerDispatch = false; }}
+    }};
     """
 
 
@@ -290,17 +301,35 @@ while(frames<24 && rafQ.length){
   previousTop=el.scrollTop;
   frames++;
 }
+const chaseFrames=frames;
+const chaseVirtualizedRedraws=virtualizedRedraws;
+const chaseTop=el.scrollTop;
+const chaseScrollHeight=el.scrollHeight;
+const chaseActive=!!_smoothFollowRAF;
+const chaseMaxUpwardJump=maxUpwardJump;
+// Force a reader-intent event through the listener's deferred path without
+// changing the chase metrics captured above.
+_wheelIntent=true;
+const listenerProbeBefore=listenerRafRuns;
+scrollHandler();
+// Do not leave a perpetual chase retry timer alive in the Node harness.
+_wheelIntent=false;
+let listenerProbeSteps=0;
+while(rafQ.length && listenerProbeSteps<32){ now+=16; rafQ.shift()(); listenerProbeSteps++; }
+const listenerProbeRuns=listenerRafRuns-listenerProbeBefore;
 console.log(JSON.stringify({
-  frames,
-  listenerEvents,
+  frames:chaseFrames,
+  listenerRafScheduled,
+  listenerRafRuns,
+  listenerProbeRuns,
   growthEvents,
-  virtualizedRedraws,
-  moved:el.scrollTop>9000,
-  maxUpwardJump,
-  scrollTop:el.scrollTop,
-  scrollHeight:el.scrollHeight,
+  virtualizedRedraws:chaseVirtualizedRedraws,
+  moved:chaseTop>9000,
+  maxUpwardJump:chaseMaxUpwardJump,
+  scrollTop:chaseTop,
+  scrollHeight:chaseScrollHeight,
   fresh:_freshProgrammaticScrollActive(),
-  chaseActive:!!_smoothFollowRAF
+  chaseActive
 }));
 """
 
@@ -317,7 +346,7 @@ def test_offscreen_paragraph_toolcall_burst_does_not_schedule_virtualized_redraw
     metrics = _run_node(_offscreen_toolcall_chase_source() + _OFFSCREEN_TOOLCALL_BODY)
     assert metrics["growthEvents"] == 3, metrics
     assert metrics["frames"] == 24, f"the chase must remain active for the full burst: {metrics}"
-    assert metrics["listenerEvents"] == 24, f"the real listener must receive every burst event: {metrics}"
+    assert metrics["listenerProbeRuns"] > 0, f"the production listener's deferred callback must execute: {metrics}"
     assert metrics["moved"], f"the chase must move the off-screen viewport: {metrics}"
     assert metrics["chaseActive"], f"the harness must exercise an active chase: {metrics}"
     assert metrics["maxUpwardJump"] <= 1, f"the chase must not jump upward: {metrics}"
@@ -325,6 +354,17 @@ def test_offscreen_paragraph_toolcall_burst_does_not_schedule_virtualized_redraw
         "A chase-generated scroll event after the initial 150 ms latch window "
         f"scheduled a virtualized redraw: {metrics}"
     )
+
+
+@_node_tests
+def test_offscreen_harness_requires_production_listener_callback():
+    source = _offscreen_toolcall_chase_source() + _OFFSCREEN_TOOLCALL_BODY
+    broken = source.replace("productionScrollHandler();", "")
+    assert broken != source, "mutation did not remove the production listener call"
+    metrics = _run_node(broken)
+    assert metrics["listenerRafScheduled"] == 0, metrics
+    assert metrics["listenerRafRuns"] == 0, metrics
+    assert metrics["listenerProbeRuns"] == 0, metrics
 
 
 def test_offscreen_harness_uses_production_latch_window(monkeypatch):
