@@ -1606,6 +1606,29 @@ function _setComposerAfterCliOnlyExplainer(value,owner){
   }
 }
 
+// #7435/#9501: one Idempotency-Key per chat/start intent. api() retries a POST
+// after a network error with the same opts, so every attempt of one Send carries
+// the same key and the server replays the admitted turn instead of starting a
+// second one. randomUUID needs a secure context; plain-HTTP LAN origins still
+// have getRandomValues.
+function _newChatStartIdempotencyKey(){
+  const c=(typeof crypto!=='undefined'&&crypto)?crypto:null;
+  try{ if(c&&typeof c.randomUUID==='function') return 'webui-'+c.randomUUID(); }catch(_){ }
+  let hex='';
+  try{
+    if(c&&typeof c.getRandomValues==='function'){
+      for(const b of c.getRandomValues(new Uint8Array(16))) hex+=b.toString(16).padStart(2,'0');
+    }
+  }catch(_){ hex=''; }
+  if(!hex) for(let i=0;i<4;i++) hex+=Math.floor(Math.random()*0x100000000).toString(16).padStart(8,'0');
+  return 'webui-'+Date.now().toString(36)+'-'+hex;
+}
+
+function _chatStartRequestHeaders(key){
+  // api() drops its default headers when opts.headers is set, so keep the JSON type.
+  return {'Content-Type':'application/json','Idempotency-Key':key};
+}
+
 async function send(){
   if(S.session&&S.session.chat_read_only_reason){
     return;
@@ -2291,6 +2314,10 @@ async function send(){
     const _pendingPickMatch=_pendingPick
       && _pendingPick.model===_modelState.model
       && String(_pendingPick.model_provider||'')===String(_modelState.model_provider||'');
+    // #7435: one Idempotency-Key per Send. Guarded like the other helpers send() calls,
+    // so harnesses that cut send() alone still run.
+    const _chatStartHeaders=(typeof _chatStartRequestHeaders==='function'&&typeof _newChatStartIdempotencyKey==='function')
+      ?_chatStartRequestHeaders(_newChatStartIdempotencyKey()):null;
     // ── Persisted cross-provider pick (#3737 follow-up) ──
     // The onchange marker is consumed after the first send, so subsequent sends
     // lose explicit_model_pick and the server "repairs" the model back to the
@@ -2335,7 +2362,7 @@ async function send(){
       // server can tell "genuine turn" from "pre-upgrade tab that must still
       // get marker admission".
       goal_continuation_id:_goalContinuationId||''
-    })});
+    }),...(_chatStartHeaders?{headers:_chatStartHeaders,inFlightRetryMs:120000}:{})});
     _pendingMoaConfig=null;
     postStartData = startData;
   }catch(e){
@@ -2563,9 +2590,11 @@ async function startRegeneration(sessionId, regenerationRevision){
   if(typeof ensureLiveWorklogShell==='function')ensureLiveWorklogShell();
   else if(typeof appendThinking==='function')appendThinking('',{pending:true});
   try{
+    const _chatStartHeaders=(typeof _chatStartRequestHeaders==='function'&&typeof _newChatStartIdempotencyKey==='function')
+      ?_chatStartRequestHeaders(_newChatStartIdempotencyKey()):null;
     const response=await api('/api/chat/start',{method:'POST',body:JSON.stringify({
       session_id:sid,regenerate:true,regeneration_revision:regenerationRevision
-    })});
+    }),...(_chatStartHeaders?{headers:_chatStartHeaders,inFlightRetryMs:120000}:{})});
     if(!S.session||S.session.session_id!==sid)return;
     const streamId=response&&response.stream_id;
     if(!streamId)throw new Error('Regeneration did not start a stream.');
@@ -3369,9 +3398,22 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   let _anchorReasoningFlushed=false;
   let _anchorLocalSeq=0;
   if(_anchorRegistryMap&&_anchorRegistry) _anchorRegistryMap.set(streamId,_anchorRegistry);
+  // Owner token (#9622): a reattach to the same stream reuses this registry
+  // object, so each attach records its own token here and only the newest
+  // attach may delete the entry, from its explicit cleanups and from its
+  // backstop chain below. An older closure's pending cleanup (e.g. the 120 s
+  // give-up cleanup after failed reconnect probes) then cannot drop the
+  // registry from under a reattached stream that is still running. Declared
+  // before anything can schedule a cleanup.
+  const _anchorBackstopOwners=(typeof window!=='undefined'&&typeof WeakMap!=='undefined')
+    ? (window._liveAnchorBackstopOwners=window._liveAnchorBackstopOwners||new WeakMap())
+    : null;
+  const _anchorBackstopToken={};
+  if(_anchorBackstopOwners&&_anchorRegistry) _anchorBackstopOwners.set(_anchorRegistry,_anchorBackstopToken);
   function _scheduleAnchorRegistryCleanup(delayMs=600000){
     if(!_anchorRegistryMap||!_anchorRegistry) return;
     setTimeout(()=>{
+      if(_anchorBackstopOwners&&_anchorBackstopOwners.get(_anchorRegistry)!==_anchorBackstopToken) return;
       if(_anchorRegistryMap.get(streamId)===_anchorRegistry) _anchorRegistryMap.delete(streamId);
     },delayMs);
   }
@@ -3380,7 +3422,40 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   // (incl. external ones like sidebar cancelSessionStream() that bypass the
   // in-closure SSE handlers). Explicit terminal-path calls above just expire it
   // sooner; this guarantees window._liveAnchorRegistries can't grow unbounded.
-  _scheduleAnchorRegistryCleanup(600000);
+  // Liveness fence (#9622): a turn can legitimately run past the backstop
+  // delay, and deleting a live stream's registry stops new tool rows from
+  // projecting. So each tick re-arms while this stream is still live (the
+  // active stream, or still owning INFLIGHT[activeSid]) and deletes once it
+  // is terminal, externally cancelled or no longer owned. _streamFinalized is
+  // deliberately not an end signal here: closeLiveStream()'s dispose() sets it
+  // on a closure that is merely detached (session switch, or a reattach that
+  // reuses this registry) while the stream keeps running. The terminal paths
+  // that set only _streamFinalized (settled restore, stream error) also clear
+  // S.activeStreamId/INFLIGHT, so the ownership checks below let go there. The
+  // identity check ends this closure's chain as soon as the entry has been
+  // deleted (e.g. by an explicit terminal cleanup) or replaced by another
+  // registry object. A reattach reuses the registry, so only the newest
+  // attach's chain stays armed (owner token above): a superseded closure stops
+  // at its next tick, so its chain outlives the reattach by at most one
+  // backstop delay. A detached closure that still owns the token (session
+  // switch with no reattach) keeps re-arming for as long as its stream stays
+  // live, so it is not bounded by the old one-shot backstop.
+  function _anchorStreamStillLive(){
+    if(_terminalStateReached) return false;
+    if(typeof S!=='undefined'&&S&&S.activeStreamId===streamId) return true;
+    const inflight=(typeof INFLIGHT!=='undefined'&&INFLIGHT)?INFLIGHT[activeSid]:null;
+    return !!(inflight&&String(inflight.streamId||'')===String(streamId));
+  }
+  function _scheduleAnchorRegistryBackstop(delayMs){
+    if(!_anchorRegistryMap||!_anchorRegistry) return;
+    setTimeout(()=>{
+      if(_anchorRegistryMap.get(streamId)!==_anchorRegistry) return;
+      if(_anchorBackstopOwners&&_anchorBackstopOwners.get(_anchorRegistry)!==_anchorBackstopToken) return;
+      if(_anchorStreamStillLive()){ _scheduleAnchorRegistryBackstop(delayMs); return; }
+      _anchorRegistryMap.delete(streamId);
+    },delayMs);
+  }
+  _scheduleAnchorRegistryBackstop(600000);
   // Applying an event and painting it are separate outcomes. Reasoning uses the
   // optional holder to decide whether a temporary visible fallback is needed.
   function _applyToAnchor(sourceEventType, rawEventData, sseEvent, renderOutcome, options={}){
