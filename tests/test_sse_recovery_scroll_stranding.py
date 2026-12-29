@@ -21,9 +21,10 @@ Two distinct "jump back" classes, both verified live this session:
    viewport), so it yanked a following reader up to a stale historical position on
    a process restart / SSE drop / cancel. Fix: capture follow-intent
    (_isMessagePaneNearBottom) BEFORE mutating S.messages, and after the recovery
-   render, scrollToBottom() if the reader was following — so they see the
-   interruption/cancellation notice in place instead of being thrown back into the
-   transcript. Readers who had scrolled up to read history are left where they were.
+   render, re-follow through owner-aware movement if the reader was following — so
+   they see the interruption/cancellation notice in place instead of being thrown
+   back into the transcript. Readers who had scrolled up to read history are left
+   where they were.
 
 These are structural source-locks (the behavioral A/B was verified live via
 Playwright: OLD stranded the reader 470-580px from bottom, FIX landed at 1px).
@@ -95,12 +96,22 @@ def test_sse_recovery_paths_capture_follow_intent_and_refollow():
         assert _compact("_messageUserUnpinned") in c, (
             "follow-intent must fall back to _messageUserUnpinned when the helper is absent"
         )
-    # Each guard must drive a scrollToBottom re-follow.
+    # Each guard must drive a recovery movement. The disconnect path uses the
+    # full owner-aware Glide API; the other recovery paths retain their existing
+    # scrollToBottom re-follow contract.
     for guard in ("_wasFollowingAtDisconnect", "_wasFollowingAtCancel",
                   "_wasFollowingAtCancelFb", "_wasFollowingAtReconnectDead"):
-        assert _compact(f"if({guard} && typeof scrollToBottom==='function') scrollToBottom()") in c, (
-            f"guard '{guard}' must re-follow via scrollToBottom() when the reader was following"
-        )
+        if guard == "_wasFollowingAtDisconnect":
+            assert _compact("if(_wasFollowingAtDisconnect && typeof _moveMessages==='function'){") in c, (
+                "disconnect guard must use owner-aware Glide movement"
+            )
+            assert _compact("_moveMessages(el.scrollHeight-el.clientHeight,{asBottom:true,owner:recoveryOwner})") in c, (
+                "disconnect movement must carry the full recovery owner"
+            )
+        else:
+            assert _compact(f"if({guard} && typeof scrollToBottom==='function') scrollToBottom()") in c, (
+                f"guard '{guard}' must re-follow via scrollToBottom() when the reader was following"
+            )
 
 
 def test_follow_intent_captured_before_mutation():
@@ -130,15 +141,14 @@ def test_sticky_follow_invariant_unpinned_within_1200_is_not_refollowed():
     """Behavioral: the sticky-aware guard re-follows a genuine follower but spares
     a reader who manually scrolled up (unpinned) even while still within 1200px.
 
-    Extracts the real _wasFollowingAtDisconnect expression from messages.js and
+    Extracts the real readFollowingIntent expression from messages.js and
     evaluates it in Node under the four (nearBottom x unpinned) states, stubbing
     _isMessagePaneNearBottom / _isMessageReaderUnpinned to the scenario values.
     """
     src = MESSAGES_JS
-    start = src.index("const _wasFollowingAtDisconnect=")
-    # capture through the terminating semicolon of the const declaration
-    end = src.index(";", src.index("_messageUserUnpinned", start))
-    expr = src[start:end + 1]
+    start = src.index("const readFollowingIntent =")
+    end = src.index("const _wasFollowingAtDisconnect", start)
+    expr = src[start:end]
 
     def run(near_bottom: bool, unpinned: bool) -> bool:
         harness = textwrap.dedent(f"""
@@ -146,7 +156,7 @@ def test_sticky_follow_invariant_unpinned_within_1200_is_not_refollowed():
             function _isMessagePaneNearBottom(px){{ return {str(near_bottom).lower()}; }}
             function _isMessageReaderUnpinned(){{ return {str(unpinned).lower()}; }}
             {expr}
-            console.log(JSON.stringify(_wasFollowingAtDisconnect));
+            console.log(JSON.stringify(readFollowingIntent()));
         """)
         res = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)
         assert res.returncode == 0, res.stderr

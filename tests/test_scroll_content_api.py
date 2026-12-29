@@ -158,6 +158,62 @@ def test_deferred_glide_retry_preserves_new_reader_intent():
 
 
 @_node_tests
+def test_deferred_glide_retry_rechecks_full_recovery_owner():
+    move = function_body(UI_JS, "_moveMessages")
+    validator = function_body(UI_JS, "_scrollContentOwnerIsCurrent")
+    src = r"""
+    let writes=0;
+    const el={scrollHeight:1000,clientHeight:100,_top:900,
+      get scrollTop(){return this._top;},
+      set scrollTop(value){this._top=value;writes++;}};
+    const document={getElementById(id){return id==='messages'?el:null;}};
+    const window={_autoScrollFollow:true};
+    let streamId='st1';
+    const S={session:{session_id:'sess'},messages:[{id:1}]};
+    let _loadSessionGeneration=1,_messagesGeneration=1;
+    let _messageScrollInputGeneration=0,_messageJumpScrollGeneration=0;
+    let _scrollPinned=true,_messageUserUnpinned=false;
+    let _lastScrollTop=900,_lastMessageClientHeight=100,_nearBottomCount=0;
+    let _programmaticScroll=false,_programmaticScrollSetAt=0;
+    let _smoothFollowRAF=0,_smoothFollowVel=0,_smoothFollowAccel=0;
+    let _lastMessageWheelIntentMs=-Infinity,_lastMessageScrollIntentMs=-Infinity;
+    let _lastMessageKeyScrollIntentMs=-Infinity,_lastMessageTouchScrollIntentMs=-Infinity;
+    let _messageTouchScrollActive=false,_scrollbarDragActive=false;
+    const performance={now(){return 1000;}};
+    const raf=[];
+    function requestAnimationFrame(cb){raf.push(cb);return raf.length;}
+    function cancelAnimationFrame(id){}
+    function _deferClearProgrammaticScroll(){}
+    function _recentNonMessageScrollIntent(){return false;}
+    function _recentMessageScrollIntent(){return false;}
+    function _recentMessageTouchScrollIntent(){return false;}
+    function _recentMessageWheelIntent(){return false;}
+    function _recentMessageKeyScrollIntent(){return false;}
+    function _smoothFollowBottom(){throw new Error('instant path should not start a chase');}
+    """ + validator + "\n" + move + r"""
+    function scenario(invalidateReader){
+      writes=0; el._top=900; _scrollPinned=true; _messageUserUnpinned=false;
+      _messageScrollInputGeneration=0; raf.length=0;
+      const owner={sessionId:'sess',loadGeneration:1,streamId:'st1',
+        messagesGeneration:1,container:el,inputGeneration:0,jumpGeneration:0,
+        messages:S.messages,messagesLength:S.messages.length,lastMessage:S.messages[0]};
+      _moveMessages(900,{instant:true,asBottom:true,owner});
+      const immediate=writes;
+      if(invalidateReader) _messageScrollInputGeneration=1;
+      const retry=raf.shift(); if(retry) retry();
+      return {immediate:immediate,after:writes};
+    }
+    const stale=scenario(true), valid=scenario(false);
+    console.log(JSON.stringify({stale:stale,valid:valid}));
+    """
+    result = _run_node(src)
+    assert result["stale"]["immediate"] == 1, result
+    assert result["stale"]["after"] == 1, "stale reader input must suppress the deferred write"
+    assert result["valid"]["immediate"] == 1, result
+    assert result["valid"]["after"] == 2, "a current owner must retain the deferred retry"
+
+
+@_node_tests
 def test_append_scroll_content_rejects_stale_owner_and_detached_target():
     api = function_body(UI_JS, "appendScrollContent")
     src = r"""

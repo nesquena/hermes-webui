@@ -11378,8 +11378,26 @@ function _scrollContentOwnerIsCurrent(owner){
   if(!owner)return false;
   const currentSid=typeof S!=='undefined'&&S&&S.session?String(S.session.session_id||''):'';
   const currentGeneration=typeof _loadSessionGeneration==='number'?_loadSessionGeneration:null;
-  return !!currentSid && String(owner.sessionId||'')===currentSid &&
-    currentGeneration!==null && owner.loadGeneration===currentGeneration;
+  if(!currentSid || String(owner.sessionId||'')!==currentSid ||
+     currentGeneration===null || owner.loadGeneration!==currentGeneration)return false;
+  // Optional fields let a continuation carry its complete ownership contract.
+  // Existing append/Steer owners only supply sessionId/loadGeneration and are
+  // unchanged; a richer owner must remain current at every deferred write.
+  if(owner.messagesGeneration!==undefined &&
+     (typeof _messagesGeneration!=='number'||owner.messagesGeneration!==_messagesGeneration))return false;
+  if(owner.container!==undefined &&
+     (typeof document==='undefined'||document.getElementById('messages')!==owner.container))return false;
+  if(owner.inputGeneration!==undefined &&
+     (typeof _messageScrollInputGeneration!=='number'||owner.inputGeneration!==_messageScrollInputGeneration))return false;
+  if(owner.jumpGeneration!==undefined &&
+     (typeof _messageJumpScrollGeneration!=='number'||owner.jumpGeneration!==_messageJumpScrollGeneration))return false;
+  if(owner.streamId!==undefined &&
+     (typeof streamId==='undefined'||owner.streamId!==streamId))return false;
+  if(owner.messages!==undefined &&
+     (typeof S==='undefined'||!Array.isArray(S.messages)||S.messages!==owner.messages||
+      S.messages.length!==owner.messagesLength||
+      S.messages[S.messages.length-1]!==owner.lastMessage))return false;
+  return true;
 }
 // The append is one synchronous step. If following is allowed, _moveMessages
 // owns the movement and its deferred retry re-reads the current element,

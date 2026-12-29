@@ -6960,6 +6960,16 @@ function _snapToTailIfPinned(snapshot){
 
   // !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _wireSSE(source){
+    // Capture the stream's session/load ownership before any event callback or
+    // recovery await can outlive a same-session reload.
+    if(source){
+      source.__streamScrollOwner = {
+        sessionId: activeSid,
+        loadGeneration: typeof _loadSessionGeneration === 'number' ? _loadSessionGeneration : null,
+        streamId,
+        source
+      };
+    }
     // Pinned means pinned: snap to maxTop synchronously after a settle
     // render. Only a manual scroll breaks the pin; an unpinned reader
     // keeps their position. Used by the done handler, the stream-end
@@ -9290,6 +9300,7 @@ function _wireSSE(source){
   }
 
   function _handleStreamError(source){
+    const streamScrollOwner = source && source.__streamScrollOwner ? source.__streamScrollOwner : null;
     if(_isActiveSession() && S.activeStreamId!==streamId){
       _closeSource(source);
       return;
@@ -9327,12 +9338,13 @@ function _wireSSE(source){
       // their position (maintainer-reproduced bounce). Require near-bottom AND
       // not-unpinned. scrollToBottom() clears _messageUserUnpinned, so a genuine
       // follower stays pinned; only a manually-unpinned reader is spared.
-      const _wasFollowingAtDisconnect=((typeof _isMessagePaneNearBottom==='function')
+      const readFollowingIntent = () => ((typeof _isMessagePaneNearBottom==='function')
           ? _isMessagePaneNearBottom(1200)
           : true)
         && !((typeof _isMessageReaderUnpinned==='function')
           ? _isMessageReaderUnpinned()
           : (typeof _messageUserUnpinned!=='undefined' && _messageUserUnpinned));
+      const _wasFollowingAtDisconnect=readFollowingIntent();
       _flushReasoningToAnchor();
       _applyToAnchor('error',{
         status:'connection_lost',
@@ -9342,13 +9354,47 @@ function _wireSSE(source){
       clearLiveToolCards();if(!assistantText)removeThinking();
       _ensureSingleTerminalStreamErrorMarker(S.messages);
       _attachProjectedAnchorSceneToLastAssistant(S.messages);
+      // Capture post-mutation transcript state: inserting our own error marker
+      // above is part of this continuation, not a competing transcript owner.
+      const recoveryContainer = typeof document !== 'undefined' && typeof document.getElementById==='function'
+        ? document.getElementById('messages') : null;
+      const recoveryMessages = S.messages;
+      const recoveryMessagesGeneration = typeof _messagesGeneration === 'number' ? _messagesGeneration : null;
+      const recoveryMessagesLength = Array.isArray(recoveryMessages) ? recoveryMessages.length : -1;
+      const recoveryLastMessage = recoveryMessagesLength >= 0 ? recoveryMessages[recoveryMessagesLength - 1] || null : null;
+      const recoveryInputGeneration = typeof _messageScrollInputGeneration === 'number' ? _messageScrollInputGeneration : null;
+      const recoveryJumpGeneration = typeof _messageJumpScrollGeneration === 'number' ? _messageJumpScrollGeneration : null;
+      const recoveryOwner = {
+        sessionId: streamScrollOwner ? streamScrollOwner.sessionId : activeSid,
+        loadGeneration: streamScrollOwner ? streamScrollOwner.loadGeneration : null,
+        streamId: streamScrollOwner ? streamScrollOwner.streamId : streamId,
+        source: streamScrollOwner ? streamScrollOwner.source : null,
+        messagesGeneration: recoveryMessagesGeneration,
+        container: recoveryContainer,
+        inputGeneration: recoveryInputGeneration,
+        jumpGeneration: recoveryJumpGeneration,
+        messages: recoveryMessages,
+        messagesLength: recoveryMessagesLength,
+        lastMessage: recoveryLastMessage
+      };
+      const canRefollowAfterRecovery = () => {
+        if(!streamScrollOwner || !recoveryContainer) return false;
+        if(source !== streamScrollOwner.source || streamScrollOwner.streamId !== streamId) return false;
+        // The full owner is revalidated by Glide's deferred retries as well as
+        // here. Re-read sticky reader intent immediately before movement.
+        return typeof _scrollContentOwnerIsCurrent === 'function' &&
+          _scrollContentOwnerIsCurrent(recoveryOwner) && readFollowingIntent();
+      };
       renderMessages({preserveScroll:true});
-      // If they were following the stream, force the viewport to the bottom after
-      // the recovery render so they see the interruption notice in place instead
-      // of being thrown back into the transcript. Readers who had scrolled up to
-      // read history are left where they were (the near-bottom guard above is
-      // false for them).
-      if(_wasFollowingAtDisconnect && typeof scrollToBottom==='function') scrollToBottom();
+      // If they were following the stream, use the owner-aware Glide API after
+      // the recovery render. Its deferred retries revalidate this full owner;
+      // readers who scrolled up during the render keep their position.
+      if(canRefollowAfterRecovery()){
+        if(_wasFollowingAtDisconnect && typeof _moveMessages==='function'){
+          const el=document.getElementById('messages');
+          if(el) _moveMessages(el.scrollHeight-el.clientHeight,{asBottom:true,owner:recoveryOwner});
+        }
+      }
       _markSessionViewed(activeSid, S.messages.length);
     }else{
       if(typeof trackBackgroundError==='function'){
