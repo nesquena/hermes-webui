@@ -261,6 +261,10 @@ def _offscreen_toolcall_chase_source() -> str:
     {glide_consts}
     {function_body(UI_JS, "_smoothFollowBottom")}
     {registration}
+    if (!scrollHandler) throw new Error('scroll listener not registered');
+    const productionScrollHandler = scrollHandler;
+    let listenerEvents = 0;
+    scrollHandler = () => {{ listenerEvents++; productionScrollHandler(); }};
     """
 
 
@@ -288,6 +292,7 @@ while(frames<24 && rafQ.length){
 }
 console.log(JSON.stringify({
   frames,
+  listenerEvents,
   growthEvents,
   virtualizedRedraws,
   moved:el.scrollTop>9000,
@@ -312,6 +317,7 @@ def test_offscreen_paragraph_toolcall_burst_does_not_schedule_virtualized_redraw
     metrics = _run_node(_offscreen_toolcall_chase_source() + _OFFSCREEN_TOOLCALL_BODY)
     assert metrics["growthEvents"] == 3, metrics
     assert metrics["frames"] == 24, f"the chase must remain active for the full burst: {metrics}"
+    assert metrics["listenerEvents"] == 24, f"the real listener must receive every burst event: {metrics}"
     assert metrics["moved"], f"the chase must move the off-screen viewport: {metrics}"
     assert metrics["chaseActive"], f"the harness must exercise an active chase: {metrics}"
     assert metrics["maxUpwardJump"] <= 1, f"the chase must not jump upward: {metrics}"
