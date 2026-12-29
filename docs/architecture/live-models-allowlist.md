@@ -227,6 +227,20 @@ probe is unavailable; with no allowlist, the configured ids (singular +
 plural) are served. A discovered catalog therefore still serves its saved
 models on a transient probe failure instead of emptying the picker.
 
+### Credentialed probe redirect binding (#9225)
+
+A credentialed `/v1/models` probe must not replay its `Authorization` header
+off the origin its record declared. The cold catalog's probe
+(`api.config._open_catalog_probe`) uses an origin-bound redirect handler
+(`_OriginBoundRedirectHandler`): a 3xx that stays on the declared origin is
+followed and still serves the probe; a 3xx that leaves it fails the probe and
+the redirect target receives nothing. The opener is built per call, so it
+reads the proxy environment at call time (the profile `.env` lands in
+`os.environ` after import), and it is never installed as the process-wide
+default opener — unauthenticated readers (gateway capabilities, gateway
+health) keep urllib's default redirect policy. The live picker's probes
+(`api/routes.py`) keep `_urlopen_no_redirect`, refusing every 3xx.
+
 ## Tests
 
 - `tests/test_issue3718_live_models_custom_probe.py` — real-handler
@@ -239,3 +253,8 @@ models on a transient probe failure instead of emptying the picker.
   `/api/models` side of the discovered-catalog contract.
 - `tests/test_byok_model_dropdown.py` — picker rendering, profile-scoped
   caching, and current-session model preservation around this endpoint.
+- `tests/test_issue9225_catalog_probe_redirect_binding.py` — catalog probe
+  credential binding (cross-origin redirect refused, same-origin followed,
+  local opener seam, call-time proxy env).
+- `tests/test_provider_probe_no_redirect.py` — live picker and cold-catalog
+  cross-origin redirect refusal.

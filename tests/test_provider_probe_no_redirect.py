@@ -1,9 +1,19 @@
-"""Model-discovery probes do not follow redirects.
+"""Credentialed model-discovery probes refuse cross-origin redirects.
 
 These tests use real HTTP on loopback: endpoint A answers the probe with a 3xx
 pointing at endpoint B on another port, and B must receive nothing. They cover
-the shared helper, the live picker's custom-provider probe, the live picker's
-fixed-endpoint fallback and the cold catalog's custom-endpoint probe.
+the shared no-redirect helper (``_urlopen_no_redirect``), the live picker's
+custom-provider probe, the live picker's fixed-endpoint fallback and the cold
+catalog's custom-endpoint probe.
+
+Redirect policy differs by transport (#9225):
+
+- the live picker paths (``api/routes.py``) call ``_urlopen_no_redirect`` and
+  refuse every 3xx;
+- the cold catalog's credentialed probe (``api.config._open_catalog_probe``)
+  uses an origin-bound opener: a same-origin 3xx is followed and still serves
+  the probe, a cross-origin one fails it. See
+  ``tests/test_issue9225_catalog_probe_redirect_binding.py``.
 """
 
 import http.server

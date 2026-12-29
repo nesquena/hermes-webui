@@ -25,9 +25,36 @@ import threading
 import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import pytest
+
 import api.config as config
 
 SHARED_KEY = "***"
+
+
+def _pin_proxy_env(monkeypatch, proxy_url=None):
+    """Pin every proxy spelling urllib reads so a probe test is host-independent.
+
+    urllib resolves ``http_proxy`` before ``HTTP_PROXY`` (and the https pair the
+    same way) and ignores the uppercase spelling in a CGI environment
+    (``REQUEST_METHOD`` set). Setting only one spelling lets an inherited proxy
+    or a CGI env win over the loopback fixture.
+    """
+    for name in (
+        "http_proxy",
+        "HTTP_PROXY",
+        "https_proxy",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+        "REQUEST_METHOD",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    if proxy_url is not None:
+        for name in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"):
+            monkeypatch.setenv(name, proxy_url)
 
 
 class _Endpoint:
@@ -333,45 +360,55 @@ def test_unauthenticated_gateway_health_probe_follows_cross_origin_redirect(monk
     assert target.auth_headers() == []
 
 
-def test_catalog_probe_transport_is_a_local_seam_not_the_process_default():
-    """The redirect policy is applied by the catalog transport alone.
+def test_catalog_probe_leaves_the_process_default_opener_untouched(tmp_path, monkeypatch):
+    """The catalog redirect binding is local to the probe, not the process default.
 
-    Guards the mechanism: a regression that reinstalls a process-wide opener
-    (or drops the seam and calls the default ``urlopen``) is what produced
-    the two failures above, so assert both halves directly.
-    """
-    import inspect
-    import urllib.request
-
-    # The transport builds its own opener per call; it never installs it as
-    # the process-wide default.
-    probe_source = inspect.getsource(config._open_catalog_probe)
-    assert "_catalog_probe_opener().open(" in probe_source
-    assert "install_opener(" not in probe_source
-
-    process_default = getattr(urllib.request, "_opener", None)
-    assert process_default is None or not any(
-        isinstance(h, config._OriginBoundRedirectHandler)
-        for h in getattr(process_default, "handlers", ())
-    ), "the catalog redirect policy leaked into the process-wide default opener"
-
-    # The catalog path resolves the policy through the explicit seam.
-    read_probe_source = inspect.getsource(config.get_available_models)
-    assert "_open_catalog_probe(" in read_probe_source
-    assert "urllib.request.urlopen(req" not in read_probe_source
-
-
-def test_catalog_probe_uses_a_proxy_loaded_after_import(monkeypatch):
-    """Behavioral reproducer for the proxy freeze: a proxy configured after
-    this module's import (as init_profile_state loads the profile .env) must
-    carry the catalog probe.
-
-    A loopback server acts as the HTTP proxy and answers the absolute-URL
-    request; the probe never resolves the proxy-only host itself.
+    Behavioural guard for the two failures pinned above: run the real catalog
+    read against a same-origin redirect, then let a plain
+    ``urllib.request.urlopen`` follow a cross-origin 302. That keeps working
+    only while the catalog probe keeps its origin-bound opener to itself — the
+    earlier process-wide install made unauthenticated readers refuse their own
+    cross-origin redirects.
     """
     import urllib.request
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+    _pin_proxy_env(monkeypatch, None)
+    monkeypatch.setenv("SHARED_KEY", SHARED_KEY)
+    declared = _Endpoint(redirect_to=None)
+    declared.redirect_to = f"{declared.base_url}-list"
+    landing = _Endpoint(payload={"landed": True})
+    front = _Endpoint(redirect_to=f"{landing.origin}/landed", redirect_match=lambda path: True)
+    try:
+        _install_fakes(monkeypatch)
+        catalog = _boot_catalog(
+            tmp_path,
+            monkeypatch,
+            [{"name": "alpha", "base_url": declared.base_url, "api_key_env": "SHARED_KEY"}],
+        )
+        probe_models = [
+            str(model.get("id") or "")
+            for group in catalog.get("groups", [])
+            if isinstance(group, dict)
+            for model in (group.get("models") or [])
+            if isinstance(model, dict)
+        ]
+        # A caller that sends no credential still gets the default policy.
+        with urllib.request.urlopen(f"{front.base_url}/x", timeout=5) as resp:
+            plain_payload = json.loads(resp.read())
+    finally:
+        declared.close()
+        front.close()
+        landing.close()
+
+    assert any("probe-model" in mid for mid in probe_models), (
+        f"the catalog probe did not serve its same-origin redirect: {probe_models!r}"
+    )
+    assert plain_payload == {"landed": True}, plain_payload
+    assert landing.auth_headers() == []
+
+
+def _start_recording_proxy():
+    """A loopback HTTP proxy answering any absolute-URL GET with a model list."""
     seen = []
 
     class ProxyHandler(BaseHTTPRequestHandler):
@@ -390,40 +427,65 @@ def test_catalog_probe_uses_a_proxy_loaded_after_import(monkeypatch):
     server = ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    proxy_url = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def stop():
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+    return f"http://127.0.0.1:{server.server_address[1]}", seen, stop
+
+
+def test_catalog_probe_uses_a_proxy_loaded_after_import(monkeypatch):
+    """A proxy configured after this module's import (as init_profile_state
+    loads the profile .env) must carry the catalog probe.
+
+    A loopback server acts as the HTTP proxy and answers the absolute-URL
+    request; the probe never resolves the proxy-only host itself.
+    """
+    import urllib.request
+
+    proxy_url, seen, stop = _start_recording_proxy()
     try:
-        monkeypatch.setenv("HTTP_PROXY", proxy_url)
-        monkeypatch.delenv("no_proxy", raising=False)
-        monkeypatch.delenv("NO_PROXY", raising=False)
+        _pin_proxy_env(monkeypatch, proxy_url)
         req = urllib.request.Request("http://gateway.invalid/v1/models")
         with config._open_catalog_probe(req, timeout=5) as resp:
             payload = json.loads(resp.read())
     finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(5)
+        stop()
 
     assert seen, "the catalog probe did not go through the proxy env loaded after import"
     assert payload == {"data": [{"id": "proxied-model"}]}
 
 
-def test_catalog_probe_opener_reads_the_proxy_environment_at_call_time(monkeypatch):
-    """A profile proxy loaded into os.environ after import reaches the probe.
+def test_catalog_probe_reads_the_proxy_environment_at_call_time(monkeypatch):
+    """Each probe reads the CURRENT proxy env: a dead proxy, then a live one.
 
-    urllib's ProxyHandler snapshots getproxies() when the opener is built, and
-    init_profile_state() loads the active profile's .env into os.environ only
-    after api.config has been imported. A module-level opener therefore froze
-    the pre-profile proxy set and a gateway reachable only through the
-    profile's HTTPS_PROXY read as unreachable (#9225 review).
+    A module-level opener froze the pre-profile proxy set at import time
+    (init_profile_state() loads the active profile's .env into os.environ
+    afterwards). The switch between the two calls is the observable behaviour:
+    the first probe fails against the dead proxy, the second reaches the
+    loopback one.
     """
+    import urllib.error
     import urllib.request
 
-    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
-    opener = config._catalog_probe_opener()
-    proxy_handlers = [h for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
-    assert proxy_handlers, "the catalog opener carries no ProxyHandler"
-    assert proxy_handlers[0].proxies.get("https") == "http://127.0.0.1:9", (
-        "the catalog opener did not pick up the proxy environment loaded after import: "
-        f"{proxy_handlers[0].proxies!r}"
-    )
+    proxy_url, seen, stop = _start_recording_proxy()
+    try:
+        _pin_proxy_env(monkeypatch, "http://127.0.0.1:9")
+        with pytest.raises((urllib.error.URLError, OSError)):
+            with config._open_catalog_probe(
+                urllib.request.Request("http://gateway.invalid/v1/models"), timeout=3
+            ):
+                pass
 
+        _pin_proxy_env(monkeypatch, proxy_url)
+        with config._open_catalog_probe(
+            urllib.request.Request("http://gateway.invalid/v1/models"), timeout=5
+        ) as resp:
+            payload = json.loads(resp.read())
+    finally:
+        stop()
+
+    assert seen, "the second probe did not use the proxy set after the first call"
+    assert payload == {"data": [{"id": "proxied-model"}]}
