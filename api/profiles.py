@@ -1570,20 +1570,38 @@ def _secret_source_values(home: Path, *, server: bool = False) -> tuple[dict[str
     return {k: v for k, v in values.items() if k not in over}, {k: v for k, v in values.items() if k in over}
 
 
+# What the administrator's files last said, by file name.
+_admin_settings: dict[str, dict] = {}
+
+
+def _admin_file(name: str, read) -> dict:
+    """What *read* gets from the administrator's file. While the file can't be read, what it got last time.
+
+    The Agent ignores such a file. A chat must not leave the administrator's sandbox because of a typo there.
+    """
+    try:
+        _admin_settings[name] = read()
+    except Exception as exc:  # no message: it can quote the file
+        logger.warning("Can't read the administrator's %s (%s); its last settings stay", name, type(exc).__name__)
+    return _admin_settings.get(name, {})
+
+
 def turn_terminal_env(home: Path, chat_env: dict[str, str] | None = None) -> dict[str, str]:
     """The ``TERMINAL_*`` values a chat of the profile at *home* gets when it runs alone.
 
     The server's own values, then the profile's files as they are now, then what the administrator
-    sets. The Agent's own functions read the files.
+    sets. The Agent's own functions read the files. While a config.yaml or an administrator's file can't be
+    read, its last good settings stay.
 
     ``TERMINAL_CWD`` is only in there when it goes over the chat's own folder. *chat_env* is what the turn
     itself puts in ``os.environ``, such as that folder: a ``${VAR}`` can name it.
     """
     server_env = _remember_server_env()
-    from hermes_cli.config import _expand_env_vars, apply_terminal_config_to_env
+    from hermes_cli.config import _deep_merge, _expand_env_vars, apply_terminal_config_to_env
+    from hermes_cli.config_effective import load_user_config_raw_last_good
     from hermes_cli.config_env_refs import refs_read_from
     from hermes_cli.env_loader import resolve_home_dotenv_layers
-    from hermes_cli.managed_scope import apply_managed_overlay
+    from hermes_cli.managed_scope import get_managed_dir, load_managed_config
 
     def settings(config: dict) -> dict[str, str]:
         values = dict(apply_terminal_config_to_env(env={}, config=config, override=True))
@@ -1606,9 +1624,19 @@ def turn_terminal_env(home: Path, chat_env: dict[str, str] | None = None) -> dic
     fills, over = ({}, over) if is_server else _secret_source_values(home)
     env = {**dotenv, **over}
     # A reference in the administrator's files never takes a value from the profile.
-    _, managed = resolve_home_dotenv_layers(server_home, lookup_env=lookup)
+    def admin_dotenv() -> dict[str, str]:
+        folder = get_managed_dir()
+        try:
+            if folder is not None:
+                (folder / '.env').read_bytes()  # the Agent takes one it can't read for an empty one
+        except FileNotFoundError:
+            pass
+        return resolve_home_dotenv_layers(server_home, lookup_env=lookup)[1]
+
+    managed = _admin_file('.env', admin_dotenv)
+    admin_config = _admin_file('config.yaml', lambda: load_managed_config(strict=True))
     own_refs = {**fills, **env, **managed, 'HERMES_HOME': str(home)}
-    config = load_profile_config(home, env={})
+    config = load_user_config_raw_last_good(home / 'config.yaml', want_deepcopy=True)
     with refs_read_from({**lookup, **own_refs}):
         profile = _expand_env_vars(config)
     terminal = config.get('terminal')
@@ -1620,9 +1648,13 @@ def turn_terminal_env(home: Path, chat_env: dict[str, str] | None = None) -> dic
                 {k: _expand_env_vars(v) for k, v in terminal.items() if isinstance(v, (dict, list))})
     config = settings(profile)
     with refs_read_from({**lookup, **managed}):
-        pinned = settings(apply_managed_overlay({}))
+        admin_config = _expand_env_vars(admin_config)
+        pinned = settings(admin_config)
         # Merged with the profile's, so that a mapping such as docker_env keeps the profile's entries.
-        pinned = {k: v for k, v in settings(apply_managed_overlay(profile)).items() if k in pinned}
+        merged = settings(_deep_merge(profile, admin_config))
+        pinned = {k: v for k, v in merged.items() if k in pinned}
+    if is_server:
+        config = merged  # here a null from the administrator removes the profile's setting
 
     # In the profile the server runs as, config.yaml goes over the .env; in any other, under it.
     own = {**env, **config} if is_server else {**fills, **config, **env}

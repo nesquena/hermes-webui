@@ -36,12 +36,13 @@ UNSET = "${WEBUI_TEST_UNSET_VALUE}"
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
     """Profile folders, a server that runs as ``server``, and what a chat of a profile gets."""
-    for name in ("hermes_cli.config_env_refs", "hermes_cli.env_loader", "hermes_cli.managed_scope", "hermes_cli.terminal_env"):
+    for name in ("hermes_cli.config_effective", "hermes_cli.config_env_refs", "hermes_cli.env_loader", "hermes_cli.managed_scope", "hermes_cli.terminal_env"):
         pytest.importorskip(name)
     for key in [key for key in os.environ if key.startswith("TERMINAL_")]:
         monkeypatch.delenv(key)
     monkeypatch.delenv("WEBUI_TEST_UNSET_VALUE", raising=False)
     monkeypatch.setattr(profiles, "_server_env", None, raising=False)
+    monkeypatch.setattr(profiles, "_admin_settings", {}, raising=False)
     monkeypatch.setattr(profiles, "_loaded_profile_env_keys", set())
     monkeypatch.setattr(profiles, "_active_profile", "server")
     monkeypatch.setattr(profiles, "_resolve_profile_home_for_name", lambda name: tmp_path / name)
@@ -484,12 +485,71 @@ def test_an_administrators_edit_reaches_the_next_chat(setup, file, text):
     assert setup.backend() == "local"  # the profile's own setting applies again
 
 
+def _unreadable(path):
+    path.unlink()
+    path.mkdir()  # like a file without read permission, also for root
+
+
+def _typo(path):
+    path.write_text(path.read_text(encoding="utf-8") + "x: [oops\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("damage", [_typo, _unreadable])
+@pytest.mark.parametrize("owner", ["server", "work", "admin"])
+def test_a_config_that_cannot_be_read_keeps_its_last_settings(setup, owner, damage):
+    # Otherwise a chat in Docker moves to the host while someone edits the file.
+    name = "work" if owner == "admin" else owner
+    file = setup.write(owner, config=DOCKER) / "config.yaml"
+    assert setup.backend(name) == "docker"
+    damage(file)
+    assert [setup.backend(name), setup.backend(name)] == ["docker", "docker"]
+    if file.is_dir():
+        file.rmdir()
+    setup.write(owner, config=LOCAL)
+    assert setup.backend(name) == "local"
+
+
+def test_an_administrators_env_that_cannot_be_read_keeps_its_last_settings(setup):
+    setup.write("work", config=LOCAL)
+    file = setup.write("admin", dotenv="TERMINAL_ENV=docker\n") / ".env"
+    assert setup.backend() == "docker"
+    _unreadable(file)
+    assert setup.backend() == "docker"
+    file.rmdir()
+    assert setup.backend() == "local"
+
+
+def test_one_administrators_file_that_cannot_be_read_leaves_the_other(setup):
+    admin = setup.write("admin", config=DOCKER, dotenv="TERMINAL_TIMEOUT=60\n")
+    setup.chat()
+    _typo(admin / "config.yaml")
+    setup.write("admin", dotenv="TERMINAL_TIMEOUT=70\n")
+    assert _pick(setup.chat(), ("TERMINAL_ENV", "TERMINAL_TIMEOUT")) == {"TERMINAL_ENV": "docker", "TERMINAL_TIMEOUT": "70"}
+
+
+def test_a_broken_administrators_file_is_not_quoted_in_the_log(setup, caplog):
+    setup.write("admin", config="terminal:\n  ssh_key: [hidden-value\n")
+    setup.chat()
+    ours = [r.getMessage() for r in caplog.records if r.name == profiles.logger.name]
+    assert any("config.yaml" in line for line in ours) and not any("hidden-value" in line for line in ours)
+
+
 def test_the_administrators_variables_add_to_the_profiles(setup):
     setup.write("work", config="terminal:\n  timeout: 60\n  docker_env:\n    A: own\n    B: own\n")
     setup.write("admin", config="terminal:\n  timeout: null\n  docker_env:\n    B: admin\n")
     values = setup.chat()
     assert json.loads(values["TERMINAL_DOCKER_ENV"]) == {"A": "own", "B": "admin"}
     assert values["TERMINAL_TIMEOUT"] == "60"  # a null sets nothing
+
+
+def test_an_administrators_null_removes_the_setting_of_the_servers_profile(setup):
+    # As on master. A named profile keeps its own.
+    setup.write("admin", config="terminal:\n  backend: docker\n  cwd: null\n  docker_network: null\n")
+    for name in ("server", "work"):
+        setup.write(name, config="terminal:\n  cwd: /own\n  docker_network: false\n")
+    server, work = setup.chat("server"), setup.chat("work")
+    assert "TERMINAL_CWD" not in server and "TERMINAL_DOCKER_NETWORK" not in server
+    assert work["TERMINAL_DOCKER_NETWORK"] == "False"
 
 
 def test_a_profiles_variable_takes_the_administrators_value(setup):
