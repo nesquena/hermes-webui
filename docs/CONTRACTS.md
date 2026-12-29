@@ -94,6 +94,12 @@ contributor guidance; it does not change runtime behavior or CI gates.
   proof gates. Prefer the RFC's **Authoritative emitted events** table (live
   `/api/chat/stream` wire names) over the aspirational semantic taxonomy when
   writing clients against current source.
+- [`docs/rfcs/occurrence-identity-design.md`](rfcs/occurrence-identity-design.md):
+  implemented occurrence-identity contract for tool calls whose provider
+  reuses a `tid`: occurrences are identified by `(tid, occurrence ordinal,
+  assistant_msg_idx)`, and tool `is_error` verdicts, live metadata, and render
+  keys are matched per occurrence rather than by `tid` alone. Start here before
+  changing tool error projection, tool-call merging, or tool render/dedup keys.
 - [`docs/architecture/models-cache-invalidation.md`](architecture/models-cache-invalidation.md):
   current contract for the `/api/models` catalog cache identity: the
   `config.yaml`, `auth.json`, and catalog source-fingerprint axes, the
@@ -259,6 +265,11 @@ Required checks:
   state.
 - Docs updates are included or explicitly not needed, and release-note-worthy
   changes are described in the PR body rather than by editing `CHANGELOG.md`.
+- Node test harnesses that splice `static/*.js` source use
+  `tests/_node_script.run_node_script` instead of `node -e`: the node argv guard
+  (`tests/_node_argv_guard.py`, documented in `TESTING.md`) fails the entire
+  pytest session (`session.exitstatus = TESTS_FAILED`) if any node argv entry
+  exceeds 100,000 bytes, even when individual tests pass.
 - After the GitHub write, read the PR back and verify the headings rendered as
   intended.
 

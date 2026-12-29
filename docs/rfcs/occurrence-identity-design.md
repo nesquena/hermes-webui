@@ -1,5 +1,9 @@
 # Occurrence identity, end to end — design note (#7653 round 12)
 
+- **Status:** Implemented
+- **Author:** @chhxbchhxb
+- **Created:** 2026-10-17
+
 ## The root cause
 
 Tool calls are identified by `tid` alone through the whole pipeline. Providers

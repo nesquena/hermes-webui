@@ -171,6 +171,32 @@ npm run lint:runtime
 npx eslint --no-config-lookup -c eslint.runtime-guard.config.mjs "static/**/*.js"
 ```
 
+## Node harness argv guard (session-wide failure)
+
+`tests/_node_argv_guard.py` (installed from `tests/conftest.py` in
+`pytest_configure`) wraps `subprocess.run`, `call`, `check_call`, and
+`check_output` suite-wide and records every `node` invocation whose largest
+single argv entry (UTF-8 bytes) exceeds `ARGV_SAFE = 100_000`. `Popen` is not
+wrapped because `tests/_real_repo_git_guard` subclasses it. The hard OS ceiling
+is Linux `MAX_ARG_STRLEN` = `ARGV_LIMIT = 131_072` bytes: past that, `execve`
+raises `OSError: [Errno 7] Argument list too long` (`E2BIG`) before node even
+starts, which surfaces as an infrastructure error rather than the behaviour
+under test.
+
+**Session failure rule:** in `pytest_sessionfinish`,
+`_report_node_argv_guard` sets `session.exitstatus = pytest.ExitCode.TESTS_FAILED`
+whenever any oversized node argument was recorded. The whole pytest session
+exits non-zero even if every individual test passed — a green per-test report
+does not clear this guard.
+
+**How to comply:** any harness that splices production source from
+`static/*.js` into a DOM shim must run via
+`tests/_node_script.run_node_script(script, ...)` (import
+`from tests._node_script import run_node_script`), which writes the script to a
+temporary `.js` file and runs `node <path>` instead of passing it to `node -e`.
+Only small, fixed driver scripts (well under 100 KB) may be passed through
+`node -e`.
+
 ## Assignment redaction preconditions
 
 Run `./scripts/test.sh tests/test_redaction_assignment_preconditions.py tests/test_security_redaction.py tests/test_issue5204_redactor_memoization_contract.py tests/test_redact_large_string_cache.py`.
