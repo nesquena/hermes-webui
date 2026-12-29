@@ -9600,6 +9600,21 @@ if(typeof window!=='undefined'){
   },{capture:true,passive:true});
   let _scrollRaf=0;
   el.addEventListener('scroll',()=>{
+    const _scrollEventOwner={
+      sessionId:typeof S!=='undefined'&&S&&S.session?String(S.session.session_id||''):'',
+      loadGeneration:typeof _loadSessionGeneration==='number'?_loadSessionGeneration:null,
+      container:el
+    };
+    if(typeof _messagesGeneration==='number')_scrollEventOwner.messagesGeneration=_messagesGeneration;
+    if(typeof _messageScrollInputGeneration==='number')_scrollEventOwner.inputGeneration=_messageScrollInputGeneration;
+    if(typeof _messageJumpScrollGeneration==='number')_scrollEventOwner.jumpGeneration=_messageJumpScrollGeneration;
+    const _scrollEventOwnerIsCurrent=()=>{
+      // Extracted listener harnesses may have no DOM; production always has it.
+      if(typeof document==='undefined'||typeof document.getElementById!=='function')return true;
+      if(document.getElementById('messages')!==el)return false;
+      if(!_scrollEventOwner.sessionId || _scrollEventOwner.loadGeneration===null)return true;
+      return typeof _scrollContentOwnerIsCurrent==='function'&&_scrollContentOwnerIsCurrent(_scrollEventOwner);
+    };
     if(_messageJumpScrollOwner){
       _scheduleMessageJumpScrollReconcile(_messageJumpScrollOwner.generation);
       return;
@@ -9615,6 +9630,7 @@ if(typeof window!=='undefined'){
     _markMessageVirtualScrollActive();
     cancelAnimationFrame(_scrollRaf);
     _scrollRaf=requestAnimationFrame(()=>{
+      if(typeof _scrollEventOwnerIsCurrent==='function'&&!_scrollEventOwnerIsCurrent())return;
       const top=el.scrollTop;
       const bottomDistance=el.scrollHeight-top-el.clientHeight;
       const nearBottom=bottomDistance<250;
@@ -9727,7 +9743,7 @@ if(typeof window!=='undefined'){
           _messageUserUnpinned=false;
           _scrollPinned=true;
           _messageExplicitDetach=false;
-          if(typeof window!=='undefined'&&window._autoScrollFollow&&typeof _setMessageScrollToBottom==='function') _setMessageScrollToBottom();
+          if(typeof window!=='undefined'&&window._autoScrollFollow&&typeof _setMessageScrollToBottom==='function') _setMessageScrollToBottom(false,_scrollEventOwner,_scrollEventOwnerIsCurrent);
         }else{
         _nearBottomCount=_nearBottomCount+1;
         if(_nearBottomCount>=2){
@@ -9765,7 +9781,7 @@ if(typeof window!=='undefined'){
           // was progressively stranded mid-transcript (the "jump back" report).
           // Keep the pin and re-snap to the true bottom instead of unpinning.
           _nearBottomCount=0;
-          if(typeof _setMessageScrollToBottom==='function') _setMessageScrollToBottom();
+          if(typeof _setMessageScrollToBottom==='function') _setMessageScrollToBottom(false,_scrollEventOwner,_scrollEventOwnerIsCurrent);
         }else{
           _nearBottomCount=0;
           _scrollPinned=false;
@@ -9781,6 +9797,7 @@ if(typeof window!=='undefined'){
       // Prefetch older messages before the reader hits the hard top. Prepending
       // then preserving scrollTop is seamless only if there is runway left for
       // the user's continued upward wheel/touch movement.
+      if(typeof _scrollEventOwnerIsCurrent==='function'&&!_scrollEventOwnerIsCurrent())return;
       const olderPrefetchPx=Math.max(600,el.clientHeight*1.5);
       if(_isSessionEndlessScrollEnabled()&&el.scrollTop<olderPrefetchPx && typeof _messagesTruncated!=='undefined' && _messagesTruncated && typeof _loadOlderMessages==='function'){
         if(_recentMessageTouchScrollIntent()) _scheduleDeferredOlderMessagesLoad();
@@ -11013,14 +11030,14 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge, owner, validateOwn
   };
   _smoothFollowRAF=requestAnimationFrame(step);
 }
-function _setMessageScrollToBottom(instant){
+function _setMessageScrollToBottom(instant, owner, validateOwner){
   const el=$('messages');
   if(!el) return;
   // Bottom-follow is the Glide API aimed at the tail: a hard snap (instant = a
   // deliberate jump-to-bottom, End button / flyout re-snap), or the streaming chase
   // on the growing tail (smooth). _moveMessages carries the programmatic latch, the
   // chase-cancel-before-snap (P1), and the #3319 rAF retry, so this is a thin wrapper.
-  _moveMessages(el.scrollHeight-el.clientHeight, {instant:!!instant, asBottom:true, chase:!instant});
+  _moveMessages(el.scrollHeight-el.clientHeight, {instant:!!instant, asBottom:true, chase:!instant, owner:owner||null, ownerIsCurrent:validateOwner});
 }
 function _isMessagePaneNearBottom(threshold=250){
   const el=$('messages');

@@ -184,6 +184,10 @@ scroll continuation.
 
 The `steer_delivered` path uses `appendScrollContent` for inline steer rows and passes the same owner to `_moveMessages(..., {pin:false, owner})` for deferred tail following. `_showSteerRecovery` receives the owner captured when `_trySteer` starts. Append and callback decisions re-read current element, ownership, pin/intent, and near-bottom geometry rather than reusing `_wasPinned`. The deferred steer recheck also carries a fresh session/stream/source validator.
 
+## Message-pane listener ownership
+
+The native `#messages` scroll listener captures the session ID, load generation, transcript generation, container, reader-input generation, and jump generation at each scroll event, before scheduling its rAF. The deferred callback revalidates that owner and the current `#messages` element before pin/unpin, geometry, cue, and history-prefetch work. Its bottom-follow calls pass the same owner and validator through the optional `_setMessageScrollToBottom(instant, owner, validateOwner)` parameters into Glide, so later chase/recheck retries cannot outlive the listener's ownership. Other callers remain ownerless legacy calls with their existing behavior.
+
 ## Manual verification checklist
 
 Desktop, narrow/mobile width, and long streaming content per the UI/UX guide:
