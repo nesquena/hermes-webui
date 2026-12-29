@@ -210,6 +210,12 @@ def _run_browser_send(mode, *steps):
         .replace("__RECOVER_AND_RESTORE__", send_harness.RECOVER_AND_RESTORE_SRC)
         .replace("__SEND__", send_harness.SEND_SRC)
     )
+    # Capture the optimistic count alongside the native composer snapshots.
+    script = script.replace(
+        "session: S.session && S.session.session_id, loading: _loadingSessionId});",
+        "session: S.session && S.session.session_id, loading: _loadingSessionId, "
+        "messageCount: S.session && S.session.message_count});",
+    )
     # Include the transport observations in the harness result.
     script = script.replace(
         "console.log(JSON.stringify({calls, starts, drafts: DRAFTS, composer: input.value, snaps: SNAPS,\n                              session: S.session && S.session.session_id}));",
@@ -371,6 +377,26 @@ def test_rejected_send_optimistic_count_does_not_hide_retried_acceptance():
     assert [call["message"] for call in result["admissions"]] == ["hello"]
     assert len(result["fetchCalls"]) == 2
     assert result["composer"] == ""
+    assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == [["A", True]]
+
+
+def test_unadmitted_network_failure_optimistic_count_does_not_hide_retried_acceptance():
+    result = _run_browser_send(
+        "missing",
+        {"snap": "before"},
+        {"type": "hello"}, {"send": True, "keepRecoveryOpen": True},
+        {"snap": "unadmitted"},
+        {"send": True, "start": "lost-finished", "keepRecoveryOpen": True},
+    )
+
+    assert result["snaps"]["unadmitted"]["composer"] == "hello"
+    assert result["snaps"]["unadmitted"]["messageCount"] == result["snaps"]["before"]["messageCount"] == 0
+    assert [call["message"] for call in result["fetchCalls"]] == ["hello", "hello"]
+    assert [call["message"] for call in result["admissions"]] == ["hello"]
+    assert len(result["sessionReads"]) == 2
+    assert result["composer"] == ""
+    assert not result["drafts"].get("A", {}).get("text")
+    assert _queue_texts(result) == []
     assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == [["A", True]]
 
 

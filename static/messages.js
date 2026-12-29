@@ -2484,6 +2484,7 @@ async function send(){
   }catch(e){
     const errMsg=String((e&&e.message)||'');
     const startResponseLost=e instanceof TypeError&&(e.status===undefined||e.status===null);
+    let confirmedUnadmittedStart=false;
     if(startResponseLost){
       // A TypeError leaves admission uncertain; only a successful server read
       // can settle it. Read by id without navigating away from the visible chat.
@@ -2586,13 +2587,18 @@ async function send(){
         }
         return;
       }
+      // A successful reconciliation with unchanged authoritative history and
+      // stream identity confirms this Send was not admitted. Do not carry its
+      // optimistic count into a later manually retried Send.
+      confirmedUnadmittedStart=_preSendMessageCount!==null
+        &&reloadedMessageCount===_preSendMessageCount
+        &&activeStream===_preSendActiveStreamId;
     }
     const _rollbackRejectedOptimisticMessageCount=()=>{
-      // A statusful rejection did not admit this Send. The optimistic sidebar
-      // count is not server authority, so remove exactly this Send's bump;
-      // otherwise a later accepted row at index 0 can look older than the
-      // failed optimistic row and be mistaken for prior history.
-      if(!e||e.status===undefined||e.status===null) return;
+      // A statusful rejection or confirmed-unadmitted lost response did not
+      // admit this Send. Remove exactly this Send's optimistic count bump;
+      // otherwise a later accepted row can be mistaken for prior history.
+      if(!confirmedUnadmittedStart&&(!e||e.status===undefined||e.status===null)) return;
       if(_preSendMessageCount===null||_optimisticMessageCountBump<=0) return;
       if(!S.session||S.session.session_id!==activeSid) return;
       const currentCount=Number(S.session.message_count);
