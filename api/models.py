@@ -6492,33 +6492,36 @@ def _normalize_persisted_reasoning_effort(value):
     return str(value).strip().lower() if value is not None else None
 
 
-def _persisted_reasoning_effort(path):
-    """The sidecar's persisted ``reasoning_effort`` (#7881).
+_SIDECAR_FIELD_ABSENT = object()
+
+
+def _persisted_sidecar_field(path, key, *, warn_label):
+    """Read one top-level sidecar ``key`` with the shared absence contract (#7881).
 
     The bounded metadata prefix answers the common case. A prefix MISS --
     metadata past the 1 MiB budget (a large pending prompt or compression
     summary), a truncated, corrupt or unreadable prefix, or a prefix without
     the key -- is not an absence, so the whole sidecar is parsed instead.
     Only a missing file or a parsed sidecar without the key returns
-    ``_REASONING_EFFORT_ABSENT``; a sidecar whose content is not a JSON object
-    holds no recoverable value and counts as absent too. A sidecar that exists
-    but cannot be read raises OSError, so save() fails closed instead of
-    writing a value it could not compare.
+    ``_SIDECAR_FIELD_ABSENT``; a sidecar whose content is not a JSON object
+    holds no recoverable value and counts as absent too (with a warning). A
+    sidecar that exists but cannot be read raises OSError, so save() fails
+    closed instead of writing a value it could not compare.
     """
     parsed = None
     try:
         raw = _read_metadata_json_prefix(path)
         parsed = json.loads(raw) if raw else None
     except FileNotFoundError:
-        return _REASONING_EFFORT_ABSENT
+        return _SIDECAR_FIELD_ABSENT
     except (OSError, ValueError):
         parsed = None
-    if isinstance(parsed, dict) and 'reasoning_effort' in parsed:
-        return _normalize_persisted_reasoning_effort(parsed['reasoning_effort'])
+    if isinstance(parsed, dict) and key in parsed:
+        return parsed[key]
     try:
         text = Path(path).read_text(encoding='utf-8')
     except FileNotFoundError:
-        return _REASONING_EFFORT_ABSENT
+        return _SIDECAR_FIELD_ABSENT
     except UnicodeDecodeError:
         text = None
     data = None
@@ -6529,12 +6532,20 @@ def _persisted_reasoning_effort(path):
             data = None
     if not isinstance(data, dict):
         logger.warning(
-            "session sidecar %s is not a JSON object; no persisted reasoning effort to keep", path,
+            "session sidecar %s is not a JSON object; no persisted %s to keep", path, warn_label,
         )
+        return _SIDECAR_FIELD_ABSENT
+    if key not in data:
+        return _SIDECAR_FIELD_ABSENT
+    return data[key]
+
+
+def _persisted_reasoning_effort(path):
+    """The sidecar's persisted ``reasoning_effort`` (#7881)."""
+    value = _persisted_sidecar_field(path, 'reasoning_effort', warn_label="reasoning effort")
+    if value is _SIDECAR_FIELD_ABSENT:
         return _REASONING_EFFORT_ABSENT
-    if 'reasoning_effort' not in data:
-        return _REASONING_EFFORT_ABSENT
-    return _normalize_persisted_reasoning_effort(data['reasoning_effort'])
+    return _normalize_persisted_reasoning_effort(value)
 
 
 def _persisted_reasoning_effort_inherited(path):
@@ -6542,34 +6553,14 @@ def _persisted_reasoning_effort_inherited(path):
 
     Same absence contract as :func:`_persisted_reasoning_effort`: only a
     missing file or a parsed sidecar without the key returns
-    ``_REASONING_EFFORT_ABSENT`` (legacy sidecars predate the flag). A sidecar
-    that exists but cannot be read raises OSError so save() fails closed.
+    ``_REASONING_EFFORT_ABSENT`` (legacy sidecars predate the flag).
     """
-    parsed = None
-    try:
-        raw = _read_metadata_json_prefix(path)
-        parsed = json.loads(raw) if raw else None
-    except FileNotFoundError:
+    value = _persisted_sidecar_field(
+        path, 'reasoning_effort_inherited', warn_label="reasoning effort flag"
+    )
+    if value is _SIDECAR_FIELD_ABSENT:
         return _REASONING_EFFORT_ABSENT
-    except (OSError, ValueError):
-        parsed = None
-    if isinstance(parsed, dict) and 'reasoning_effort_inherited' in parsed:
-        return bool(parsed['reasoning_effort_inherited'])
-    try:
-        text = Path(path).read_text(encoding='utf-8')
-    except FileNotFoundError:
-        return _REASONING_EFFORT_ABSENT
-    except UnicodeDecodeError:
-        text = None
-    data = None
-    if text is not None:
-        try:
-            data = json.loads(text)
-        except ValueError:
-            data = None
-    if not isinstance(data, dict) or 'reasoning_effort_inherited' not in data:
-        return _REASONING_EFFORT_ABSENT
-    return bool(data['reasoning_effort_inherited'])
+    return bool(value)
 
 
 _SHARE_FIELDS_ABSENT = object()
