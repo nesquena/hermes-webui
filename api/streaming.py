@@ -15521,11 +15521,10 @@ def _run_agent_streaming(
                 _SKILL_HOME_MODULE_PATCH_LOCK.acquire()
                 _acquired_streaming_skill_home_patch_lock = True
 
-        # The terminal tool reads this turn's own settings, not whichever chat
-        # mirrored its settings into os.environ last. Installed after the home
-        # override above; reset before it in the outer finally. Before the env
-        # mutation below, so that the server's own values are copied first.
-        _turn_terminal_scope = _install_turn_terminal_scope(_profile_home, s.workspace, session_id, keep_cwd=True)
+        # Before the env mutation below, so that these are the server's own values.
+        from api.profiles import _remember_server_env
+
+        _remember_server_env()
 
         # Still set process-level env as fallback for tools that bypass thread-local
         # Acquire lock only for the env mutation, then release before the agent runs.
@@ -15584,6 +15583,13 @@ def _run_agent_streaming(
             discover_mcp_tools()
         except Exception:
             pass  # MCP not available or not configured — non-fatal
+
+        # The terminal tool reads this turn's own settings, not whichever chat
+        # mirrored its settings into os.environ last. Installed after the home
+        # override above; reset before it in the outer finally. After the MCP
+        # discovery, where the Agent loads the secret sources of the profile the
+        # server runs as, so that a source added while it runs is in there.
+        _turn_terminal_scope = _install_turn_terminal_scope(_profile_home, s.workspace, session_id, keep_cwd=True)
 
         # Register a gateway-style notify callback so the approval system can
         # push the `approval` SSE event the moment a dangerous command is

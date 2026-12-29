@@ -17,7 +17,7 @@ import re
 import shutil
 import sys
 import threading
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -1519,7 +1519,6 @@ def _profile_config_terminal_env(home: Path, dotenv: dict[str, str]) -> dict[str
 
 _server_env: dict[str, str] | None = None
 _server_env_lock = threading.Lock()
-_server_sources_lock = threading.Lock()
 
 
 def _remember_server_env() -> dict[str, str]:
@@ -1547,29 +1546,19 @@ def update_server_env(env_path: Path, key: str, value: str | None) -> None:
         server[key] = value
 
 
-def _secret_source_values(home: Path, *, server: bool = False, fetch: bool = True) -> tuple[dict[str, str], dict[str, str]]:
-    """What the profile's configured secret sources supply: values that fill gaps, then those set over its ``.env``.
+def _secret_source_values(home: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """What the profile's secret sources supplied: values that fill gaps, then those set over its ``.env``.
 
-    The Agent fetches them once per profile. For the profile the server runs as, its own load also puts
-    them in ``os.environ``, but skips that once they count as fetched. So a fetch made here first is forgotten,
-    under a lock: another chat must not look in between and find nothing. Without *fetch*, only what the
-    Agent has loaded already.
+    Only what the Agent has loaded. A fetch here would keep the Agent's own first load from putting the values
+    in ``os.environ``, and a slow or failing source would hold up more chats.
     """
     from hermes_cli import env_loader
 
-    # An older Agent has neither function: it can't say whether they are loaded, nor which ones win.
-    ready = getattr(env_loader, 'secret_sources_ready', env_loader.get_secret_source_values)
     record = getattr(env_loader, 'get_secret_source_record', None)
-    with _server_sources_lock if server and fetch else nullcontext():
-        fetch = fetch and not (server and ready(home))
-        if fetch:
-            env_loader.hydrate_profile_secret_sources(home)
-        if record:
-            values, over = record(home)
-        else:
-            values = over = env_loader.get_secret_source_values(home)
-        if server and fetch:
-            env_loader.reset_secret_source_cache(home)
+    if record:
+        values, over = record(home)
+    else:  # an older Agent can't say which ones go over the .env
+        values = over = env_loader.get_secret_source_values(home)
     return {k: v for k, v in values.items() if k not in over}, {k: v for k, v in values.items() if k in over}
 
 
@@ -1614,8 +1603,7 @@ def turn_terminal_env(home: Path, chat_env: dict[str, str] | None = None) -> dic
     home = Path(home).expanduser()
     server_home = Path(_resolve_profile_home_for_name(_active_profile)).expanduser()
     is_server = home.resolve() == server_home.resolve()
-    # As on master, a chat of another profile doesn't wait for a source the server's profile gained since the start.
-    fills, over = _secret_source_values(server_home, server=True, fetch=is_server)
+    fills, over = _secret_source_values(server_home)
     server = {**server_env, **{k: v for k, v in fills.items() if not server_env.get(k)}}
     # What a reference can name. A key saved since the start doesn't replace one that a source sets.
     lookup = {**server, **over, **(chat_env or {})}
@@ -1658,7 +1646,7 @@ def turn_terminal_env(home: Path, chat_env: dict[str, str] | None = None) -> dic
         merged = settings(_deep_merge(profile, admin_config))
         pinned = {k: v for k, v in merged.items() if k in pinned}
     if is_server:
-        config = merged  # here a null from the administrator removes the profile's setting
+        config = merged  # a null from the administrator removes a setting only the Agent passes on
 
     # In the profile the server runs as, config.yaml goes over the .env; in any other, under it.
     own = {**env, **config} if is_server else {**fills, **config, **env}

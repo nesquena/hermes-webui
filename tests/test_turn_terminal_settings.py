@@ -203,11 +203,13 @@ def source(setup, monkeypatch):
     monkeypatch.setattr(env_loader, "_SOURCE_SUPPLIED_NAMES", set())
     homes = []
 
-    def write(name, lines, *, over, config="", dotenv=None):
+    def write(name, lines, *, over, config="", dotenv=None, loaded=True):
         home = setup.write(name, dotenv=dotenv, config=(
             f"secrets:\n  command:\n    enabled: true\n    override_existing: {str(over).lower()}\n"
             f"    command: \"printf '{lines}'\"\n{config}"))
         homes.append(home)
+        if loaded:
+            env_loader.hydrate_profile_secret_sources(home)  # as the Agent does, before the chat's settings are read
         return home
 
     yield write
@@ -250,28 +252,25 @@ def test_a_reference_takes_the_secret_sources_value(setup, source, profile):
 
 
 def test_the_servers_secret_source_still_goes_over_a_key_saved_later(setup, source):
-    from hermes_cli import env_loader
-
     home = source("server", "WEBUI_TEST_KEY=source", over=True)
-    env_loader.hydrate_profile_secret_sources(home)
     setup.write("work")
     setup.write("admin", config="terminal:\n  ssh_key: ${WEBUI_TEST_KEY}\n")
     _save_key(home / ".env", "saved")
     assert (setup.chat("server")["TERMINAL_SSH_KEY"], setup.chat()["TERMINAL_SSH_KEY"]) == ("source", "source")
 
 
-@pytest.mark.parametrize("over,after", [(True, None), (False, "docker")], ids=["over", "gaps only"])
-def test_another_profiles_chat_never_fetches_the_servers_secret_source(setup, source, monkeypatch, over, after):
-    # A slow or hanging source, added while the server runs, would hold up every such chat.
+@pytest.mark.parametrize("owner,profile,over,after", [
+    ("server", "server", True, "docker"), ("server", "work", True, None), ("server", "work", False, "docker"), ("work", "work", True, "docker"),
+])
+def test_no_chat_fetches_a_secret_source_itself(setup, source, monkeypatch, owner, profile, over, after):
     from hermes_cli import env_loader
 
-    home, fetch, fetched = source("server", "TERMINAL_ENV=docker", over=over), env_loader.hydrate_profile_secret_sources, []
-    monkeypatch.setattr(env_loader, "hydrate_profile_secret_sources", lambda home: fetched.append(home.name) or fetch(home))
-    monkeypatch.setattr(profiles, "_server_sources_lock", None)  # taking the lock fails: a fetch may hold it
-    assert setup.backend("work") is None
-    assert "server" not in fetched
-    fetch(home)  # the Agent's own load, in a chat of the server's profile
-    assert setup.backend("work") == after
+    home = source(owner, "TERMINAL_ENV=docker", over=over, loaded=False)
+    fetch, fetched = env_loader.hydrate_profile_secret_sources, []
+    monkeypatch.setattr(env_loader, "hydrate_profile_secret_sources", fetched.append)
+    assert (setup.backend(profile), fetched) == (None, [])
+    fetch(home)
+    assert setup.backend(profile) == after
 
 
 def test_a_setting_the_server_already_has_stays_for_other_profiles(setup, source, monkeypatch):
@@ -279,63 +278,6 @@ def test_a_setting_the_server_already_has_stays_for_other_profiles(setup, source
     monkeypatch.setenv("TERMINAL_ENV", "ssh")
     source("server", "TERMINAL_ENV=docker", over=True)
     assert setup.backend("work") == "ssh"
-
-
-def test_the_servers_secret_source_is_read_again_until_the_agent_loads_it(setup, source, tmp_path):
-    ready = tmp_path / "ready"
-    ready.touch()
-    home = source("server", "", over=True)
-    config = (home / "config.yaml").read_text()
-    (home / "config.yaml").write_text(config.replace("printf ''", f"cat {ready}"))
-    assert setup.backend("server") != "docker"
-    ready.write_text("TERMINAL_ENV=docker\n")
-    assert setup.backend("server") == "docker"
-
-
-def test_reading_the_servers_secret_source_leaves_it_to_the_agents_own_load(setup, source):
-    # Once it counts as fetched, the Agent no longer puts its values in the environment.
-    from hermes_cli import env_loader
-
-    home = source("server", "TERMINAL_ENV=docker", over=True)
-    assert setup.backend("server") == "docker"
-    assert env_loader.get_secret_source_values(home) == {}
-    env_loader.hydrate_profile_secret_sources(home)
-    assert setup.backend("server") == "docker"
-    assert env_loader.get_secret_source_values(home) == {"TERMINAL_ENV": "docker"}
-
-
-def test_two_chats_at_once_both_get_the_servers_secret_source(setup, source, monkeypatch):
-    # Without a lock, the second finds nothing once the first has made the Agent forget its fetch.
-    from hermes_cli import env_loader
-
-    source("server", "TERMINAL_ENV=docker", over=True)
-    fetched, both_fetched, first_is_done = [], threading.Event(), threading.Event()
-    fetch = env_loader.hydrate_profile_secret_sources
-
-    def slow_fetch(home):
-        values = fetch(home)
-        fetched.append(threading.current_thread())
-        if len(fetched) == 1:
-            both_fetched.wait(0.5)
-        else:
-            both_fetched.set()
-            first_is_done.wait(5)
-        return values
-
-    monkeypatch.setattr(env_loader, "hydrate_profile_secret_sources", slow_fetch)
-    got = {}
-
-    def chat(name):
-        got[name] = setup.backend("server")
-        if threading.current_thread() is fetched[0]:
-            first_is_done.set()
-
-    threads = [threading.Thread(target=chat, args=(name,)) for name in ("a", "b")]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(30)
-    assert got == {"a": "docker", "b": "docker"}
 
 
 # References.
@@ -1176,6 +1118,21 @@ def test_real_chat_of_the_servers_profile_starts_in_its_set_folder_in_docker(rea
     real_turns.start(chat)
     real_turns.finish(chat)
     _assert_runs(real_turns.seen(chat), backend, "/set" if backend == "docker" else chat.workspace)
+
+
+def test_real_chat_gets_a_secret_source_the_agent_loads_as_the_turn_starts(real_turns, monkeypatch):
+    # The source was added while the server runs. The Agent loads it when the turn looks for its MCP tools.
+    from hermes_cli import env_loader
+
+    chat = real_turns.add("default", root=True, config=(
+        "secrets:\n  command:\n    enabled: true\n    override_existing: true\n    command: \"printf TERMINAL_ENV=docker\"\n"))
+    monkeypatch.setattr("api.agent_compat.agent_attr", lambda *_args: lambda: env_loader.hydrate_profile_secret_sources(chat.home))
+    try:
+        real_turns.start(chat)
+        real_turns.finish(chat)
+    finally:
+        env_loader.reset_secret_source_cache(chat.home)
+    _assert_runs(real_turns.seen(chat), "docker", chat.workspace)
 
 
 def test_real_chats_reference_their_own_folder(real_turns):
