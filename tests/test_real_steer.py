@@ -712,6 +712,16 @@ class TestFrontendWiring:
               }};
             }}
             let inner = makeElement('div');
+            let _loadSessionGeneration = 1;
+            function _scrollContentOwnerIsCurrent(owner) {{
+              return !!(owner && globalThis.S && globalThis.S.session &&
+                globalThis.S.session.session_id === owner.sessionId &&
+                _loadSessionGeneration === owner.loadGeneration);
+            }}
+            function appendScrollContent(target, node, opts) {{
+              if(!_scrollContentOwnerIsCurrent(opts.owner)) return null;
+              target.appendChild(node);
+            }}
             const document = {{
               getElementById(id){{return id==='msgInner'?inner:null;}},
               createElement: makeElement,

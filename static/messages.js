@@ -8162,6 +8162,11 @@ function _wireSSE(source){
         const txt=String(d.text||'').trim();
         const _steerId=d.steer_id?String(d.steer_id):null;
         if(!txt||sid!==activeSid) return;
+        const _scrollOwner={
+          sessionId:sid,
+          loadGeneration:typeof _loadSessionGeneration==='number'?_loadSessionGeneration:null
+        };
+        if(!_scrollContentOwnerIsCurrent(_scrollOwner)) return;
         if(typeof _steerIsDeleted==='function'&&_steerIsDeleted(sid,txt,_steerId)) return;
         const _phase=d.phase||'drain';
         if(_phase==='acceptance'){
@@ -8277,9 +8282,7 @@ function _wireSSE(source){
               _box.appendChild(_badge);
               _box.appendChild(_body);
               if(typeof appendScrollContent==='function'){
-                appendScrollContent(_blocks,_box,{follow:_nearBottomNow()});
-              }else{
-                _blocks.appendChild(_box);
+                appendScrollContent(_blocks,_box,{follow:_nearBottomNow(),owner:_scrollOwner});
               }
               // Issue #9520: the steer is a display boundary. Reset at the
               // current assistantText length, then eagerly create the fresh
@@ -8337,12 +8340,12 @@ function _wireSSE(source){
               const _streaming=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy));
               const _ownsPane=typeof S!=='undefined'&&S&&S.session&&S.session.session_id===activeSid&&S.activeStreamId===streamId;
               const _sourceOpen=!source||typeof source.readyState!=='number'||source.readyState===1;
-              if(!_el||!_streaming||!_ownsPane||!_sourceOpen||!_canFollowMessageTail()) return;
+              if(!_el||!_streaming||!_ownsPane||!_sourceOpen||!_canFollowMessageTail()||!_scrollContentOwnerIsCurrent(_scrollOwner)) return;
               if(_el.scrollHeight-_el.scrollTop-_el.clientHeight>250) return;
               // Cancel any converged-but-short chase + re-pin + glide to the real
               // bottom; _smoothFollowRAF becomes 0 so the recheck is allowed to glide.
               if(typeof _moveMessages==='function'){
-                _moveMessages(_el.scrollHeight-_el.clientHeight,{asBottom:true,chase:true,pin:false});
+                _moveMessages(_el.scrollHeight-_el.clientHeight,{asBottom:true,chase:true,pin:false,owner:_scrollOwner});
               }
               if(typeof _scheduleBottomRecheck==='function') _scheduleBottomRecheck(_el);
             }catch(_){}

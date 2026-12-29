@@ -31,6 +31,13 @@ def test_append_scroll_content_delegates_follow_to_glide_and_preserves_unpinned(
     const scroller={scrollHeight:1000,clientHeight:100,scrollTop:900};
     const target={children:[],appendChild(node){this.children.push(node);scroller.scrollHeight+=100;}};
     const document={getElementById(id){return id==='messages'?scroller:null;}};
+    const S={session:{session_id:'sess'}};
+    let _loadSessionGeneration=1;
+    function _scrollContentOwnerIsCurrent(owner){
+      return !!(owner && S.session && S.session.session_id===owner.sessionId &&
+        _loadSessionGeneration===owner.loadGeneration);
+    }
+    const owner={sessionId:'sess',loadGeneration:1};
     let _scrollPinned=true, _messageUserUnpinned=false;
     let _lastScrollTop=0, _lastMessageClientHeight=0, _nearBottomCount=0;
     let _programmaticScroll=false, _programmaticScrollSetAt=0;
@@ -44,10 +51,10 @@ def test_append_scroll_content_delegates_follow_to_glide_and_preserves_unpinned(
     function _recentMessageKeyScrollIntent(){return false;}
     """ + api + r"""
     const node={id:'row'};
-    appendScrollContent(target,node,{follow:true});
+    appendScrollContent(target,node,{follow:true,owner});
     const pinned={scrollTop:scroller.scrollTop,moves:moves.slice(),children:target.children.length};
     _scrollPinned=false; _messageUserUnpinned=true; scroller.scrollTop=400;
-    appendScrollContent(target,node,{follow:true});
+    appendScrollContent(target,node,{follow:true,owner});
     const unpinned={scrollTop:scroller.scrollTop,moves:moves.length,children:target.children.length};
     console.log(JSON.stringify({pinned,unpinned}));
     """
@@ -76,6 +83,13 @@ def test_steer_recovery_appends_through_scroll_content_api():
       getElementById(id){return id==='msgInner'?inner:id==='messages'?scroller:null;},
       createElement(tag){return {tag,children:[],appendChild(node){this.children.push(node);},addEventListener(){},remove(){}};}
     };
+    const S={session:{session_id:'sess'}};
+    let _loadSessionGeneration=1;
+    function _scrollContentOwnerIsCurrent(owner){
+      return !!(owner && S.session && S.session.session_id===owner.sessionId &&
+        _loadSessionGeneration===owner.loadGeneration);
+    }
+    const owner={sessionId:'sess',loadGeneration:1};
     function t(value){return value;}
     function _steerFailureMessageKey(value){return value;}
     function _steerFallbackIsDeadRun(value){return false;}
@@ -85,7 +99,7 @@ def test_steer_recovery_appends_through_scroll_content_api():
     function _smoothFollowBottom(){legacyCalls.push('chase');}
     function scrollToBottom(){legacyCalls.push('bottom');}
     """ + recovery + r"""
-    _showSteerRecovery('message',false,'fallback');
+    _showSteerRecovery('message',false,'fallback',owner);
     console.log(JSON.stringify({apiCalls:apiCalls.length,legacyCalls:legacyCalls.length,appended:!!inner.node,follow:apiCalls[0]?.opts?.follow}));
     """
     result = _run_node(src)
@@ -102,6 +116,102 @@ def test_deferred_glide_retry_preserves_new_reader_intent():
     src = r"""
     const el={scrollHeight:1000,clientHeight:100,scrollTop:900};
     const target={appendChild(node){el.scrollHeight+=100;}};
+    const document={getElementById(id){return id==='messages'?el:null;}};
+    const window={_autoScrollFollow:true};
+    const S={session:{session_id:'sess'}};
+    let _loadSessionGeneration=1;
+    function _scrollContentOwnerIsCurrent(owner){
+      return !!(owner && S.session && S.session.session_id===owner.sessionId &&
+        _loadSessionGeneration===owner.loadGeneration);
+    }
+    const owner={sessionId:'sess',loadGeneration:1};
+    let _scrollPinned=true, _messageUserUnpinned=false;
+    let _lastScrollTop=900, _lastMessageClientHeight=100, _nearBottomCount=0;
+    let _programmaticScroll=false, _programmaticScrollSetAt=0;
+    let _smoothFollowRAF=0, _smoothFollowVel=0, _smoothFollowAccel=0;
+    let _lastMessageWheelIntentMs=-Infinity, _lastMessageScrollIntentMs=-Infinity;
+    let _lastMessageKeyScrollIntentMs=-Infinity, _lastMessageTouchScrollIntentMs=-Infinity;
+    let _messageTouchScrollActive=false, _scrollbarDragActive=false;
+    const performance={now(){return 1000;}};
+    const raf=[];
+    function requestAnimationFrame(cb){raf.push(cb);return raf.length;}
+    function cancelAnimationFrame(id){}
+    function _deferClearProgrammaticScroll(){}
+    function _recentNonMessageScrollIntent(){return false;}
+    function _recentMessageScrollIntent(){return false;}
+    function _recentMessageTouchScrollIntent(){return false;}
+    function _recentMessageWheelIntent(){return false;}
+    function _recentMessageKeyScrollIntent(){return false;}
+    function _smoothFollowBottom(){throw new Error('instant path should not start a chase');}
+    """ + move + "\n" + api + r"""
+    appendScrollContent(target,{}, {follow:true,instant:true,owner});
+    // A reader scrolls up after the immediate move but before the rAF retry.
+    el.scrollTop=400; _scrollPinned=false; _messageUserUnpinned=true;
+    const retry=raf.shift();
+    if(retry) retry();
+    console.log(JSON.stringify({top:el.scrollTop,pinned:_scrollPinned,unpinned:_messageUserUnpinned,pending:raf.length}));
+    """
+    result = _run_node(src)
+    assert result["top"] == 400, "the deferred retry must not overwrite new reader position"
+    assert result["pinned"] is False and result["unpinned"] is True
+    assert result["pending"] == 0
+
+
+@_node_tests
+def test_append_scroll_content_rejects_stale_owner_and_detached_target():
+    api = function_body(UI_JS, "appendScrollContent")
+    src = r"""
+    const S={session:{session_id:'a'}};
+    let _loadSessionGeneration=1;
+    function _scrollContentOwnerIsCurrent(owner){
+      return !!(owner && S.session && S.session.session_id===owner.sessionId &&
+        _loadSessionGeneration===owner.loadGeneration);
+    }
+    const scroller={scrollHeight:1000,clientHeight:100,scrollTop:900,contains(){return true;}};
+    const makeTarget=()=>({isConnected:true,children:[],appendChild(node){this.children.push(node);}});
+    const oldTarget=makeTarget(), newTarget=makeTarget(), detachedTarget=makeTarget();
+    const document={getElementById(id){return id==='messages'?scroller:null;}};
+    let _scrollPinned=false, _messageUserUnpinned=true;
+    function _moveMessages(){}
+    """ + api + r"""
+    const owner={sessionId:'a',loadGeneration:1};
+    appendScrollContent(oldTarget,{id:'valid'},{follow:false,owner});
+    const valid=oldTarget.children.length;
+    S.session.session_id='b'; _loadSessionGeneration=2;
+    appendScrollContent(newTarget,{id:'switch'},{follow:false,owner});
+    const afterSwitch=newTarget.children.length;
+    S.session.session_id='a'; _loadSessionGeneration=3;
+    appendScrollContent(newTarget,{id:'reload'},{follow:false,owner});
+    const afterReload=newTarget.children.length;
+    const currentOwner={sessionId:'a',loadGeneration:3};
+    detachedTarget.isConnected=false;
+    appendScrollContent(detachedTarget,{id:'detached'},{follow:false,owner:currentOwner});
+    const afterDetached=detachedTarget.children.length;
+    appendScrollContent(newTarget,{id:'missing'},{follow:false});
+    const afterMissing=newTarget.children.length;
+    console.log(JSON.stringify({valid,afterSwitch,afterReload,afterDetached,afterMissing}));
+    """
+    result = _run_node(src)
+    assert result == {
+        "valid": 1,
+        "afterSwitch": 0,
+        "afterReload": 0,
+        "afterDetached": 0,
+        "afterMissing": 0,
+    }, result
+
+
+@_node_tests
+def test_deferred_glide_retry_rejects_stale_load_generation():
+    move = function_body(UI_JS, "_moveMessages")
+    src = r"""
+    const S={session:{session_id:'a'}};
+    let _loadSessionGeneration=1;
+    function _scrollContentOwnerIsCurrent(owner){
+      return !!(owner && S.session && S.session.session_id===owner.sessionId &&
+        _loadSessionGeneration===owner.loadGeneration);
+    }
+    const el={scrollHeight:1000,clientHeight:100,scrollTop:900};
     const document={getElementById(id){return id==='messages'?el:null;}};
     const window={_autoScrollFollow:true};
     let _scrollPinned=true, _messageUserUnpinned=false;
@@ -122,15 +232,64 @@ def test_deferred_glide_retry_preserves_new_reader_intent():
     function _recentMessageWheelIntent(){return false;}
     function _recentMessageKeyScrollIntent(){return false;}
     function _smoothFollowBottom(){throw new Error('instant path should not start a chase');}
-    """ + move + "\n" + api + r"""
-    appendScrollContent(target,{}, {follow:true,instant:true});
-    // A reader scrolls up after the immediate move but before the rAF retry.
-    el.scrollTop=400; _scrollPinned=false; _messageUserUnpinned=true;
+    """ + move + r"""
+    const owner={sessionId:'a',loadGeneration:1};
+    _moveMessages(900,{instant:true,pin:true,asBottom:true,owner});
+    const afterImmediate=el.scrollTop;
+    _loadSessionGeneration=2;
+    el.scrollHeight=2000;
     const retry=raf.shift();
     if(retry) retry();
-    console.log(JSON.stringify({top:el.scrollTop,pinned:_scrollPinned,unpinned:_messageUserUnpinned,pending:raf.length}));
+    console.log(JSON.stringify({afterImmediate,afterRetry:el.scrollTop,pending:raf.length}));
     """
     result = _run_node(src)
-    assert result["top"] == 400, "the deferred retry must not overwrite new reader position"
-    assert result["pinned"] is False and result["unpinned"] is True
-    assert result["pending"] == 0
+    assert result["afterImmediate"] == 900, result
+    assert result["afterRetry"] == 900, "a stale generation must not move the transcript"
+    assert result["pending"] == 0, result
+
+
+@_node_tests
+def test_smooth_follow_chase_rejects_stale_owner():
+    fn_src = function_body(UI_JS, "_smoothFollowBottom")
+    consts = "\n".join(re.findall(r"^(?:const GLIDE_[A-Z_]+|const READER_DIRECTION_WINDOW_MS)=[\d.]+;", UI_JS, re.M))
+    src = r"""
+    let pending=[]; let raf=0;
+    global.requestAnimationFrame=(cb)=>{pending.push(cb);return ++raf;};
+    global.cancelAnimationFrame=()=>{};
+    let now=0;
+    global.performance={now:()=>now};
+    global.window={_autoScrollFollow:true};
+    let _messageUserUnpinned=false; let _scrollPinned=true;
+    let _lastScrollTop=null; let _lastMessageClientHeight=100;
+    let _smoothFollowRAF=0; let _smoothFollowVel=0; let _smoothFollowAccel=0;
+    let _programmaticScroll=false; let _programmaticScrollSetAt=0;
+    let _readerScrollDir=0; let _readerScrollDirMs=-Infinity;
+    const S={session:{session_id:'a'},activeStreamId:'stream',busy:true};
+    let _loadSessionGeneration=1;
+    function _scrollContentOwnerIsCurrent(owner){
+      return !!(owner && S.session && S.session.session_id===owner.sessionId &&
+        _loadSessionGeneration===owner.loadGeneration);
+    }
+    function _recentNonMessageScrollIntent(){return false;}
+    function _recentMessageScrollIntent(){return false;}
+    function _recentMessageTouchScrollIntent(){return false;}
+    function _recentMessageWheelIntent(){return false;}
+    function _recentMessageKeyScrollIntent(){return false;}
+    const _msgInner={appendChild(c){c.parentNode=_msgInner;}};
+    const el={scrollHeight:1000,clientHeight:300,scrollTop:0,querySelector:(s)=>(s==='.messages-inner'?_msgInner:null)};
+    global.document={createElement:()=>({className:'',style:{},setAttribute(){},parentNode:null}),getElementById:()=>null};
+    """ + consts + "\n" + fn_src + r"""
+    const owner={sessionId:'a',loadGeneration:1};
+    _smoothFollowBottom(el,null,false,owner);
+    const initialTop=el.scrollTop;
+    _loadSessionGeneration=2;
+    el.scrollHeight=2000;
+    const cb=pending.shift();
+    if(cb)cb();
+    console.log(JSON.stringify({initialTop,afterRetry:el.scrollTop,pending:pending.length,raf:_smoothFollowRAF}));
+    """
+    result = _run_node(src)
+    assert result["afterRetry"] == result["initialTop"], "a stale chase frame must not write"
+    move = function_body(UI_JS, "_moveMessages")
+    assert "_smoothFollowBottom(el, null, false, owner)" in move
+    assert "_smoothFollowBottom(el, y, !opts.asBottom, owner)" in move

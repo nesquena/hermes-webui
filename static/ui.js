@@ -10588,7 +10588,9 @@ const GLIDE_CREEP_VEL=15;
 // is hundreds-to-thousands of px.
 const GLIDE_FLOOR_RESET_PX=60;
 // !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
-function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
+function _smoothFollowBottom(el, fixedTarget, stopOnConverge, owner){
+  const ownerIsCurrent=()=>!owner || (typeof _scrollContentOwnerIsCurrent==='function'&&_scrollContentOwnerIsCurrent(owner));
+  if(!ownerIsCurrent())return;
   // A chase is already gliding toward the tail. Let it continue and pick up the
   // new tail on its next frame instead of cancel-and-restart — restarting resets
   // the frame timer and stutters the glide on every token. The velocity persists
@@ -10618,6 +10620,7 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
   let _last=0;
 // !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
   const step=(ts)=>{
+    if(!ownerIsCurrent()){_smoothFollowRAF=0;return;}
     if(_messageUserUnpinned||!_scrollPinned){ _smoothFollowRAF=0; return; }
     // P1 fix: Check window._autoScrollFollow — if disabled, stop the chase.
     if(typeof window!=='undefined' && window._autoScrollFollow===false){ _smoothFollowRAF=0; return; }
@@ -10641,6 +10644,7 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
   // !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
       const retry=()=>{
           el.__smoothIntentRetryPending=false;
+          if(!ownerIsCurrent())return;
           if(_smoothFollowRAF||_messageUserUnpinned||!_scrollPinned) return;
           const currentSid=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||'';
           if(retrySid&&currentSid!==retrySid) return;
@@ -10653,7 +10657,7 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
             return;
           }
           if(typeof window!=='undefined'&&window._autoScrollFollow===false) return;
-          _smoothFollowBottom(el);
+          _smoothFollowBottom(el, null, null, owner);
         };
         setTimeout(retry,retryDelay);
       }
@@ -11288,6 +11292,9 @@ function scrollIfPinned(){
 // !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _moveMessages(target, opts){
   opts=opts||{};
+  const owner=opts.owner||null;
+  const ownerIsCurrent=()=>!owner || (typeof _scrollContentOwnerIsCurrent==='function'&&_scrollContentOwnerIsCurrent(owner));
+  if(!ownerIsCurrent())return;
   const el=document.getElementById('messages');
   if(!el) return;
   const instant=!!opts.instant;
@@ -11313,6 +11320,7 @@ function _moveMessages(target, opts){
   if(_smoothFollowRAF&&!keepChase){ cancelAnimationFrame(_smoothFollowRAF); _smoothFollowRAF=0; }
   if(!keepChase) { _smoothFollowVel=0; _smoothFollowAccel=0; }
   const doMove=()=>{
+    if(!ownerIsCurrent())return;
     // Re-read geometry at every invocation, including the rAF retry.
     const currentMaxTop=Math.max(0, el.scrollHeight-el.clientHeight);
     const currentTarget=opts.asBottom?currentMaxTop:target;
@@ -11330,9 +11338,9 @@ function _moveMessages(target, opts){
       if(opts.chase){
         // Streaming follow: chase the GROWING tail (the chase re-reads scrollHeight
         // each frame) with the bottom-oriented stop.
-        _smoothFollowBottom(el, null, false);
+        _smoothFollowBottom(el, null, false, owner);
       } else {
-        _smoothFollowBottom(el, y, !opts.asBottom);
+        _smoothFollowBottom(el, y, !opts.asBottom, owner);
       }
     }
   };
@@ -11342,6 +11350,7 @@ function _moveMessages(target, opts){
   // the reader unpinned mid-move (or this is an unpinned restore), just defer.
 // !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
   requestAnimationFrame(()=>{
+    if(!ownerIsCurrent()){_deferClearProgrammaticScroll();return;}
     const currentEl=document.getElementById('messages');
     const pinChanged=typeof _scrollPinned!=='undefined'&&!_scrollPinned;
     const recentIntent=(typeof _recentNonMessageScrollIntent==='function'&&_recentNonMessageScrollIntent()) ||
@@ -11363,12 +11372,27 @@ function glideToRelative(d){ const el=document.getElementById('messages'); if(!e
 // !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function followTail(){ const el=document.getElementById('messages'); if(!el) return; _moveMessages(el.scrollHeight-el.clientHeight, {chase:true, asBottom:true}); }
 // Append scrolling content without poking scroll state at the call site.
+// The owner identifies the session and the specific load generation. The
+// target checks reject a detached or non-transcript host before the write.
+function _scrollContentOwnerIsCurrent(owner){
+  if(!owner)return false;
+  const currentSid=typeof S!=='undefined'&&S&&S.session?String(S.session.session_id||''):'';
+  const currentGeneration=typeof _loadSessionGeneration==='number'?_loadSessionGeneration:null;
+  return !!currentSid && String(owner.sessionId||'')===currentSid &&
+    currentGeneration!==null && owner.loadGeneration===currentGeneration;
+}
 // The append is one synchronous step. If following is allowed, _moveMessages
 // owns the movement and its deferred retry re-reads the current element,
 // geometry, pin/unpin state, ownership, and reader intent before writing.
 function appendScrollContent(target, node, opts){
   opts=opts||{};
   if(!target||!node) return node;
+  if(!opts.owner || typeof _scrollContentOwnerIsCurrent!=='function' ||
+     !_scrollContentOwnerIsCurrent(opts.owner)) return null;
+  if(target.isConnected===false) return null;
+  const messages=document.getElementById('messages');
+  if(!messages)return null;
+  if(typeof messages.contains==='function'&&!messages.contains(target))return null;
   const canFollow=()=>{
     const el=document.getElementById('messages');
     if(!el||opts.follow===false) return null;
@@ -11386,7 +11410,7 @@ function appendScrollContent(target, node, opts){
   const el=canFollow();
   if(el){
     const instant=!!opts.instant;
-    _moveMessages(el.scrollHeight-el.clientHeight,{asBottom:true,chase:!instant,instant,pin:false});
+    _moveMessages(el.scrollHeight-el.clientHeight,{asBottom:true,chase:!instant,instant,pin:false,owner:opts.owner});
   }
   return node;
 }

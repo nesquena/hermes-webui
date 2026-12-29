@@ -30,6 +30,11 @@ const S = {{ messages: [], activeStreamId: 'stream', busy: true,
   session: {{ session_id: 'sess' }} }};
 const activeSid = 'sess';
 const streamId = 'stream';
+let _loadSessionGeneration = 1;
+function _scrollContentOwnerIsCurrent(owner) {{
+  return !!(owner && S.session && S.session.session_id === owner.sessionId &&
+    _loadSessionGeneration === owner.loadGeneration);
+}}
 // The listener is extracted without attachLiveStream's closure. Provide its
 // segment state and helpers so the new flush boundary cannot abort silently.
 let segmentStart = 0;
@@ -63,7 +68,9 @@ console.log(JSON.stringify({{ moves: moves.length, frames, messages: S.messages.
   apiCalls: window.__apiCalls || 0, directAppends: window.__directAppends || 0,
   inlineRows: typeof blocks !== 'undefined' ? blocks.children.length : 0,
   moveOptions: moves.length ? moves[0][1] : null,
-  apiFollow: window.__apiOpts ? window.__apiOpts.follow : null }}));
+  apiFollow: window.__apiOpts ? window.__apiOpts.follow : null,
+  apiOwner: window.__apiOpts ? window.__apiOpts.owner : null,
+  moveOwner: moves.length ? moves[0][1].owner : null }}));
 """
 
 
@@ -90,6 +97,14 @@ def test_steer_delivery_does_not_move_already_unpinned_reader():
 def test_delayed_steer_scroll_does_not_move_new_chat():
     # A's callback is still queued after the visible pane switches to B.
     result = _run(after_emit="S.session.session_id='other'; S.activeStreamId='other-stream'; S.busy=true;")
+    assert result["messages"] == 1, result
+    assert result["frames"] > 0, result
+    assert result["moves"] == 0, result
+
+
+def test_delayed_steer_scroll_does_not_move_same_session_reload():
+    # The session ID stays constant, but the transcript load generation changes.
+    result = _run(after_emit="_loadSessionGeneration=2;")
     assert result["messages"] == 1, result
     assert result["frames"] > 0, result
     assert result["moves"] == 0, result
@@ -140,6 +155,7 @@ def test_steer_inline_row_uses_scroll_content_api():
     result = _run(before_emit=INLINE_STUB)
     assert result["messages"] == 1, result
     assert result["apiCalls"] == 1, result
+    assert result["apiOwner"] == {"sessionId": "sess", "loadGeneration": 1}, result
     assert result["directAppends"] == 0, result
     assert result["inlineRows"] == 1, result
 
@@ -166,3 +182,4 @@ def test_steer_delivery_delegates_without_repinning():
     assert result["moveOptions"]["pin"] is False, result
     assert result["moveOptions"]["chase"] is True, result
     assert result["moveOptions"]["asBottom"] is True, result
+    assert result["moveOwner"] == {"sessionId": "sess", "loadGeneration": 1}, result

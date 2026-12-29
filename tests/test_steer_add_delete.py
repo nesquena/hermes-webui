@@ -328,8 +328,8 @@ def test_recovery_bar_respects_manual_scroll():
     the tail clears it."""
     cmds = (REPO / "static" / "commands.js").read_text(encoding="utf-8")
     recovery = function_body(cmds, "_showSteerRecovery")
-    assert "appendScrollContent(inner,el,{follow:true})" in recovery, (
-        "recovery content must use the Glide content API"
+    assert "appendScrollContent(inner,el,{follow:true,owner})" in recovery, (
+        "recovery content must use the Glide content API with its captured owner"
     )
     ui = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
     api = function_body(ui, "appendScrollContent")

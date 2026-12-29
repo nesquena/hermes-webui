@@ -153,9 +153,9 @@ writes to them continuously.
 
 ## Glide content-append API
 
-`appendScrollContent(target, node, opts)` is the first caller-facing content-addition API. It appends one node synchronously, then re-reads current `#messages` pin/unpin and reader-intent state. If following is allowed, it delegates to `_moveMessages` with fresh post-append geometry and `pin:false`, so it does not re-pin or clear reader intent; an unpinned reader or recent reader input is not moved. Deferred movement remains owned by `_moveMessages`: each retry re-reads the current element, geometry, pin/ownership, and intent before writing. Callers must not duplicate those writes.
+`appendScrollContent(target, node, opts)` is the first caller-facing content-addition API. It requires `opts.owner` as `{sessionId, loadGeneration}`, captured before any await. Immediately before appending, it validates the current `S.session.session_id` and `_loadSessionGeneration`, and rejects a missing/stale owner or a detached/non-transcript target. It then appends one node synchronously and re-reads current `#messages` pin/unpin and reader-intent state. If following is allowed, it delegates to `_moveMessages` with fresh post-append geometry, `pin:false`, and the same owner, so it does not re-pin or clear reader intent; an unpinned reader or recent reader input is not moved. Deferred movement remains owned by `_moveMessages` and, for chases, `_smoothFollowBottom`: each retry re-reads ownership, current element, geometry, pin state, and intent before writing. Callers must not duplicate those writes.
 
-The `steer_delivered` path uses `appendScrollContent` for inline steer rows and `_moveMessages(..., {pin:false})` for deferred tail following. Its append and callback decisions re-read current element, pin/intent, and near-bottom geometry rather than reusing `_wasPinned`.
+The `steer_delivered` path uses `appendScrollContent` for inline steer rows and passes the same owner to `_moveMessages(..., {pin:false, owner})` for deferred tail following. `_showSteerRecovery` receives the owner captured when `_trySteer` starts. Append and callback decisions re-read current element, ownership, pin/intent, and near-bottom geometry rather than reusing `_wasPinned`.
 
 ## Manual verification checklist
 

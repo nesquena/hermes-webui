@@ -2452,9 +2452,10 @@ function _steerDismissRecovery(sid) {
   if (old) old.remove();
 }
 
-function _showSteerRecovery(msg, explicitSteer, fallback) {
+function _showSteerRecovery(msg, explicitSteer, fallback, owner) {
   const inner = document.getElementById('msgInner');
   if (!inner) return;
+  if(!owner || typeof _scrollContentOwnerIsCurrent!=='function' || !_scrollContentOwnerIsCurrent(owner)) return;
   const old = inner.querySelector('.steer-recovery');
   if (old) old.remove();
   const el = document.createElement('div');
@@ -2487,13 +2488,10 @@ function _showSteerRecovery(msg, explicitSteer, fallback) {
   dismissBtn.textContent = t('steer_recovery_dismiss');
   dismissBtn.addEventListener('click', () => el.remove());
   el.appendChild(dismissBtn);
-  // Append through the Glide content API. It re-reads pin/intent state and
-  // delegates any deferred tail movement to _moveMessages.
+  // Append through the Glide content API. It validates the captured owner and
+  // target immediately before writing, then delegates tail movement to Glide.
   if(typeof appendScrollContent==='function'){
-    appendScrollContent(inner,el,{follow:true});
-  }else{
-    // Node harnesses that extract this function alone still get the row.
-    inner.appendChild(el);
+    appendScrollContent(inner,el,{follow:true,owner});
   }
 }
 
@@ -2824,6 +2822,10 @@ async function _trySteer(msg, explicitSteer, attemptId){
   let result=null;
   const originalMsg=String(msg||'').trim();
   const ownerSid=(typeof S!=='undefined'&&S.session&&S.session.session_id)||null;
+  const ownerScrollContent={
+    sessionId:ownerSid,
+    loadGeneration:typeof _loadSessionGeneration==='number'?_loadSessionGeneration:null
+  };
   const ownerStreamId=(typeof S!=='undefined'&&(S.activeStreamId||(S.session&&S.session.active_stream_id)))||null;
   const pendingFilesSnapshot=typeof S!=='undefined'&&Array.isArray(S.pendingFiles)?[...S.pendingFiles]:[];
   const ownerProfile=typeof S!=='undefined'&&(S.activeProfile||'default');
@@ -3067,7 +3069,7 @@ async function _trySteer(msg, explicitSteer, attemptId){
   }
   const clearedDeadRun=deadRunFallback&&_steerClearCurrentOwnerDeadRun(ownerSid,ownerStreamId);
   if(!deadRunFallback||applyCurrentFailure)showToast(t(_steerFailureMessageKey(fallbackCode)), 3500);
-  if(_steerOwnerIsCurrent(ownerSid)&&!inflight.leftover&&(!deadRunFallback||clearedDeadRun)) _showSteerRecovery(originalMsg, explicitSteer, fallbackCode);
+  if(_steerOwnerIsCurrent(ownerSid)&&!inflight.leftover&&(!deadRunFallback||clearedDeadRun)) _showSteerRecovery(originalMsg, explicitSteer, fallbackCode, ownerScrollContent);
   return false;
 }
 
