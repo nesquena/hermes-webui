@@ -453,7 +453,7 @@ const _composerDraftLatestIntentSequenceBySid = new Map();
 const _composerDraftPostPromisesBySid = new Map();
 const _composerPendingFilesByOwner = new Map();
 const _draftSaveTimerByOwner = new Map();
-const _draftSavePendingBySid = new Map();
+const _draftSavePendingByOwner = new Map();
 let _composerDraftIntentSequence = 0;
 __COMPOSER_DRAFT_HELPERS_SRC__
 __INFLIGHT_HAS_VISIBLE_STATE_SRC__

@@ -62,17 +62,36 @@ function _composerPendingText(){
   if(!tx)return '';
   return String(tx.destinationText||'');
 }
+function _composerOwnerStateIsReadOnly(sid,profile,state,existing){
+  if(state&&typeof state.readOnly==='boolean')return state.readOnly;
+  const visible=(typeof S!=='undefined'&&S)?S.session:null;
+  if(visible&&visible.session_id===sid){
+    const visibleProfile=String(
+      visible.profile||S.activeProfile||'default'
+    ).trim()||'default';
+    if(_composerProfilesMatch(profile,visibleProfile)){
+      return typeof _isReadOnlySession==='function'
+        ?!!_isReadOnlySession(visible):false;
+    }
+  }
+  return !!(existing&&existing.readOnly);
+}
 function _rememberComposerOwnerState(sid,profile,state,generation){
   if(!sid||!state)return null;
+  const snapshotProfile=String(profile||'default').trim()||'default';
+  const key=_composerOwnerKey(sid,snapshotProfile);
+  const existing=_composerOwnerStateByKey.get(key);
   const snapshot={
     generation:Number(generation||state.generation||0),
     revision:Number(state.revision||0),
     text:String(state.text||''),
     files:[...Array.from(state.files||[]).filter(Boolean)],
-    profile:String(profile||'default').trim()||'default',
+    profile:snapshotProfile,
     session_id:sid,
+    // View-only owners keep their draft in this map only: the server rejects
+    // draft writes for them, so a late non-visible mutation must not POST.
+    readOnly:_composerOwnerStateIsReadOnly(sid,snapshotProfile,state,existing),
   };
-  const key=_composerOwnerKey(sid,snapshot.profile);
   if(_composerOwnerStateByKey.has(key))_composerOwnerStateByKey.delete(key);
   _composerOwnerStateByKey.set(key,snapshot);
   _evictComposerOwnerStates();
@@ -411,7 +430,11 @@ function _composerMutateNonVisibleOwner(kind,value,ownerSid,ownerProfile,semanti
   const current=_rememberComposerOwnerState(
     ownerSid,profile,remembered,remembered.generation
   );
-  if(typeof _saveComposerDraftNow==='function'){
+  // View-only (read-only) sessions reject every draft POST: their draft lives
+  // in the owner map only. When such an owner is no longer visible,
+  // _saveComposerDraftNow cannot see its read-only flag, so the remembered
+  // snapshot carries it and the late mutation stays browser-owned.
+  if(typeof _saveComposerDraftNow==='function'&&!(current&&current.readOnly)){
     try{
       Promise.resolve(_saveComposerDraftNow(
         ownerSid,current.text,[...current.files],'',{ownerProfile:profile}

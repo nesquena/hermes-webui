@@ -5992,3 +5992,103 @@ def test_profile_switch_flush_skips_read_only_composer_and_keeps_current_focus()
     assert flush < update, (
         "Send availability must be recomputed after the buffered reference lands"
     )
+
+
+def test_compare_and_clear_cancels_only_its_own_profiles_pending_save():
+    """#6423 review 2026-12-29: two profiles can share a session id. Retiring
+    the visible owner's draft must cancel only that owner's pending debounce —
+    not the other profile's armed save — and must leave nothing armed that
+    would resurrect the retired payload after the clear."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for the browser behavior harness")
+
+    draft_helpers = _composer_draft_helpers()
+    script = textwrap.dedent(
+        f"""
+        const S = {{
+          session:{{session_id:'shared',profile:'alpha',composer_draft:{{text:'',files:[]}}}},
+          activeProfile:'alpha',activeProfileIsDefault:false,pendingFiles:[]
+        }};
+        const $ = () => null;
+        const localStorage = {{getItem(){{return null;}},setItem(){{}},removeItem(){{}}}};
+        const posts = [];
+        function api(_path, options) {{
+          posts.push(JSON.parse(options.body));
+          return Promise.resolve({{ok:true}});
+        }}
+        {draft_helpers}
+
+        _saveComposerDraft('shared','alpha-draft',[],'alpha');
+        const alphaRev = _composerDraftRevision('shared');
+        _saveComposerDraft('shared','beta-draft',[],'beta');
+        _clearComposerDraftIfUnchanged('shared','alpha-draft',[],alphaRev)
+          .then(() => new Promise(resolve => setTimeout(resolve, _DRAFT_SAVE_DELAY_MS + 100)))
+          .then(() => {{ process.stdout.write(JSON.stringify(posts)); }})
+          .catch(error => {{ console.error(error); process.exit(1); }});
+        """
+    )
+    proc = _run_node_script(script, timeout=30)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    posts = json.loads(proc.stdout)
+    assert all(post.get("text") != "alpha-draft" for post in posts), (
+        "the retired owner's debounced save must be cancelled, not land after the clear"
+    )
+    assert [post.get("text") for post in posts].count("beta-draft") == 1, (
+        "the other profile's pending save must not be cancelled by this owner's clear"
+    )
+    assert any(post.get("if_text") == "alpha-draft" for post in posts), (
+        "the compare-and-clear request itself must still be sent"
+    )
+
+
+def test_late_update_for_view_only_owner_does_not_post_a_draft():
+    """#6423 review 2026-12-29: after New Chat replaces S.session, a late
+    producer update for the read-only session it left must stay in the owner
+    map (view-only drafts are browser-owned) instead of POSTing a draft the
+    server rejects."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for the browser behavior harness")
+    authority = _composer_authority_helpers()
+    script = textwrap.dedent(
+        f"""
+        const msg={{value:''}};
+        const S={{
+          session:{{session_id:'view-only',profile:'default',read_only:true}},
+          activeProfile:'default',pendingFiles:[]
+        }};
+        const $=id=>id==='msg'?msg:null;
+        const saves=[];
+        function _saveComposerDraftNow(sid,text,files,_contId,opts){{
+          saves.push({{sid,text,files:[...(files||[])].map(f=>f.name),profile:(opts&&opts.ownerProfile)||null}});
+          return Promise.resolve();
+        }}
+        function _isReadOnlySession(session){{
+          return !!(session&&(session.read_only||session.is_read_only));
+        }}
+        {authority}
+        _rememberComposerOwnerState('view-only','default',{{
+          text:'browser-only draft',files:[],revision:1,
+        }},1);
+        S.session={{session_id:'new-session',profile:'default'}};
+        _composerSetText('late voice text','late voice text','view-only','voice:1','default');
+        Promise.resolve().then(()=>Promise.resolve()).then(()=>{{
+          const snapshot=_composerRememberedOwnerSnapshot('view-only','default');
+          process.stdout.write(JSON.stringify({{
+            saves,text:snapshot&&snapshot.text,readOnly:snapshot&&snapshot.readOnly,
+            visibleText:msg.value,visibleSid:S.session.session_id,
+          }}));
+        }});
+        """
+    )
+    proc = _run_node_script(script, timeout=30)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    result = json.loads(proc.stdout)
+    assert result["saves"] == [], (
+        "a late mutation for a view-only owner must not POST a draft"
+    )
+    assert result["text"] == "late voice text"
+    assert result["readOnly"] is True
+    assert result["visibleText"] == ""
+    assert result["visibleSid"] == "new-session"

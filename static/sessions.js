@@ -37,9 +37,12 @@ let _pendingCarryForwardSnapshot = null;
 // Debounced saves are scoped to the complete composer owner. A late callback
 // for one profile/session must never cancel another owner's pending draft POST.
 const _draftSaveTimerByOwner = new Map();
-// Pending debounced save per session, so the compare-and-clear paths can cancel
-// exactly the write that would otherwise resurrect a retired draft.
-const _draftSavePendingBySid = new Map();
+// Pending debounced save per composer owner (profile + session), so the
+// compare-and-clear paths can cancel exactly the write that would otherwise
+// resurrect a retired draft. Keyed like _draftSaveTimerByOwner: the same
+// session id can be armed under two profiles, and one owner's entry must never
+// be overwritten or cancelled by the other's.
+const _draftSavePendingByOwner = new Map();
 const _DRAFT_SAVE_DELAY_MS = 400;
 const NEW_CHAT_DRAFT_SESSION_KEY = 'hermes-new-chat-draft-session';
 const _composerDraftKnownPayloadSessions = new Set();
@@ -79,23 +82,30 @@ function _composerPendingFilesOwnerKey(sid, ownerProfile) {
 function _clearComposerDraftSaveTimer(sid, ownerProfile) {
   // Owner-scoped on purpose: the same session id can be armed under two
   // profiles, and clearing one owner's debounce must never cancel the other's
-  // pending draft POST. The per-session index is only cancelled by
-  // _cancelComposerDraftSaveForSid (compare-and-clear), which knows the exact
-  // payload it is retiring.
+  // pending draft POST.
   const key = _composerPendingFilesOwnerKey(sid, ownerProfile);
-  if (!key || !_draftSaveTimerByOwner.has(key)) return;
-  clearTimeout(_draftSaveTimerByOwner.get(key));
-  _draftSaveTimerByOwner.delete(key);
+  if (!key) return;
+  const timer = _draftSaveTimerByOwner.get(key);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    _draftSaveTimerByOwner.delete(key);
+  }
+  const pending = _draftSavePendingByOwner.get(key);
+  if (pending && (timer === undefined || pending.timer === timer)) {
+    _draftSavePendingByOwner.delete(key);
+  }
 }
 
-function _cancelComposerDraftSaveForSid(sid) {
+function _cancelComposerDraftSaveForSid(sid, ownerProfile) {
   if (!sid) return;
-  const pending = _draftSavePendingBySid.get(sid);
+  const key = _composerPendingFilesOwnerKey(sid, ownerProfile);
+  if (!key) return;
+  const pending = _draftSavePendingByOwner.get(key);
   if (!pending) return;
   clearTimeout(pending.timer);
-  _draftSavePendingBySid.delete(sid);
-  if (_draftSaveTimerByOwner.get(pending.ownerKey) === pending.timer) {
-    _draftSaveTimerByOwner.delete(pending.ownerKey);
+  _draftSavePendingByOwner.delete(key);
+  if (_draftSaveTimerByOwner.get(key) === pending.timer) {
+    _draftSaveTimerByOwner.delete(key);
   }
 }
 
@@ -394,8 +404,8 @@ function _saveComposerDraft(sid, text, files) {
     const armedTimer=_draftSaveTimerByOwner.get(ownerKey);
     if(armedTimer!==undefined&&armedTimer!==timer)return;
     _draftSaveTimerByOwner.delete(ownerKey);
-    const pendingSave = _draftSavePendingBySid.get(sid);
-    if (pendingSave && pendingSave.timer === timer) _draftSavePendingBySid.delete(sid);
+    const pendingSave = _draftSavePendingByOwner.get(ownerKey);
+    if (pendingSave && pendingSave.timer === timer) _draftSavePendingByOwner.delete(ownerKey);
     let _autosaveContId = '';
     if (_restoredCont && _restoredCont.id
         && String(_restoredCont.text || '').trim() === String(normalizedText || '').trim()) {
@@ -406,9 +416,8 @@ function _saveComposerDraft(sid, text, files) {
     });
   }, _DRAFT_SAVE_DELAY_MS);
   _draftSaveTimerByOwner.set(ownerKey,timer);
-  _draftSavePendingBySid.set(sid,{
+  _draftSavePendingByOwner.set(ownerKey,{
     timer,
-    ownerKey,
     payload:_composerDraftPayloadSignature(normalizedText,normalizedFiles),
     rev:_composerDraftRevision(sid),
   });
@@ -803,7 +812,11 @@ function _clearComposerDraft(sid, text, files) {
 // it; a later save (re-typed by the user) or a different payload is newer.
 function _clearComposerDraftIfUnchanged(sid, text, files, maxRev) {
   if (!sid) return Promise.resolve(false);
-  const pendingSave = _draftSavePendingBySid.get(sid);
+  // Only the visible owner's pending debounce can be retired here: the same
+  // session id may also have another profile's save armed, and that owner's
+  // write must survive this compare-and-clear.
+  const pendingOwnerKey = _composerPendingFilesOwnerKey(sid, '');
+  const pendingSave = pendingOwnerKey ? _draftSavePendingByOwner.get(pendingOwnerKey) : null;
   if (pendingSave && pendingSave.rev <= Number(maxRev)
       && pendingSave.payload === _composerDraftPayloadSignature(text, files)) {
     _cancelComposerDraftSaveForSid(sid);
