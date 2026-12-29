@@ -300,3 +300,55 @@ def test_chat_start_external_refusal_leaves_no_retag_residue(store, monkeypatch,
         if resident is not None:
             assert getattr(resident, "profile", None) == "alpha"
         assert calls == [], "a worker was launched for the refused external retag"
+
+
+@pytest.mark.parametrize("evicted", [True, False], ids=["evicted-in-gap", "resident"])
+def test_chat_start_refusal_does_not_revert_an_other_starts_admitted_claim(store, monkeypatch, evicted):
+    """Two starts claim the same empty session for the same profile (beta).
+
+    The first start's admitted claim saves the first turn under beta; the
+    second, refused start must not mistake that matching profile for its own
+    lock-outside write and save the conversation back under the old profile
+    (alpha) (#9418 review).
+    """
+    import api.routes as routes
+
+    directory, sessions = store
+    calls = []
+    monkeypatch.setattr(routes, "_run_agent_streaming", lambda *a, **k: calls.append((a, k)))
+    real_retag = routes._retag_empty_session_profile
+    injected = {}
+
+    def retag_then_competing_start(session, requested_profile):
+        result = real_retag(session, requested_profile)
+        if session.session_id == SID and result[1] == "retagged" and not injected:
+            injected["done"] = True
+            # The competing start claims the same profile and saves its first
+            # turn (pending state) under beta.
+            h_other = _Handler()
+            routes._handle_chat_start(
+                h_other, {"session_id": SID, "message": "first", "profile": "beta"}
+            )
+            assert h_other.status == 200, bytes(h_other.body)
+            # The competing start's turn ran to completion: its stream is gone
+            # and the first turn is in the transcript, saved under beta.
+            canonical = sessions.get(SID) or routes._resolve_session_under_lock(SID)
+            canonical.active_stream_id = None
+            canonical.pending_user_message = None
+            canonical.messages = [{"role": "user", "content": "first"}]
+            canonical.save(touch_updated_at=False)
+            assert _disk_profile(directory) == "beta"
+            if evicted:
+                sessions.pop(SID, None)
+        return result
+
+    monkeypatch.setattr(routes, "_retag_empty_session_profile", retag_then_competing_start)
+
+    h = _Handler()
+    routes._handle_chat_start(h, {"session_id": SID, "message": "second", "profile": "beta"})
+
+    assert int(h.status) >= 400, "the second start should have been refused"
+    assert _disk_profile(directory) == "beta", (
+        "a refused start reverted the conversation to the old profile after another "
+        f"start had already saved its first turn: persisted profile is {_disk_profile(directory)!r}"
+    )

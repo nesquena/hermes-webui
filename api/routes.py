@@ -1050,6 +1050,21 @@ def _apply_admitted_profile_retag(admitted, requested_profile, previous_profile)
     """
     from api.gateway_sessions import external_session
 
+    # #9418 review: a matching profile on the admitted object is not proof of
+    # our own lock-outside write. Another start claiming the same profile can
+    # have been admitted and saved its first turn; the sidecar then already
+    # carries the requested owner. Only a value that is not yet persisted as
+    # the requested owner may be undone on refusal.
+    persisted_requested = False
+    try:
+        persisted_profile = get_sidecar_session_profile_readonly(
+            str(getattr(admitted, "session_id", "") or "")
+        )
+    except (KeyError, ValueError):
+        persisted_profile = None
+    else:
+        persisted_requested = _profiles_match(persisted_profile, requested_profile)
+
     restore_previous = False
     with LOCK:
         session_profile = getattr(admitted, "profile", None)
@@ -1073,14 +1088,14 @@ def _apply_admitted_profile_retag(admitted, requested_profile, previous_profile)
             )
             is_pinned = bool(getattr(admitted, "pinned", False))
             if has_persisted_turns:
-                if requested_matches:
+                if requested_matches and not persisted_requested:
                     # The profile is still the value our lock-outside retag
                     # wrote: undo that write, never a third-party claim.
                     admitted.profile = previous_profile
                     restore_previous = True
                 reason = "nonempty"
             elif is_pinned:
-                if requested_matches:
+                if requested_matches and not persisted_requested:
                     admitted.profile = previous_profile
                     restore_previous = True
                 reason = "pinned_empty"
