@@ -33321,7 +33321,7 @@ def _handle_chat_sync(handler, body):
             )
             _sync_turn_scope.callback(
                 _reset_turn_terminal_scope,
-                *_install_turn_terminal_scope(_sync_profile_home, workspace),
+                *_install_turn_terminal_scope(_sync_profile_home, workspace, _sync_session_id),
             )
             agent, _ = construct_profile_scoped_agent(
                 AIAgent,

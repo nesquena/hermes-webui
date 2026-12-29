@@ -55,8 +55,8 @@ def setup(tmp_path, monkeypatch):
                     (tmp_path / name / file).write_text(text, encoding="utf-8")
             return tmp_path / name
 
-        def chat(self, name="work"):
-            return profiles.turn_terminal_env(self.write(name))
+        def chat(self, name="work", chat_env=None):
+            return profiles.turn_terminal_env(self.write(name), chat_env)
 
         def backend(self, name="work"):
             return self.chat(name).get("TERMINAL_ENV")
@@ -229,6 +229,11 @@ def test_a_secret_source_fills_what_the_profile_leaves_open(setup, source, profi
     assert setup.backend(profile) == "local"
 
 
+def test_a_secret_source_that_only_fills_gaps_leaves_a_profiles_config(setup, source):
+    source("work", "TERMINAL_ENV=docker", over=False, config=LOCAL)
+    assert setup.backend("work") == "local"
+
+
 def test_a_secret_source_that_only_fills_gaps_leaves_the_launchers_value(setup, source, monkeypatch):
     monkeypatch.setenv("WEBUI_TEST_KEY", "launcher")
     source("server", "WEBUI_TEST_KEY=source", over=False, config="terminal:\n  ssh_key: ${WEBUI_TEST_KEY}\n")
@@ -314,6 +319,12 @@ def test_references_in_an_env_file(setup, monkeypatch):
     assert _pick(setup.chat(), expected) == expected
 
 
+def test_a_line_that_names_its_own_variable_takes_the_servers_value(setup, monkeypatch):
+    monkeypatch.setenv("TERMINAL_TIMEOUT", "55")
+    setup.write("work", dotenv="TERMINAL_TIMEOUT=${TERMINAL_TIMEOUT}\n")
+    assert setup.chat()["TERMINAL_TIMEOUT"] == "55"
+
+
 def test_references_in_a_config_file(setup, monkeypatch):
     monkeypatch.setenv("WEBUI_TEST_SERVER", "server")
     monkeypatch.setenv("IMG", "server")
@@ -382,6 +393,20 @@ def test_the_servers_chosen_image_stays_chosen(setup, monkeypatch):
     assert setup.chat()["TERMINAL_DOCKER_IMAGE_PINNED"] == "1"
 
 
+@pytest.mark.parametrize("profile", ["server", "work"])
+def test_a_reference_can_name_the_chats_own_folder(setup, monkeypatch, profile):
+    monkeypatch.setenv("TERMINAL_CWD", "/another-chat")
+    setup.write("admin", config="terminal:\n  ssh_key: ${TERMINAL_CWD}/admin\n")
+    setup.write(profile, dotenv="TERMINAL_MODAL_IMAGE=${TERMINAL_CWD}/env\n", config=(
+        "terminal:\n  docker_volumes: ['${TERMINAL_CWD}:/work']\n  docker_image: ${TERMINAL_CWD}/config\n"))
+    expected = {
+        "TERMINAL_DOCKER_IMAGE": "/chat/config", "TERMINAL_MODAL_IMAGE": "/chat/env", "TERMINAL_SSH_KEY": "/chat/admin",
+        # As on master, a named profile's list takes values only from the profile or the administrator.
+        "TERMINAL_DOCKER_VOLUMES": json.dumps(["/chat:/work" if profile == "server" else "${TERMINAL_CWD}:/work"]),
+    }
+    assert _pick(setup.chat(profile, {"TERMINAL_CWD": "/chat"}), expected) == expected
+
+
 # The administrator's settings.
 
 
@@ -395,6 +420,12 @@ def test_the_servers_chosen_image_stays_chosen(setup, monkeypatch):
 def test_the_administrators_settings_go_last(setup, profile, own, admin):
     setup.write("admin", **admin)
     setup.write(profile, **own)
+    assert setup.backend(profile) == "docker"
+
+
+@pytest.mark.parametrize("profile", ["server", "work"])
+def test_the_administrators_config_goes_over_their_env(setup, profile):
+    setup.write("admin", config=DOCKER, dotenv="TERMINAL_ENV=local\n")
     assert setup.backend(profile) == "docker"
 
 
@@ -416,6 +447,12 @@ def test_the_administrators_variables_add_to_the_profiles(setup):
     assert values["TERMINAL_TIMEOUT"] == "60"  # a null sets nothing
 
 
+def test_a_profiles_variable_takes_the_administrators_value(setup):
+    setup.write("admin", dotenv="TOKEN=admin\n")
+    setup.write("work", dotenv="TOKEN=own\n", config="terminal:\n  docker_env:\n    K: ${TOKEN}\n")
+    assert json.loads(setup.chat()["TERMINAL_DOCKER_ENV"]) == {"K": "admin"}
+
+
 @pytest.mark.parametrize("admin", [
     {"config": "terminal:\n  docker_image: ${IMG}\n"}, {"dotenv": "TERMINAL_DOCKER_IMAGE=${IMG}\n"},
 ], ids=["config", "env"])
@@ -424,6 +461,33 @@ def test_an_administrators_reference_never_takes_the_profiles_value(setup, monke
     setup.write("admin", **admin)
     setup.write("work", dotenv="IMG=own\n")
     assert setup.chat()["TERMINAL_DOCKER_IMAGE"] == "server"
+
+
+# The folder. On another machine or in a sandbox, a folder set for the terminal goes over the chat's own.
+
+FOLDER_CONFIG = "terminal:\n  cwd: /set\n"
+FOLDER_ENV = "TERMINAL_CWD=/set\n"
+
+
+@pytest.mark.parametrize("backend", ["docker", "ssh", "local", ""])
+@pytest.mark.parametrize("profile,where,files,expected", [
+    ("server", "server", {"config": FOLDER_CONFIG}, "/set"),
+    ("server", "server", {"dotenv": FOLDER_ENV}, "/set"),
+    ("server", "server", {"config": FOLDER_CONFIG, "dotenv": "TERMINAL_CWD=/other\n"}, "/set"),
+    ("server", "server", {"config": "terminal:\n  cwd: .\n"}, None),
+    ("work", "work", {"dotenv": FOLDER_ENV}, "/set"),
+    ("work", "work", {"config": FOLDER_CONFIG}, None),  # as on master
+    ("work", "server", {"config": FOLDER_CONFIG, "dotenv": FOLDER_ENV}, None),
+    ("server", "admin", {"config": FOLDER_CONFIG}, "/set"),
+    ("server", "admin", {"dotenv": FOLDER_ENV}, "/set"),
+    ("work", "admin", {"config": FOLDER_CONFIG}, "/set"),
+    ("work", "admin", {"dotenv": FOLDER_ENV}, "/set"),
+])
+def test_when_a_set_folder_goes_over_the_chats(setup, monkeypatch, backend, profile, where, files, expected):
+    monkeypatch.setenv("TERMINAL_ENV", backend)
+    monkeypatch.setenv("TERMINAL_CWD", "/launcher")
+    setup.write(where, **files)
+    assert setup.chat(profile).get("TERMINAL_CWD") == (expected if backend in ("docker", "ssh") else None)
 
 
 # --- Binding them ------------------------------------------------------------------
@@ -446,24 +510,39 @@ def _broken(*_args, **_kwargs):
     raise RuntimeError("an Agent this code does not fit")
 
 
-def test_the_chats_folder_goes_last(monkeypatch):
+@pytest.mark.parametrize("settings,keep_cwd,folder", [
+    ({"TERMINAL_CWD": "/set"}, True, "/set"),
+    ({"TERMINAL_CWD": "/set"}, False, "/workspace"),
+    ({}, True, "/workspace"),
+])
+def test_the_folder_a_chat_starts_in(monkeypatch, settings, keep_cwd, folder):
     calls = []
     _stand_in_scope(monkeypatch, calls)
-    monkeypatch.setattr(profiles, "turn_terminal_env", lambda _home: {"TERMINAL_ENV": "docker", "TERMINAL_CWD": "/own"})
-    streaming._reset_turn_terminal_scope(*streaming._install_turn_terminal_scope("/home/work", "/workspace"))
-    assert calls == [
-        ("set", {"TERMINAL_ENV": "docker", "TERMINAL_CWD": "/workspace"}, "/home/work"), ("reset", "token")]
+    monkeypatch.setattr(profiles, "turn_terminal_env", lambda _home, _chat: {"TERMINAL_ENV": "docker", **settings})
+    streaming._reset_turn_terminal_scope(
+        *streaming._install_turn_terminal_scope("/home/work", "/workspace", "s1", keep_cwd=keep_cwd))
+    assert calls == [("set", {"TERMINAL_ENV": "docker", "TERMINAL_CWD": folder}, "/home/work"), ("reset", "token")]
+
+
+def test_a_reference_can_name_what_the_chat_puts_in_the_environment(monkeypatch):
+    _stand_in_scope(monkeypatch, [])
+    seen = []
+    monkeypatch.setattr(profiles, "turn_terminal_env", lambda _home, chat: seen.append(chat) or {})
+    streaming._install_turn_terminal_scope("/home/work", "/workspace", "s1")
+    # The same as in the thread's own environment.
+    thread_env = streaming._build_agent_thread_env({}, "/workspace", "s1", "/home/work")
+    assert seen == [{k: v for k, v in thread_env.items() if k not in ("HERMES_EXEC_ASK", "HERMES_HOME")}]
 
 
 @pytest.mark.parametrize("where", ["reading", "binding", "no such module", "no profile home"])
 def test_without_a_policy_the_turn_uses_the_environment(monkeypatch, where):
     calls = []
     _stand_in_scope(monkeypatch, calls, **({"set_terminal_scope": _broken} if where == "binding" else {}))
-    monkeypatch.setattr(profiles, "turn_terminal_env", _broken if where == "reading" else lambda _home: {})
+    monkeypatch.setattr(profiles, "turn_terminal_env", _broken if where == "reading" else lambda _home, _chat: {})
     if where == "no such module":
         monkeypatch.setitem(sys.modules, "terminal_backends", None)
     home = "" if where == "no profile home" else "/home/work"
-    assert streaming._install_turn_terminal_scope(home, "/w") == (None, None)
+    assert streaming._install_turn_terminal_scope(home, "/w", "s1") == (None, None)
     streaming._reset_turn_terminal_scope(None, None)  # a no-op
     assert calls == []
 
@@ -969,6 +1048,24 @@ ORDERS = [
 ]
 
 
+@pytest.mark.parametrize("backend", ["docker", "local"])
+def test_real_chat_of_the_servers_profile_starts_in_its_set_folder_in_docker(real_turns, backend):
+    chat = real_turns.add("default", config=f"terminal:\n  backend: {backend}\n  cwd: /set\n", root=True)
+    real_turns.start(chat)
+    real_turns.finish(chat)
+    _assert_runs(real_turns.seen(chat), backend, "/set" if backend == "docker" else chat.workspace)
+
+
+def test_real_chats_reference_their_own_folder(real_turns):
+    chats = [real_turns.add("default", config="terminal:\n  timeout: ${TERMINAL_CWD}|${HERMES_SESSION_KEY}\n", root=True)]
+    chats.append(real_turns.add("work", dotenv="TERMINAL_TIMEOUT=${TERMINAL_CWD}|${HERMES_SESSION_KEY}\n"))
+    for chat in chats:
+        real_turns.start(chat)
+    for chat in chats:
+        real_turns.finish(chat)
+        assert real_turns.seen(chat)["timeout"] == f"{chat.workspace}|{chat.sid}"
+
+
 @pytest.mark.parametrize("default_setting", ["local", "none"])
 @pytest.mark.parametrize("starts,ends", ORDERS, ids=lambda order: "-".join(order))
 def test_real_overlapping_chats_each_run_with_their_own_backend(real_turns, starts, ends, default_setting):
@@ -1016,6 +1113,8 @@ def test_real_sync_chat_runs_with_its_profiles_backend(monkeypatch, tmp_path):
     home = tmp_path / "work-home"
     home.mkdir()
     (home / "config.yaml").write_text(DOCKER, encoding="utf-8")
+    (home / ".env").write_text(  # the folder is only for a streamed chat, as on master
+        FOLDER_ENV + "TERMINAL_TIMEOUT=${HERMES_SESSION_KEY}\n", encoding="utf-8")
     monkeypatch.setattr(routes, "session_profile_home_or_empty", lambda _s: str(home))
     saved = _terminal_env_snapshot()
     for key in saved:
@@ -1039,9 +1138,10 @@ def test_real_sync_chat_runs_with_its_profiles_backend(monkeypatch, tmp_path):
                 "completed": True,
             }
 
-    handler, _sid = _drive_sync_chat(monkeypatch, tmp_path, Agent)
+    handler, sid = _drive_sync_chat(monkeypatch, tmp_path, Agent)
     assert handler.status == 200
     _assert_runs(seen, "docker", str(tmp_path))
+    assert seen["timeout"] == sid
     assert ts.get_terminal_scope() is None
 
 

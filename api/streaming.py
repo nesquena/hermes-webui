@@ -529,12 +529,14 @@ def _cancel_event_payload(
 _ENV_LOCK = threading.Lock()
 
 
-def _install_turn_terminal_scope(profile_home, workspace):
+def _install_turn_terminal_scope(profile_home, workspace, session_id, *, keep_cwd=False):
     """Bind this chat turn's terminal settings to the current context.
 
     The terminal tool and ``execute_code`` read ``TERMINAL_*`` through the Agent's terminal policy.
     With no policy bound they read ``os.environ``, which holds the settings of whichever chat started
     last. The Agent's tool threads inherit the context.
+
+    Commands start in *workspace*. With *keep_cwd*, a ``TERMINAL_CWD`` from the settings goes over it.
 
     Returns ``(module, token)`` for :func:`_reset_turn_terminal_scope`, or ``(None, None)`` when there
     is nothing to bind: an Agent without these functions, or settings that could not be read. The turn
@@ -546,7 +548,11 @@ def _install_turn_terminal_scope(profile_home, workspace):
         from terminal_backends import terminal_scope as mod
         from api.profiles import turn_terminal_env
 
-        values = {**turn_terminal_env(Path(profile_home)), 'TERMINAL_CWD': str(workspace)}
+        session = dict.fromkeys(('HERMES_SESSION_KEY', 'HERMES_SESSION_ID', 'HERMES_SESSION_CHAT_ID'), str(session_id))
+        chat_env = {'TERMINAL_CWD': str(workspace), 'HERMES_SESSION_PLATFORM': 'webui', **session}
+        values = turn_terminal_env(Path(profile_home), chat_env)
+        if not keep_cwd or 'TERMINAL_CWD' not in values:
+            values['TERMINAL_CWD'] = str(workspace)
         return mod, mod.set_terminal_scope(values, profile_home=profile_home)
     except ImportError:
         logger.debug("The Agent has no per-turn terminal policy; using the environment", exc_info=True)
@@ -15519,7 +15525,7 @@ def _run_agent_streaming(
         # mirrored its settings into os.environ last. Installed after the home
         # override above; reset before it in the outer finally. Before the env
         # mutation below, so that the server's own values are copied first.
-        _turn_terminal_scope = _install_turn_terminal_scope(_profile_home, s.workspace)
+        _turn_terminal_scope = _install_turn_terminal_scope(_profile_home, s.workspace, session_id, keep_cwd=True)
 
         # Still set process-level env as fallback for tools that bypass thread-local
         # Acquire lock only for the env mutation, then release before the agent runs.

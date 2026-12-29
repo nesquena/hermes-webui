@@ -1567,11 +1567,14 @@ def _secret_source_values(home: Path, *, server: bool = False) -> tuple[dict[str
     return {k: v for k, v in values.items() if k not in over}, {k: v for k, v in values.items() if k in over}
 
 
-def turn_terminal_env(home: Path) -> dict[str, str]:
+def turn_terminal_env(home: Path, chat_env: dict[str, str] | None = None) -> dict[str, str]:
     """The ``TERMINAL_*`` values a chat of the profile at *home* gets when it runs alone.
 
     The server's own values, then the profile's files as they are now, then what the administrator
     sets. The Agent's own functions read the files.
+
+    ``TERMINAL_CWD`` is only in there when it goes over the chat's own folder. *chat_env* is what the turn
+    itself puts in ``os.environ``, such as that folder: a ``${VAR}`` can name it.
     """
     server_env = _remember_server_env()
     from hermes_cli.config import _expand_env_vars, apply_terminal_config_to_env
@@ -1590,7 +1593,7 @@ def turn_terminal_env(home: Path) -> dict[str, str]:
     fills, over = _secret_source_values(server_home, server=True)
     server = {**server_env, **{k: v for k, v in fills.items() if not server_env.get(k)}}
     # What a reference can name. A key saved since the start doesn't replace one that a source sets.
-    lookup = {**server, **over}
+    lookup = {**server, **over, **(chat_env or {})}
 
     # A reference in the profile's files may name a line further down in its .env.
     below = {k: v for k, v in _read_profile_dotenv(home).items() if '${' not in v}
@@ -1623,7 +1626,14 @@ def turn_terminal_env(home: Path) -> dict[str, str]:
     chosen = {**_profile_config_terminal_env(home, dotenv), **own, **managed, **pinned}
     if 'TERMINAL_DOCKER_IMAGE' in chosen:
         chosen['TERMINAL_DOCKER_IMAGE_PINNED'] = '1'  # not a default: the Agent moves its container to it
-    return {k: v for k, v in {**server, **chosen}.items() if k.startswith('TERMINAL_')}
+    values = {k: v for k, v in {**server, **chosen}.items() if k.startswith('TERMINAL_')}
+    # A sandbox or another machine needn't have the chat's folder. There the folder set in these stays, as when
+    # the Agent reloads them during a turn. A named profile's config.yaml isn't one of them.
+    values.pop('TERMINAL_CWD', None)
+    folder = {**env, **(config if is_server else {}), **managed, **pinned}.get('TERMINAL_CWD')
+    if folder is not None and values.get('TERMINAL_ENV', 'local') not in ('', 'local'):
+        values['TERMINAL_CWD'] = folder
+    return values
 
 
 def _read_profile_dotenv(home: Path) -> dict[str, str]:
