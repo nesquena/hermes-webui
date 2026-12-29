@@ -235,46 +235,115 @@ def test_effective_effort_returns_to_the_provider_default(profile_home):
     )
 
 
-def test_both_writers_share_one_agent_block_rule():
-    """The two writers must not drift: one helper mutates the agent block."""
+@pytest.mark.parametrize("effort", ["high", ""], ids=["level", "default"])
+def test_both_writers_share_one_agent_block_rule(tmp_path, monkeypatch, effort):
+    """set_reasoning_effort and write_reasoning_effort must produce one agent block.
+
+    The profile-default writer and the session writer both parse the same
+    selection; running each on an identical starting config must leave
+    identical ``agent`` blocks (override + global key) behind.
+    """
     from api import config
 
-    source = Path(config.__file__).read_text(encoding="utf-8")
-    for func in ("set_reasoning_effort", "write_reasoning_effort"):
-        body = source.split(f"def {func}(", 1)[1]
-        body = body.split("\ndef ", 1)[0]
-        assert "_apply_reasoning_effort(" in body, (
-            f"{func} no longer mutates the agent block through "
-            f"_apply_reasoning_effort"
-        )
+    active_cfg = tmp_path / "active" / "config.yaml"
+    active_cfg.parent.mkdir()
+    home = tmp_path / "profile"
+    home.mkdir()
+    initial = {
+        "agent": {
+            "reasoning_effort": "low",
+            "reasoning_overrides": {"gpt-5.4": "low"},
+        }
+    }
+    for path in (active_cfg, home / "config.yaml"):
+        path.write_text(yaml.safe_dump(initial, sort_keys=False), encoding="utf-8")
+
+    monkeypatch.setattr(config, "_active_isolated_config_path", lambda: active_cfg)
+    monkeypatch.setattr(config, "get_reasoning_status", lambda **_kw: {})
+    monkeypatch.setattr(config, "reload_config", lambda: None)
+    monkeypatch.delenv("HERMES_CONFIG_PATH", raising=False)
+
+    config.set_reasoning_effort(effort, model_id="gpt-5.4", provider_id="openai")
+    active_agent = _raw(active_cfg)["agent"]
+
+    config.write_reasoning_effort(effort, home, "gpt-5.4", "openai")
+    profile_agent = _raw(home / "config.yaml")["agent"]
+
+    assert active_agent == profile_agent, (
+        f"the two writers disagree for effort={effort!r}: "
+        f"set_reasoning_effort={active_agent!r}, write_reasoning_effort={profile_agent!r}"
+    )
+    assert active_agent.get("reasoning_overrides") == (
+        {"gpt-5.4": "high"} if effort else {}
+    ), active_agent
+    assert active_agent.get("reasoning_effort") == (effort or None), active_agent
 
 
-def test_route_session_branch_passes_the_model_context():
-    """The session branch must hand the model context to the writer."""
-    import ast
-    from pathlib import Path as _Path
+def test_route_session_branch_passes_the_model_context(tmp_path, monkeypatch):
+    """POST /api/reasoning for a session must write its profile's per-model override."""
+    from collections import OrderedDict
 
+    import api.models as models
+    import api.profiles as profiles
     import api.routes as routes
+    from api import config
 
-    source = _Path(routes.__file__).read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    calls = []
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "write_reasoning_effort"
-        ):
-            calls.append(node)
-    assert calls, "routes.py no longer calls write_reasoning_effort"
-    # The session branch is the one that passes a profile home.
-    session_calls = [
-        c for c in calls if len(c.args) >= 2 and c.args[1] is not None
-    ]
-    assert session_calls, "the session branch no longer passes a profile home"
-    for call in session_calls:
-        names = [a.id for a in call.args if isinstance(a, ast.Name)]
-        assert "model_id" in names and "provider_id" in names, (
-            f"the session branch does not pass the model context: "
-            f"positional args={names}"
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "agent": {
+                    "reasoning_effort": "low",
+                    "reasoning_overrides": {"gpt-5.4": "low"},
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    with monkeypatch.context() as m:
+        m.setenv("HERMES_CONFIG_PATH", str(root / "config.yaml"))
+        m.setattr(profiles, "_DEFAULT_HERMES_HOME", root)
+        m.setattr(profiles, "_active_profile", "default")
+        m.setattr(profiles._tls, "profile", None, raising=False)
+        sessions = OrderedDict()
+        m.setattr(models, "SESSIONS", sessions)
+        m.setattr(routes, "SESSIONS", sessions)
+        session_dir = tmp_path / "sessions"
+        session_dir.mkdir()
+        m.setattr(models, "SESSION_DIR", session_dir)
+        m.setattr(models, "SESSION_INDEX_FILE", session_dir / "_index.json")
+        m.setattr(routes, "_session_id_visible_to_request_profile", lambda *a, **k: True)
+        config.reload_config()
+
+        session = models.Session(
+            session_id="route-model-context",
+            profile="default",
+            model="gpt-5.4",
+            model_provider="openai",
+            workspace=str(tmp_path),
+            reasoning_effort="low",
         )
+        session.save(touch_updated_at=False)
+        sessions[session.session_id] = session
+
+        handler = _post(
+            "/api/reasoning",
+            {
+                "effort": "high",
+                "model": "gpt-5.4",
+                "provider": "openai",
+                "session_id": session.session_id,
+            },
+        )
+
+        assert handler.status == 200, handler.json_body()
+        agent = _raw(root / "config.yaml")["agent"]
+        assert agent["reasoning_overrides"]["gpt-5.4"] == "high", (
+            "the session branch did not pass the model context to the writer: "
+            f"{agent!r}"
+        )
+        assert agent["reasoning_effort"] == "high", agent
+        assert session.reasoning_effort == "high"
+    config.reload_config()

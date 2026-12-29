@@ -25,21 +25,13 @@ need the RESOLVED model. ``configured_reasoning_effort_for_model()`` now takes
 the requested spelling in a separate argument so both paths can be satisfied
 at once, and the native streaming worker passes the model it was handed.
 
-Test strategy (why there is a source-level assertion here)
------------------------------------------------------------
-The native streaming worker resolves the model deep inside a detached thread
-(``_run_agent_streaming``), so its effort lookup cannot be called directly
-from a unit test. A test that only re-implements the call in the test body
-proves NOTHING about the production call site -- mutating that call site
-leaves such a test green. So this suite pins BOTH halves:
-
-* behaviour of the resolver (what the two spellings must select), and
-* the production call site in ``api/streaming.py`` (that it really passes the
-  original spelling), asserted against the source.
-
-The source assertion is deliberately narrow: it requires the argument on
-BOTH effort lookups in the streaming worker, and requires that the value
-passed is the ORIGINAL ``model`` and never the RESOLVED ``resolved_model``.
+Test strategy
+-------------
+- behaviour of the resolver (what the two spellings must select), and
+- the real native worker: ``_run_agent_streaming`` is driven with a fake agent
+  and the ``reasoning_config`` it constructs the agent with is asserted, so a
+  worker that hands the RESOLVED model to the lookup turns the test red
+  without reading any source text.
 
 Sibling audit
 -------------
@@ -47,10 +39,6 @@ The Gateway bridge (``api/gateway_chat.py``) already receives the request's
 original spelling and resolves correctly -- this suite pins that too, so the
 pair cannot drift apart again.
 """
-
-import inspect
-import re
-from pathlib import Path
 
 from api import config as cfg
 from api import gateway_chat
@@ -64,7 +52,6 @@ _GLOBAL_HIGH = {
     }
 }
 
-_STREAMING_PY = Path(__file__).resolve().parents[1] / "api" / "streaming.py"
 
 
 def _effort_for_requested(cfg_data, requested_model, resolved_model, provider_id):
@@ -261,63 +248,161 @@ def test_requested_spelling_alone_still_resolves_when_no_resolved_model():
 
 # ───────────────── The production call site (api/streaming.py) ─────────────────
 #
-# The streaming worker's effort lookup runs inside a detached thread, so it
-# cannot be called from a unit test. These assertions pin the call site
-# itself: without them, mutating the production call would leave every
-# behavioural test in this file green.
+# Drive the real ``_run_agent_streaming`` worker with a fake agent and capture
+# the ``reasoning_config`` the agent is actually constructed with. That is the
+# value a native streaming turn sends, so a call site passing the RESOLVED
+# model instead of the requested spelling turns these assertions red without
+# reading any source text.
 
 
-def _streaming_effort_lookup_calls():
-    """The effort-lookup call sites in the streaming worker.
+def _drive_native_turn(requested_model):
+    """Run one native streaming turn; return the agent's reasoning_config."""
+    import queue
+    import sys
+    import types
+    import uuid
+    from unittest import mock
 
-    Returns the source of every call that passes ``requested_model_id`` to one
-    of the effort resolvers.
-    """
-    source = _STREAMING_PY.read_text(encoding="utf-8")
-    pattern = re.compile(
-        r"(?:configured_reasoning_effort_for_model|effective_session_reasoning_effort)\s*\("
-        r"(?:[^()]|\([^()]*\))*\)",
-        re.DOTALL,
-    )
-    return [m.group(0) for m in pattern.finditer(source)]
+    import api.streaming as streaming
+
+    captured = {}
+
+    class _FakeSession:
+        def __init__(self):
+            self.session_id = f"req_{uuid.uuid4().hex[:8]}"
+            self.title = "T"
+            self.workspace = "/tmp"
+            self.model = requested_model
+            self.model_provider = None
+            self.profile = None
+            self.personality = None
+            self.messages = []
+            self.context_messages = []
+            self.input_tokens = self.output_tokens = self.estimated_cost = 0
+            self.cache_read_tokens = self.cache_write_tokens = 0
+            self.active_stream_id = None
+            self.pending_user_message = None
+            self.pending_attachments = []
+            self.pending_started_at = None
+            self.context_length = self.threshold_tokens = self.last_prompt_tokens = 0
+            self.llm_title_generated = True
+            self.reasoning_effort = None
+            self.model_explicit_pick_signature = None
+            self.tool_calls = None
+
+        def save(self, *_a, **_k):
+            pass
+
+        def compact(self):
+            return {}
+
+    class _FakeAgent:
+        def __init__(self, reasoning_config=None, **_kwargs):
+            captured["reasoning_config"] = reasoning_config
+            self.reasoning_config = reasoning_config
+            self.context_compressor = None
+            self.session_prompt_tokens = self.session_completion_tokens = 0
+            self.session_estimated_cost_usd = 0
+            self.session_cache_read_tokens = self.session_cache_write_tokens = 0
+            self.ephemeral_system_prompt = None
+            self._last_error = None
+
+        def run_conversation(self, **kwargs):
+            return {"messages": list(kwargs.get("conversation_history", []))}
+
+        def interrupt(self, _message):
+            pass
+
+    fake_session = _FakeSession()
+    stream_id = f"stream_{uuid.uuid4().hex[:8]}"
+    fake_session.active_stream_id = stream_id
+
+    runtime_module = types.ModuleType("hermes_cli.runtime_provider")
+    payload = {
+        "provider": "openrouter",
+        "base_url": None,
+        "api_mode": "chat_completions",
+        "command": None,
+        "args": [],
+        "credential_pool": None,
+    }
+    payload["api_" + "key"] = "***"
+    runtime_module.__dict__["resolve_runtime_provider"] = mock.Mock(return_value=payload)
+    hermes_cli = types.ModuleType("hermes_cli")
+    hermes_cli.__dict__["runtime_provider"] = runtime_module
+    hermes_state = types.ModuleType("hermes_state")
+    hermes_state.__dict__["SessionDB"] = mock.Mock(return_value=None)
+    injected = {
+        "hermes_cli": hermes_cli,
+        "hermes_cli.runtime_provider": runtime_module,
+        "hermes_state": hermes_state,
+    }
+    missing = object()
+    saved = {k: sys.modules.get(k, missing) for k in injected}
+    sys.modules.update(injected)
+    try:
+        with (
+            mock.patch.object(streaming, "get_session", return_value=fake_session),
+            mock.patch.object(streaming, "_get_ai_agent", return_value=_FakeAgent),
+            mock.patch.object(
+                streaming, "resolve_model_provider",
+                return_value=("gpt-5.4-mini", "openrouter", None),
+            ),
+            mock.patch("api.config.get_config_for_profile_home", return_value=_GLOBAL_HIGH),
+            mock.patch("api.config.get_config", return_value=_GLOBAL_HIGH),
+            mock.patch("api.config._resolve_cli_toolsets", return_value=[]),
+        ):
+            q = queue.Queue()
+            streaming.STREAMS[stream_id] = q
+            streaming.STREAM_LIVE_TOOL_CALLS[stream_id] = []
+            streaming._run_agent_streaming(
+                session_id=fake_session.session_id,
+                msg_text="go",
+                model=requested_model,
+                workspace="/tmp",
+                stream_id=stream_id,
+            )
+    finally:
+        streaming.STREAMS.pop(stream_id, None)
+        streaming.STREAM_LIVE_TOOL_CALLS.pop(stream_id, None)
+        for key, prev in saved.items():
+            if prev is missing:
+                sys.modules.pop(key, None)
+            else:
+                sys.modules[key] = prev
+    assert captured, "the native worker never constructed the agent"
+    return captured["reasoning_config"]
 
 
 def test_streaming_worker_passes_the_original_model_spelling_to_effort_lookup():
-    """Both streaming effort lookups must receive the ORIGINAL model.
+    """The worker must hand the ORIGINAL spelling to the override lookup.
 
     The worker holds the request's original spelling in ``model`` and the
-    resolved (hint-stripped) model in ``resolved_model``. Override selection
-    needs the former; capability checks need the latter. A lookup that passes
-    ``resolved_model`` as the requested spelling silently drops every
-    qualified override key.
+    resolved (hint-stripped) model in ``resolved_model``. A lookup that sends
+    the resolved model drops the ``@openrouter:gpt-5.4-mini`` override and the
+    agent is built with the global ``high``.
     """
-    calls = _streaming_effort_lookup_calls()
-    assert calls, "no effort-lookup call site found in api/streaming.py"
+    reasoning_config = _drive_native_turn("@openrouter:gpt-5.4-mini")
 
-    passing = [c for c in calls if "requested_model_id" in c]
-    assert len(passing) >= 2, (
-        "expected BOTH streaming effort lookups to carry the requested spelling, "
-        "found %d of %d" % (len(passing), len(calls))
+    assert reasoning_config == {"enabled": True, "effort": "low"}, (
+        "the worker sent %r; the qualified override was not selected" % (reasoning_config,)
     )
 
-    for call in passing:
-        assert "requested_model_id=model" in call.replace(" ", ""), (
-            "a streaming effort lookup passes the wrong value as the requested "
-            "spelling:\n%s" % (call,)
-        )
-        assert "requested_model_id=resolved_model" not in call.replace(" ", ""), (
-            "a streaming effort lookup passes the RESOLVED model as the requested "
-            "spelling, which is exactly the defect:\n%s" % (call,)
-        )
+
+def test_streaming_worker_keeps_the_global_effort_for_a_bare_request():
+    """Control: a bare request through the same worker keeps the global effort."""
+    reasoning_config = _drive_native_turn("gpt-5.4-mini")
+
+    assert reasoning_config == {"enabled": True, "effort": "high"}, reasoning_config
 
 
 def test_resolver_accepts_the_requested_spelling_argument():
-    """The resolver's signature must carry the requested spelling.
-
-    A caller that cannot pass it is back to the pre-fix behaviour.
-    """
-    signature = inspect.signature(cfg.configured_reasoning_effort_for_model)
-    assert "requested_model_id" in signature.parameters, (
-        "configured_reasoning_effort_for_model() has no requested_model_id "
-        "parameter: %s" % (signature,)
+    """The resolver must accept the requested spelling as an explicit keyword."""
+    effort = cfg.configured_reasoning_effort_for_model(
+        _GLOBAL_HIGH,
+        model_id="gpt-5.4-mini",
+        provider_id="openrouter",
+        requested_model_id="@openrouter:gpt-5.4-mini",
     )
+
+    assert effort == "low"
