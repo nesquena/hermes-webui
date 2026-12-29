@@ -335,14 +335,28 @@ A model with **no matching override falls back to the global
 `agent.reasoning_effort`** — an override for an unknown or typo'd model id is
 never an error, it is simply unused (the model keeps the global level).
 
-The composer's reasoning dropdown and the `/reasoning` command share this
-resolution. When a model context is present (the dropdown's per-model
-selection), WebUI writes **both** the per-model override and the global
-`agent.reasoning_effort`, so the selection sticks for that model and the
-global value stays in sync for everyone else. Selecting **Default** in a
-model context clears that model's override (every spelling of it) and the
-global key, so the provider's default level applies again. `/reasoning
-<level>` without a model context writes only the global key.
+The composer's reasoning dropdown and `/reasoning <level>` share both this
+resolution and the same save path (`_saveReasoningEffort` → `POST
+/api/reasoning`). In an active chat both send the current model/provider
+context (plus `session_id` for a writable session), so they write the same
+keys:
+
+- **With a model context** (`model` given): WebUI writes **both** the
+  per-model override (under the lowercased model key, removing any other
+  matching spelling of that model) and the global `agent.reasoning_effort`,
+  so the selection sticks for that model and the profile global stays in
+  sync. Selecting **Default** sends an empty effort (`""`) and clears that
+  model's override (every matching spelling) **and** the global key, so the
+  provider's default level applies again. (`none` is a real level that
+  disables reasoning, not **Default**.)
+- **Without a model context** (a bare API `POST /api/reasoning` carrying
+  `effort` but no `model`): WebUI sets or clears only the global
+  `agent.reasoning_effort` and leaves `agent.reasoning_overrides` alone.
+
+When `session_id` names a writable session, `POST /api/reasoning` also
+stores the pick on that session (`reasoning_effort`, `""` for **Default**);
+an explicit session value, including `""`, takes precedence over the
+profile's per-model and global keys on that session's next turn.
 
 ## Gateway-backed browser chat
 
