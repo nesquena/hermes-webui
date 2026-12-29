@@ -60,8 +60,11 @@ def test_loading_older_messages_marks_scroll_programmatic_while_anchoring():
 
     set_idx = body.index("_programmaticScroll = true;")
     restore_idx = body.index("container.scrollTop = oldTop + addedHeight")
-    clear_idx = body.index("requestAnimationFrame(()=>{ _programmaticScroll = false; })")
+    clear_idx = body.index("requestAnimationFrame")
     assert set_idx < restore_idx < clear_idx
+    assert "scrollOwnerIsCurrent" in body, (
+        "Deferred programmatic-scroll cleanup must revalidate ownership."
+    )
 
 
 def test_loading_older_messages_captures_anchor_before_replacing_messages():

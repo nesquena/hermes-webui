@@ -151,6 +151,21 @@ This only applies to the transcript scroller. Other scroll surfaces (session
 list, clarify card, kanban columns) keep `contain`/default because nothing
 writes to them continuously.
 
+## History-load continuation ownership
+
+`_loadOlderMessages` captures the session ID, `_loadSessionGeneration`,
+`_messagesGeneration`, the current `S.messages` array, `_messageScrollInputGeneration`,
+and `_messageJumpScrollGeneration` before its first await. After every await it
+revalidates the session/load generation, transcript generation, and array identity
+before replacing the transcript. After its own replacement it establishes a scroll
+owner containing the current container, array identity/length/tail, and reader/jump
+generations. The post-render viewport restore, final unpin, and deferred rAF cleanup
+all revalidate that owner immediately before writing. A new reader input, a newer
+jump, a same-session reload, a replacement container, or a replacement transcript
+makes the continuation skip those writes rather than overwrite the newer state.
+Reader input does not discard the fetched page itself; it only revokes the stale
+scroll continuation.
+
 ## Glide content-append API
 
 `appendScrollContent(target, node, opts)` is the first caller-facing content-addition API. It requires `opts.owner` as `{sessionId, loadGeneration}`, captured before any await. Immediately before appending, it validates the current `S.session.session_id` and `_loadSessionGeneration`, and rejects a missing/stale owner or a detached/non-transcript target. It then appends one node synchronously and re-reads current `#messages` pin/unpin and reader-intent state. If following is allowed, it delegates to `_moveMessages` with fresh post-append geometry, `pin:false`, and the same owner, so it does not re-pin or clear reader intent; an unpinned reader or recent reader input is not moved. Deferred movement remains owned by `_moveMessages` and, for chases, `_smoothFollowBottom`: each retry re-reads ownership, current element, geometry, pin state, and intent before writing. Callers must not duplicate those writes.

@@ -5410,6 +5410,21 @@ async function _loadOlderMessages() {
   // bails out so we never prepend stale older messages onto a freshly
   // rebuilt transcript (#1937).
   const startGeneration = _messagesGeneration;
+  const loadGeneration = typeof _loadSessionGeneration === 'number' ? _loadSessionGeneration : null;
+  const inputGeneration = typeof _messageScrollInputGeneration === 'number' ? _messageScrollInputGeneration : null;
+  const jumpGeneration = typeof _messageJumpScrollGeneration === 'number' ? _messageJumpScrollGeneration : null;
+  const initialMessages = S.messages;
+  // Ownership for the data continuation. Reader input does not invalidate the
+  // fetched page; it only invalidates the later scroll restoration below.
+  const sessionLoadOwnerIsCurrent = () => {
+    if (!S.session || S.session.session_id !== sid) return false;
+    if (_loadingSessionId !== null && _loadingSessionId !== sid) return false;
+    if (loadGeneration !== null &&
+        (typeof _loadSessionGeneration !== 'number' || _loadSessionGeneration !== loadGeneration)) return false;
+    return _messagesGeneration === startGeneration;
+  };
+  const transcriptOwnerIsCurrent = () =>
+    sessionLoadOwnerIsCurrent() && Array.isArray(S.messages) && S.messages === initialMessages;
   try {
     // Two strategies, chosen by whether the growing tail window still fits under
     // the server's msg_limit ceiling (_MSG_LIMIT_MAX, mirroring backend
@@ -5447,15 +5462,9 @@ async function _loadOlderMessages() {
     //    latter is null between session loads, leaving a window where a
     //    stale response could prepend onto the new session's S.messages.
     if (!data || !data.session) return;
-    if (!S.session || S.session.session_id !== sid) return;
-    if (_loadingSessionId !== null && _loadingSessionId !== sid) return;
-    // Generation guard: another code path (typically jumpToSessionStart →
-    // _ensureAllMessagesLoaded) may have replaced S.messages while we were
-    // awaiting. Prepending older messages onto that replacement would
-    // duplicate the head of the transcript. Detect via the generation
-    // counter and abort cleanly. _oldestIdx and _messagesTruncated were
-    // already reset by the wholesale-replace path, so no rollback needed.
-    if (_messagesGeneration !== startGeneration) return;
+    // The session, load generation, transcript generation, and array identity
+    // must still describe the request that was issued.
+    if (!transcriptOwnerIsCurrent()) return;
     let responseSession = data.session;
     let expandedMsgs = (responseSession.messages || []).filter(m => m && m.role);
     // Recovered prompts are display-only: they are not part of the canonical
@@ -5502,9 +5511,7 @@ async function _loadOlderMessages() {
           {timeoutMs:120000}
         );
         if (!fallback || !fallback.session) { _loadingOlder = false; return; }
-        if (!S.session || S.session.session_id !== sid) return;
-        if (_loadingSessionId !== null && _loadingSessionId !== sid) return;
-        if (_messagesGeneration !== startGeneration) return;
+        if (!transcriptOwnerIsCurrent()) return;
         responseSession = fallback.session;
       }
       olderMsgs = (responseSession.messages || []).filter(m => m && m.role);
@@ -5539,6 +5546,9 @@ async function _loadOlderMessages() {
         Number(S.session && S.session.session_id === sid && S.session.pending_started_at) || 0
       );
     }
+    // Revalidate immediately before the wholesale replacement as well as after
+    // each await; a same-session reload must not be overwritten by this page.
+    if (!transcriptOwnerIsCurrent()) return;
     S.messages = nextMessages;
     _syncToolCallsForLoadedMessages(nextMessages, responseSession.tool_calls);
     // #7882 (greptile round-4 P2): older rows prepended during an in-flight
@@ -5575,8 +5585,36 @@ async function _loadOlderMessages() {
     _messageRenderWindowSize=_currentMessageRenderWindowSize()+Math.max(addedRenderable, MESSAGE_RENDER_WINDOW_DEFAULT);
     _messagesTruncated = !!responseSession._messages_truncated;
     _oldestIdx = responseSession._messages_offset || 0;
+    // Establish the scroll owner after our own transcript replacement. Every
+    // post-render write below must revalidate this owner, including deferred
+    // cleanup; reader input and a newer jump own the viewport from this point.
+    const scrollOwner = {
+      sessionId: sid,
+      loadGeneration,
+      messagesGeneration: _messagesGeneration,
+      inputGeneration,
+      jumpGeneration,
+      container,
+      messages: S.messages,
+      messagesLength: S.messages.length,
+      lastMessage: S.messages[S.messages.length - 1] || null
+    };
+    const scrollOwnerIsCurrent = () => {
+      if (!sessionLoadOwnerIsCurrent()) return false;
+      if ($('messages') !== container) return false;
+      if (!Array.isArray(S.messages) || S.messages !== scrollOwner.messages ||
+          S.messages.length !== scrollOwner.messagesLength ||
+          S.messages[S.messages.length - 1] !== scrollOwner.lastMessage) return false;
+      if (inputGeneration !== null &&
+          (typeof _messageScrollInputGeneration !== 'number' ||
+           _messageScrollInputGeneration !== inputGeneration)) return false;
+      if (jumpGeneration !== null &&
+          (typeof _messageJumpScrollGeneration !== 'number' ||
+           _messageJumpScrollGeneration !== jumpGeneration)) return false;
+      return true;
+    };
     renderMessages({ preserveScroll: true });
-    if (container) {
+    if (container && scrollOwnerIsCurrent()) {
       // Prepending older messages must not teleport the reader. Anchor to the
       // first visible rendered row and restore that row's top offset after the
       // prepend so synthetic virtual spacer heights cannot skew the delta.
@@ -5597,10 +5635,14 @@ async function _loadOlderMessages() {
         // Re-read the current geometry and clamp only if the browser/layout changed it.
         const freshMaxTop = Math.max(0, container.scrollHeight - container.clientHeight);
         if (container.scrollTop > freshMaxTop) container.scrollTop = freshMaxTop;
-        requestAnimationFrame(()=>{ _programmaticScroll = false; });
+        requestAnimationFrame(()=>{
+          if (scrollOwnerIsCurrent()) _programmaticScroll = false;
+        });
       }
+      // This unpin is intentional only while this exact history-load continuation
+      // still owns the current transcript, container, and reader intent.
+      _scrollPinned = false;
     }
-    _scrollPinned = false;
   } catch(e) {
     console.warn('_loadOlderMessages failed:', e);
   } finally {
