@@ -44,6 +44,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+if __package__:  # python -m tests.<gate> (package import); else run as a script from tests/
+    from ._browser_child_env import browser_child_env
+else:
+    from _browser_child_env import browser_child_env
 import browser_project_picker_keyboard as kb  # shared drivers (same directory)
 
 PORT = int(os.getenv("PICKER_SWEEP_PORT", "8799"))
@@ -324,11 +328,9 @@ def main():
     repo_root = os.path.dirname(HERE)
     server_py = os.path.join(repo_root, "server.py")
     state_dir = tempfile.mkdtemp(prefix="hermes-picker-sweep-")
-    env = os.environ.copy()
-    for k in list(env):
-        if k.endswith("_API_KEY"):
-            env.pop(k, None)
-    env.update({
+    # One isolated child env: no inherited HERMES_* override or provider key
+    # reaches the server, and every state path stays inside state_dir.
+    env = browser_child_env(state_dir, extra={
         "HERMES_WEBUI_PORT": str(PORT),
         "HERMES_WEBUI_HOST": "127.0.0.1",
         "HERMES_WEBUI_STATE_DIR": state_dir,

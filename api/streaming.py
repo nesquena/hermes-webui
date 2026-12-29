@@ -14267,6 +14267,38 @@ def _agent_cache_api_key_sig(resolved_api_key, credential_pool) -> str:
     return _hashlib.sha256((resolved_api_key or '').encode()).hexdigest()[:16]
 
 
+# Terminal backend identity for the agent cache signature (#6175, PR #6321).
+# One canonical fingerprint of the terminal backend fields lets a backend switch
+# (e.g. SSH endpoint or container image) mint a new agent instead of reusing an
+# agent built on the stale backend.
+_TERMINAL_BACKEND_IDENTITY_FIELDS: tuple[str, ...] = (
+    'TERMINAL_ENV',
+    'TERMINAL_SSH_HOST',
+    'TERMINAL_SSH_USER',
+    'TERMINAL_SSH_PORT',
+    'TERMINAL_SSH_KEY',
+    'TERMINAL_DOCKER_IMAGE',
+    'TERMINAL_SINGULARITY_IMAGE',
+    'TERMINAL_MODAL_IMAGE',
+    'TERMINAL_DAYTONA_IMAGE',
+)
+
+
+def _terminal_backend_identity(runtime_env: dict | None = None) -> tuple[str, ...]:
+    """Return a canonical hashable tuple of terminal backend identity fields."""
+    _env = runtime_env if isinstance(runtime_env, dict) else {}
+    identity: list[str] = []
+    for field in _TERMINAL_BACKEND_IDENTITY_FIELDS:
+        val = _env.get(field)
+        if val is None or val == '':
+            identity.append('')
+        elif isinstance(val, str):
+            identity.append(val)
+        else:
+            identity.append(str(val))
+    return tuple(identity)
+
+
 def _compute_agent_cache_signature(
     resolved_model: str | None,
     resolved_api_key: str | None,
@@ -14310,9 +14342,7 @@ def _compute_agent_cache_signature(
         provider_routing_kwargs or {},
         _public_prefill_context_status(prefill_context),
         profile_home or '',
-        _env.get('TERMINAL_ENV', '') or '',
-        _env.get('TERMINAL_SSH_HOST', '') or '',
-        _env.get('TERMINAL_SSH_USER', '') or '',
+        _terminal_backend_identity(_env),
     ], sort_keys=True)
     return _hashlib.sha256(_sig_blob.encode()).hexdigest()[:16]
 
@@ -15492,7 +15522,8 @@ def _run_agent_streaming(
         # honours the pin from `api.profiles._pin_process_profile_home()`.
         try:
             from api.agent_compat import agent_attr
-            discover_mcp_tools = agent_attr("tools.mcp_tool", "discover_mcp_tools", "tools.mcp_tool_discovery")
+            from api.mcp_runtime import MCP_FUNCTION_HOMES
+            discover_mcp_tools = agent_attr("tools.mcp_tool", "discover_mcp_tools", MCP_FUNCTION_HOMES)
             discover_mcp_tools()
         except Exception:
             pass  # MCP not available or not configured — non-fatal
