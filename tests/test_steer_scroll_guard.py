@@ -59,7 +59,11 @@ listener({{ data: JSON.stringify({{ text: 'guidance', session_id: 'sess',
   stream_id: 'stream', phase: 'drain' }}) }});
 {after_emit}
 while (raf.length) {{ frames++; raf.shift()(); }}
-console.log(JSON.stringify({{ moves: moves.length, frames, messages: S.messages.length, scrollTop: el.scrollTop }}));
+console.log(JSON.stringify({{ moves: moves.length, frames, messages: S.messages.length, scrollTop: el.scrollTop,
+  apiCalls: window.__apiCalls || 0, directAppends: window.__directAppends || 0,
+  inlineRows: typeof blocks !== 'undefined' ? blocks.children.length : 0,
+  moveOptions: moves.length ? moves[0][1] : null,
+  apiFollow: window.__apiOpts ? window.__apiOpts.follow : null }}));
 """
 
 
@@ -106,3 +110,59 @@ def test_steer_delivery_moves_pinned_reader_when_guards_allow():
     assert result["messages"] == 1, result
     assert result["frames"] > 0, result
     assert result["moves"] == 1, result
+
+
+INLINE_STUB = r"""
+const blocks = {
+  children: [],
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  appendChild(node) { this.children.push(node); window.__directAppends++; }
+};
+const liveTurn = { querySelector(selector) { return selector === '.assistant-turn-blocks' ? blocks : null; } };
+document.getElementById = (id) => id === 'messages' ? el : id === 'liveAssistantTurn' ? liveTurn : null;
+document.createElement = (tag) => ({
+  tag, dataset: {}, children: [],
+  appendChild(node) { this.children.push(node); },
+  setAttribute() {}
+});
+window.__apiCalls = 0;
+window.__directAppends = 0;
+function appendScrollContent(target, node, opts) {
+  window.__apiCalls++;
+  window.__apiOpts = opts;
+  target.children.push(node);
+}
+"""
+
+
+def test_steer_inline_row_uses_scroll_content_api():
+    result = _run(before_emit=INLINE_STUB)
+    assert result["messages"] == 1, result
+    assert result["apiCalls"] == 1, result
+    assert result["directAppends"] == 0, result
+    assert result["inlineRows"] == 1, result
+
+
+def test_steer_inline_append_rechecks_distance_before_follow():
+    stub = INLINE_STUB + r"""
+    const originalPush = S.messages.push.bind(S.messages);
+    S.messages.push = (...args) => { el.scrollTop = 0; return originalPush(...args); };
+    """
+    result = _run(before_emit=stub)
+    assert result["apiCalls"] == 1, result
+    assert result["apiFollow"] is False, result
+
+
+def test_steer_delivery_rechecks_distance_when_delayed_callback_runs():
+    # The reader moves far away from the tail before the nested callbacks run.
+    result = _run(after_emit="el.scrollTop = 0;")
+    assert result["messages"] == 1, result
+    assert result["moves"] == 0, result
+
+
+def test_steer_delivery_delegates_without_repinning():
+    result = _run()
+    assert result["moveOptions"]["pin"] is False, result
+    assert result["moveOptions"]["chase"] is True, result
+    assert result["moveOptions"]["asBottom"] is True, result

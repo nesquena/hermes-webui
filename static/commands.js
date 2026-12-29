@@ -2487,18 +2487,13 @@ function _showSteerRecovery(msg, explicitSteer, fallback) {
   dismissBtn.textContent = t('steer_recovery_dismiss');
   dismissBtn.addEventListener('click', () => el.remove());
   el.appendChild(dismissBtn);
-  inner.appendChild(el);
-  // Glide to reveal the recovery bar instead of an instant snap (same as the
-  // steer indicator): it lands at the bottom of the transcript, off-screen when
-  // pinned mid-stream.
-  const el2=document.getElementById('messages');
-  // Only re-pin if the reader is still pinned — a manual scroll up sets
-  // _messageUserUnpinned; the recovery bar must not yank them back.
-  if(el2&&typeof _smoothFollowBottom==='function'&&typeof _scrollPinned!=='undefined'&&_scrollPinned&&!(typeof _messageUserUnpinned!=='undefined'&&_messageUserUnpinned)){
-    _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
-    _smoothFollowBottom(el2);
-  } else if(typeof scrollToBottom==='function'&&typeof _scrollPinned!=='undefined'&&_scrollPinned&&!(typeof _messageUserUnpinned!=='undefined'&&_messageUserUnpinned)){
-    scrollToBottom();
+  // Append through the Glide content API. It re-reads pin/intent state and
+  // delegates any deferred tail movement to _moveMessages.
+  if(typeof appendScrollContent==='function'){
+    appendScrollContent(inner,el,{follow:true});
+  }else{
+    // Node harnesses that extract this function alone still get the row.
+    inner.appendChild(el);
   }
 }
 

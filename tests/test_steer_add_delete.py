@@ -327,12 +327,14 @@ def test_recovery_bar_respects_manual_scroll():
     scrolled up (_messageUserUnpinned) — only a genuine return to
     the tail clears it."""
     cmds = (REPO / "static" / "commands.js").read_text(encoding="utf-8")
-    recovery = cmds[cmds.index("Glide to reveal the recovery bar"):cmds.index("Glide to reveal the recovery bar")+700]
-    assert "typeof _scrollPinned!=='undefined'&&_scrollPinned" in recovery, (
-        "recovery bar re-pin must be gated on current pin state"
+    recovery = function_body(cmds, "_showSteerRecovery")
+    assert "appendScrollContent(inner,el,{follow:true})" in recovery, (
+        "recovery content must use the Glide content API"
     )
-    assert "_messageUserUnpinned" in recovery, (
-        "recovery bar must respect the manual-scroll flag"
+    ui = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
+    api = function_body(ui, "appendScrollContent")
+    assert "_scrollPinned" in api and "_messageUserUnpinned" in api, (
+        "the content API must respect current pin and manual-scroll state"
     )
 
 

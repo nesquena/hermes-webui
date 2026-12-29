@@ -19,6 +19,22 @@ the live tail, when reader input releases that glue, and how a reader regains
 it. The scroll listener, the settle writer, and the queued live-render restore
 all consult this same state, so a change here must keep all three consistent.
 
+## CRITICAL: never assume scroll state survives an event boundary
+
+Scroll state is **not a stable snapshot across event-changing boundaries**.
+Tool-call events, DOM renders, scroll events, ResizeObserver notifications,
+`requestAnimationFrame`, `setTimeout`, and `await` can all allow another callback
+to run before a deferred scroll operation resumes.
+
+After every such boundary, re-read the current `#messages` state from scratch
+before deciding or writing: `scrollTop`, `scrollHeight`, `clientHeight`, pin/unpin
+flags, and scroll ownership/generation state. Values captured before the boundary
+are historical input only; do not reuse them as if they were still current.
+
+Do not add a wait or mutex to preserve an old snapshot. Keep the variables
+consistent so the next party can read fresh state and act on it. Any change to
+scrolling or tool-call/render event handling must preserve this rule.
+
 ## State model
 
 Three pieces of state own the outcome, all inside `static/ui.js`:
@@ -134,6 +150,12 @@ stale. The pinned restore helper then has an explicit hybrid contract:
 This only applies to the transcript scroller. Other scroll surfaces (session
 list, clarify card, kanban columns) keep `contain`/default because nothing
 writes to them continuously.
+
+## Glide content-append API
+
+`appendScrollContent(target, node, opts)` is the first caller-facing content-addition API. It appends one node synchronously, then re-reads current `#messages` pin/unpin and reader-intent state. If following is allowed, it delegates to `_moveMessages` with fresh post-append geometry and `pin:false`, so it does not re-pin or clear reader intent; an unpinned reader or recent reader input is not moved. Deferred movement remains owned by `_moveMessages`: each retry re-reads the current element, geometry, pin/ownership, and intent before writing. Callers must not duplicate those writes.
+
+The `steer_delivered` path uses `appendScrollContent` for inline steer rows and `_moveMessages(..., {pin:false})` for deferred tail following. Its append and callback decisions re-read current element, pin/intent, and near-bottom geometry rather than reusing `_wasPinned`.
 
 ## Manual verification checklist
 

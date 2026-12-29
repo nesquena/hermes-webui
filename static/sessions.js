@@ -2789,6 +2789,7 @@ async function _switchProfileForSessionLoad(profile){
   }
 }
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 async function loadSession(sid){
   let opts = arguments[1] || {};
   const requestedSid=sid;
@@ -5397,6 +5398,7 @@ function _advanceVisibleBaselineForServerKnownRows(sid, addedVisibleRows){
   }
 }
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 async function _loadOlderMessages() {
   if (_loadingOlder || !_messagesTruncated) return;
   const sid = S.session ? S.session.session_id : null;
@@ -5592,6 +5594,9 @@ async function _loadOlderMessages() {
         _programmaticScroll = true;
         _programmaticScrollSetAt = performance.now();
         container.scrollTop = oldTop + addedHeight;
+        // Re-read the current geometry and clamp only if the browser/layout changed it.
+        const freshMaxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+        if (container.scrollTop > freshMaxTop) container.scrollTop = freshMaxTop;
         requestAnimationFrame(()=>{ _programmaticScroll = false; });
       }
     }
@@ -5646,6 +5651,7 @@ function _transcriptIsFresh(before) {
 // triggers directly ignore the result; the automatic search-hit jump (#5106)
 // opts in to rejectIfStale, because a reply that lands after the user sent
 // (or finished) a turn would otherwise replace the transcript and hide it.
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 async function _ensureAllMessagesLoaded(opts) {
   const rejectIfStale = !!(opts && opts.rejectIfStale);
   if (!S.session) return false;

@@ -155,3 +155,37 @@ def test_move_messages_pin_false_leaves_reader_unpinned():
     assert m["scrollTop"] == 300, f"the move must still land at the target, got {m['scrollTop']}"
     assert m["pinned"] is False, "pin:false must not pin an unpinned reader"
     assert m["userUnpinned"] is True, "pin:false must leave the reader's unpinned state untouched"
+
+
+def test_move_messages_raf_retry_rereads_bottom_geometry():
+    src = _base() + _api() + """
+    jumpToBottom();
+    el.scrollHeight = 1200;
+    el.clientHeight = 100;
+    el.scrollTop = 500;
+    const retry = _rafCallbacks.shift();
+    if (retry) retry();
+    console.log(JSON.stringify({ scrollTop: el.scrollTop }));
+    """
+    m = _run_node(src)
+    assert m["scrollTop"] == 1100, (
+        "the rAF retry must re-read scrollHeight/clientHeight and use the new bottom, "
+        f"not the captured target; got {m['scrollTop']}"
+    )
+
+
+def test_move_messages_raf_retry_rechecks_pin_state():
+    src = _base() + _api() + """
+    jumpToBottom();
+    _messageUserUnpinned = false;
+    _scrollPinned = false;
+    el.scrollTop = 400;
+    const retry = _rafCallbacks.shift();
+    if (retry) retry();
+    console.log(JSON.stringify({ scrollTop: el.scrollTop }));
+    """
+    m = _run_node(src)
+    assert m["scrollTop"] == 400, (
+        "the rAF retry must re-check _scrollPinned and leave a changed reader position alone; "
+        f"got {m['scrollTop']}"
+    )

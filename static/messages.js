@@ -1718,6 +1718,7 @@ function _yieldToPaint(){
   });
 }
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 async function send(){
   if(S.session&&S.session.chat_read_only_reason){
     return;
@@ -6734,7 +6735,8 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   let _cachedParsed=null;
   let _cachedParsedText='';
   let _cachedParsedReasoning='';
-  function _scheduleRender(parsed){
+  // !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
+function _scheduleRender(parsed){
     // If caller provides a pre-computed parse result, cache it for _doRender.
     if(parsed){
       _cachedParsed=parsed;
@@ -6758,6 +6760,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     // performance.now() is monotonic so tab suspend/resume and NTP adjustments
     // cannot produce negative or enormous deltas.
     const sinceLastMs=performance.now()-_lastRenderMs;
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     const _doRender=()=>{
       _pendingRafHandle=null;
       _renderPending=false;
@@ -6955,7 +6958,8 @@ function _snapToTailIfPinned(snapshot){
     });
   }
 
-  function _wireSSE(source){
+  // !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
+function _wireSSE(source){
     // Pinned means pinned: snap to maxTop synchronously after a settle
     // render. Only a manual scroll breaks the pin; an unpinned reader
     // keeps their position. Used by the done handler, the stream-end
@@ -7252,6 +7256,7 @@ function _snapToTailIfPinned(snapshot){
     // the fixes below (_streamFinalized guard + cancelAnimationFrame in the
     // terminal handlers) address it without needing a reset here.
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('token',e=>{
       if(_terminalStateReached||_streamFinalized) return;
       const d=JSON.parse(e.data);
@@ -7276,6 +7281,7 @@ function _snapToTailIfPinned(snapshot){
       }
     });
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('interim_assistant',e=>{
       if(_terminalStateReached||_streamFinalized) return;
       const d=JSON.parse(e.data);
@@ -7360,6 +7366,7 @@ function _snapToTailIfPinned(snapshot){
       _scheduleRender();
     });
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('reasoning',e=>{
       if(_terminalStateReached||_streamFinalized) return;
       if(!_ownsActiveStreamOrBackground()) return;
@@ -7376,6 +7383,7 @@ function _snapToTailIfPinned(snapshot){
       }
     });
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('tool',e=>{
       if(_terminalStateReached||_streamFinalized) return;
       if(!S.session||S.session.session_id!==activeSid||S.activeStreamId!==streamId) return;
@@ -7414,6 +7422,7 @@ function _snapToTailIfPinned(snapshot){
       scrollIfPinned();
     });
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('tool_complete',e=>{
       if(_terminalStateReached||_streamFinalized) return;
       if(!S.session||S.session.session_id!==activeSid||S.activeStreamId!==streamId) return;
@@ -7493,6 +7502,7 @@ function _snapToTailIfPinned(snapshot){
       if(typeof scheduleTodosRefresh==='function') scheduleTodosRefresh();
     });
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('approval',e=>{
       const d=JSON.parse(e.data);
       _applyToAnchor('approval',d,e);
@@ -7503,6 +7513,7 @@ function _snapToTailIfPinned(snapshot){
       // reload) dedupes through the same per-id gate.
     });
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('clarify',e=>{
       const d=JSON.parse(e.data);
       _applyToAnchor('clarify',d,e);
@@ -7654,6 +7665,7 @@ function _snapToTailIfPinned(snapshot){
       }
     });
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('done',e=>{
       if(_streamFinalized) return;
       _stopProcessingPromptHeartbeat();
@@ -8083,6 +8095,7 @@ function _snapToTailIfPinned(snapshot){
       _finishDone();
     });
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('stream_end',async e=>{
       if(_streamFinalized){
         _closeSource(source);
@@ -8115,6 +8128,7 @@ function _snapToTailIfPinned(snapshot){
       _finalizeStreamEndFallback(source);
     });
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('pending_steer_leftover',e=>{
       // Terminal leftover: restore as editable pending input on completion,
       // cancellation, or error. Never auto-queue or auto-resend it.
@@ -8136,6 +8150,7 @@ function _snapToTailIfPinned(snapshot){
       }catch(_){}
     });
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('steer_delivered',e=>{
       // A steer was activated after the agent appended its standalone row.
       // Emit the visual boundary so it leaves the pending list and its response
@@ -8167,7 +8182,6 @@ function _snapToTailIfPinned(snapshot){
         // ABSOLUTE scrollTop, stranding them Δpx above the recovered tail (the
         // chase then creeps). Capture near-bottom/pinned state BEFORE the rebuild;
         // re-pin to the tail AFTER it (below).
-        const _el0=document.getElementById('messages');
         const _canFollowMessageTail=()=>{
           if(typeof window._autoScrollFollow!=='undefined'&&window._autoScrollFollow===false)return false;
           if(typeof _isMessageReaderUnpinned==='function'){
@@ -8176,7 +8190,10 @@ function _snapToTailIfPinned(snapshot){
           if(typeof _scrollPinned!=='undefined'&&!_scrollPinned)return false;
           return true;
         };
-        const _wasPinned=!!_el0&&_canFollowMessageTail()&&(_el0.scrollHeight-_el0.scrollTop-_el0.clientHeight)<=250;
+        const _nearBottomNow=()=>{
+          const el=document.getElementById('messages');
+          return !!el&&_canFollowMessageTail()&&(el.scrollHeight-el.scrollTop-el.clientHeight)<=250;
+        };
         // A steer is a segment boundary too. Flush a token that is still waiting
         // for its deferred render before resetting segmentStart; otherwise the
         // reset cancels that render and the pre-steer paragraph disappears from
@@ -8259,7 +8276,11 @@ function _snapToTailIfPinned(snapshot){
               _body.textContent=txt;
               _box.appendChild(_badge);
               _box.appendChild(_body);
-              _blocks.appendChild(_box);
+              if(typeof appendScrollContent==='function'){
+                appendScrollContent(_blocks,_box,{follow:_nearBottomNow()});
+              }else{
+                _blocks.appendChild(_box);
+              }
               // Issue #9520: the steer is a display boundary. Reset at the
               // current assistantText length, then eagerly create the fresh
               // segment after the box. The next response token fills that
@@ -8309,7 +8330,7 @@ function _snapToTailIfPinned(snapshot){
         // _scheduleBottomRecheck retry every 400ms until the reader is genuinely at
         // the REAL bottom — it re-reads the recovered scrollHeight each retry and
         // carries downward momentum, so the catch-up completes instead of freezing.
-        if(_wasPinned){
+        if(_nearBottomNow()){
           requestAnimationFrame(()=>requestAnimationFrame(()=>{
             try{
               const _el=document.getElementById('messages');
@@ -8317,18 +8338,20 @@ function _snapToTailIfPinned(snapshot){
               const _ownsPane=typeof S!=='undefined'&&S&&S.session&&S.session.session_id===activeSid&&S.activeStreamId===streamId;
               const _sourceOpen=!source||typeof source.readyState!=='number'||source.readyState===1;
               if(!_el||!_streaming||!_ownsPane||!_sourceOpen||!_canFollowMessageTail()) return;
+              if(_el.scrollHeight-_el.scrollTop-_el.clientHeight>250) return;
               // Cancel any converged-but-short chase + re-pin + glide to the real
               // bottom; _smoothFollowRAF becomes 0 so the recheck is allowed to glide.
-              if(typeof _moveMessages==='function') _moveMessages(_el.scrollHeight-_el.clientHeight, {});
+              if(typeof _moveMessages==='function'){
+                _moveMessages(_el.scrollHeight-_el.clientHeight,{asBottom:true,chase:true,pin:false});
+              }
               if(typeof _scheduleBottomRecheck==='function') _scheduleBottomRecheck(_el);
-              else if(typeof _setMessageScrollToBottom==='function') _setMessageScrollToBottom();
-              else _el.scrollTop=_el.scrollHeight;
             }catch(_){}
           }));
         }
       }catch(_){}
     });
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('compressing',e=>{
       // Context auto-compression is starting. Surface the same calm running
       // compression card as manual /compress while the summarizer LLM call runs.
@@ -8359,6 +8382,7 @@ function _snapToTailIfPinned(snapshot){
       snapshotLiveTurn();
     });
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('compressed',e=>{
       // Context was auto-compressed during this turn. Keep the live timeline
       // honest by transitioning the running divider into a completed divider;
@@ -8414,6 +8438,7 @@ function _snapToTailIfPinned(snapshot){
       }catch(_){}
     });
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('apperror',e=>{
       if(_bailOutOfTerminalEventsFromStaleStream(source)) return;
       _clearStreamEndRecovery();
@@ -8584,6 +8609,7 @@ function _snapToTailIfPinned(snapshot){
       }catch(_){}
     });
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('error',async e=>{
       if(_bailOutOfTerminalEventsFromStaleStream(source) && !_streamFinalized){
         return;
@@ -8703,6 +8729,7 @@ function _snapToTailIfPinned(snapshot){
       _handleStreamError(source);
     });
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
     source.addEventListener('cancel',e=>{
       if(_bailOutOfTerminalEventsFromStaleStream(source)) return;
       _clearStreamEndRecovery();
@@ -9397,6 +9424,7 @@ function transcript(){
 
 let _composerAutoResizeRaf=0;
 let _composerLastResizeValue='';
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function autoResize(){
   if(_composerAutoResizeRaf && typeof cancelAnimationFrame==='function'){
     cancelAnimationFrame(_composerAutoResizeRaf);
@@ -9496,9 +9524,11 @@ function autoResize(){
   // ResizeObserver is the safety net for growth paths that don't route here.
   if(el.offsetHeight>_prevComposerH && typeof _repinMessagesAfterComposerResize==='function') _repinMessagesAfterComposerResize();
 }
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function scheduleComposerAutoResize(){
   if(typeof requestAnimationFrame!=='function'){autoResize();return;}
   if(_composerAutoResizeRaf) return;
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
   _composerAutoResizeRaf=requestAnimationFrame(()=>{
     _composerAutoResizeRaf=0;
     autoResize();
@@ -10090,6 +10120,7 @@ function _approvalMessagesNearBottom(messages) {
   return messages.scrollHeight - messages.scrollTop - messages.clientHeight < 150;
 }
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _syncApprovalTranscriptSpace(card, opts) {
   opts = opts || {};
   const messages = $("messages");
@@ -10118,17 +10149,25 @@ function _syncApprovalTranscriptSpace(card, opts) {
   const collapsed = card.classList.contains("collapsed");
   messages.classList.add("approval-open");
   messages.classList.toggle("approval-collapsed", collapsed);
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
   const measure = () => {
     if (!card.classList.contains("visible")) return;
-    const target = collapsed ? card : (card.querySelector(".approval-inner") || card);
+    const currentMessages = $("messages");
+    if (!currentMessages) return;
+    const currentCollapsed = card.classList.contains("collapsed");
+    const currentUnpinned = typeof _messageUserUnpinned !== 'undefined' && _messageUserUnpinned;
+    const currentPinned = typeof _scrollPinned === 'undefined' ? true : _scrollPinned;
+    const recentIntent = typeof _recentNonMessageScrollIntent === "function" && _recentNonMessageScrollIntent();
+    const currentNearBottom = !currentUnpinned && currentPinned && !recentIntent && _approvalMessagesNearBottom(currentMessages);
+    const target = currentCollapsed ? card : (card.querySelector(".approval-inner") || card);
     const h = target && target.getBoundingClientRect().height;
     if (h > 0) {
-      messages.style.setProperty(collapsed ? "--approval-dock-height" : "--approval-card-height", Math.ceil(h + 24) + "px");
+      currentMessages.style.setProperty(currentCollapsed ? "--approval-dock-height" : "--approval-card-height", Math.ceil(h + 24) + "px");
     }
-    if (wasNearBottom) {
+    if (currentNearBottom) {
       if (typeof _smoothFollowBottom === "function") {
         _messageUserUnpinned = false; _scrollPinned = true; _nearBottomCount = 2;
-        _smoothFollowBottom(messages);
+        _smoothFollowBottom(currentMessages);
       } else if (typeof scrollToBottom === "function") scrollToBottom();
     }
   };
@@ -11231,6 +11270,7 @@ function _clarifyMessagesNearBottom(messages) {
   return messages.scrollHeight - messages.scrollTop - messages.clientHeight < 150;
 }
 
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
 function _syncClarifyTranscriptSpace(card, opts) {
   opts = opts || {};
   const messages = $("messages");
@@ -11259,17 +11299,25 @@ function _syncClarifyTranscriptSpace(card, opts) {
   const collapsed = card.classList.contains("collapsed");
   messages.classList.add("clarify-open");
   messages.classList.toggle("clarify-collapsed", collapsed);
+// !!! CRITICAL: AN EVENT CAN TAKE OVER HERE. AFTER THIS BOUNDARY, RE-READ ALL SCROLLING STATE FROM SCRATCH; NEVER ASSUME OLD STATE IS CONSISTENT. NO LOCKS OR WAITING. !!!
   const measure = () => {
     if (!card.classList.contains("visible")) return;
-    const target = collapsed ? card : (card.querySelector(".clarify-inner") || card);
+    const currentMessages = $("messages");
+    if (!currentMessages) return;
+    const currentCollapsed = card.classList.contains("collapsed");
+    const currentUnpinned = typeof _messageUserUnpinned !== 'undefined' && _messageUserUnpinned;
+    const currentPinned = typeof _scrollPinned === 'undefined' ? true : _scrollPinned;
+    const recentIntent = typeof _recentNonMessageScrollIntent === "function" && _recentNonMessageScrollIntent();
+    const currentNearBottom = !currentUnpinned && currentPinned && !recentIntent && _clarifyMessagesNearBottom(currentMessages);
+    const target = currentCollapsed ? card : (card.querySelector(".clarify-inner") || card);
     const h = target && target.getBoundingClientRect().height;
     if (h > 0) {
-      messages.style.setProperty(collapsed ? "--clarify-dock-height" : "--clarify-card-height", Math.ceil(h + 24) + "px");
+      currentMessages.style.setProperty(currentCollapsed ? "--clarify-dock-height" : "--clarify-card-height", Math.ceil(h + 24) + "px");
     }
-    if (wasNearBottom) {
+    if (currentNearBottom) {
       if (typeof _smoothFollowBottom === "function") {
         _messageUserUnpinned = false; _scrollPinned = true; _nearBottomCount = 2;
-        _smoothFollowBottom(messages);
+        _smoothFollowBottom(currentMessages);
       } else if (typeof scrollToBottom === "function") scrollToBottom();
     }
   };

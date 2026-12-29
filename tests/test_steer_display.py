@@ -389,26 +389,24 @@ def test_pinned_reader_does_not_lose_tail_on_steer():
 
 def test_steer_repin_wiring():
     """Pin the steer bug #3 fix in the served messages.js: the steer_delivered
-    handler captures pin/near-bottom state before the promo rebuild and re-pins
-    to the tail after it, gated on an active stream.
+    handler re-reads pin/near-bottom state before following and uses Glide
+    without re-pinning or clearing reader intent.
     """
     msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
 
-    # Pin state captured BEFORE the rebuild (near-bottom within 250px).
-    assert "_wasPinned" in msgs, "steer_delivered must capture pin/near-bottom state before the rebuild"
-    assert "scrollHeight-_el0.scrollTop-_el0.clientHeight)<=250" in msgs, \
-        "near-bottom capture must use the scrollHeight-scrollTop-clientHeight<=250 test"
+    assert "_nearBottomNow" in msgs, "steer_delivered must read current near-bottom state"
+    assert "el.scrollHeight-el.scrollTop-el.clientHeight)<=250" in msgs, \
+        "near-bottom check must use current scrollHeight-scrollTop-clientHeight<=250"
 
-    # Re-pin to the tail AFTER the rebuild: cancel the converged chase, re-pin,
-    # glide to the real bottom, then retry via the bottom-recheck.
-    assert "_moveMessages" in msgs, "steer_delivered must re-pin to the tail via _moveMessages (pin:true) after the promo rebuild"
+    assert "_moveMessages" in msgs, "steer_delivered must follow through _moveMessages"
     assert "scrollHeight-_el.clientHeight" in msgs, \
-        "re-pin must target the real bottom (scrollHeight-clientHeight)"
+        "follow must target the real bottom (scrollHeight-clientHeight)"
+    assert "pin:false" in msgs, "following must not re-pin or clear reader intent"
     assert "_scheduleBottomRecheck" in msgs, \
-        "re-pin must hand off to _scheduleBottomRecheck so it retries every 400ms until the reader reaches the REAL bottom (the rebuild transiently collapses scrollHeight and the composer grows, so the tail is a moving target)"
-    assert "if(_wasPinned){" in msgs, "re-pin must be gated on the captured pin state"
+        "follow must hand off to _scheduleBottomRecheck for fresh retries"
+    assert "if(_nearBottomNow()){" in msgs, "follow must be gated on current pin/geometry state"
     assert "requestAnimationFrame(()=>requestAnimationFrame(" in msgs, \
-        "re-pin must run in a nested rAF AFTER the promo rebuild's renderMessages"
+        "follow must run in a nested rAF AFTER the promo rebuild's renderMessages"
 
 
 def test_steer_choreography_acceptance_vs_drain_phase():
@@ -770,8 +768,8 @@ def test_settle_gap_restore_and_drain_promotion_and_immediate_steer_line():
         "pinned fallback must snap to maxTop, not snapshot.top"
     assert "else if(!streamingActive && effMaxTop-preBottom>prevTop+200){" in ui, \
         "only non-live render-window expansion may use the bottom-relative gap; live appends preserve the chase"
-    assert "if(el.scrollTop < target-200){" in ui, \
-        "reapply must only fire when stranded below the gap (never snap a mid-glide reader back up)"
+    assert "if(currentTop < target-200){" in ui, \
+        "reapply must use the fresh current position and only fire when stranded below the gap"
     assert "const _maxTop=(_floor>0 && _rawMaxTop<_floor-(typeof GLIDE_FLOOR_RESET_PX!=='undefined'?GLIDE_FLOOR_RESET_PX:60))?_rawMaxTop:Math.max(_rawMaxTop,_floor);" in msgs, \
         "settle snap must reset a stale floor on shrink (no up-then-down bump)"
     assert "_el.__smoothFollowPos=_el.scrollTop;" in msgs, \
