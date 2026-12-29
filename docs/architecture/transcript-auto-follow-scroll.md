@@ -188,6 +188,10 @@ The `steer_delivered` path uses `appendScrollContent` for inline steer rows and 
 
 The native `#messages` scroll listener captures the session ID, load generation, transcript generation, container, reader-input generation, and jump generation at each scroll event, before scheduling its rAF. The deferred callback revalidates that owner and the current `#messages` element before pin/unpin, geometry, cue, and history-prefetch work. Its bottom-follow calls pass the same owner and validator through the optional `_setMessageScrollToBottom(instant, owner, validateOwner)` parameters into Glide, so later chase/recheck retries cannot outlive the listener's ownership. Other callers remain ownerless legacy calls with their existing behavior.
 
+## Bottom-settle ownership
+
+`_settleMessageScrollToBottom` captures the same session/load/transcript/container/reader/jump owner before creating its `ResizeObserver`. Its shared `canWrite` guard revalidates that owner in addition to the current element, pin state, Auto-follow setting, and reader intent. The observer rAF, 300ms quiet timer, and 2s final fallback all use that guard; their deferred movement forwards the owner and validator through the optional `_setMessageScrollToBottom` and `jumpToBottom` parameters into Glide. Existing callers that do not supply those optional arguments retain their prior behavior.
+
 ## Manual verification checklist
 
 Desktop, narrow/mobile width, and long streaming content per the UI/UX guide:

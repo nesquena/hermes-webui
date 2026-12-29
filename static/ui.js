@@ -11123,6 +11123,18 @@ function _settleMessageScrollToBottom(force, explicit){
 
   const el=document.getElementById('messages');
   if(!el) return;
+  const _settleOwner={
+    sessionId:typeof S!=='undefined'&&S&&S.session?String(S.session.session_id||''):'',
+    loadGeneration:typeof _loadSessionGeneration==='number'?_loadSessionGeneration:null,
+    container:el
+  };
+  if(typeof _messagesGeneration==='number')_settleOwner.messagesGeneration=_messagesGeneration;
+  if(typeof _messageScrollInputGeneration==='number')_settleOwner.inputGeneration=_messageScrollInputGeneration;
+  if(typeof _messageJumpScrollGeneration==='number')_settleOwner.jumpGeneration=_messageJumpScrollGeneration;
+  const _settleOwnerIsCurrent=()=>{
+    if(!_settleOwner.sessionId || _settleOwner.loadGeneration===null)return true;
+    return typeof _scrollContentOwnerIsCurrent==='function'&&_scrollContentOwnerIsCurrent(_settleOwner);
+  };
   // Observe the GROWING content node, not the scroll container. #messages is the
   // scroller but its box is fixed by the flex layout, so it never resizes — the
   // transcript grows inside #msgInner (.messages-inner). Observing #messages
@@ -11132,6 +11144,7 @@ function _settleMessageScrollToBottom(force, explicit){
   const canWrite=()=>{
     const currentEl=document.getElementById('messages');
     if(currentEl!==el) return false;
+    if(typeof _settleOwnerIsCurrent==='function'&&!_settleOwnerIsCurrent())return false;
     if((!window._autoScrollFollow&&!explicit)||!_scrollPinned||_messageUserUnpinned) return false;
     return !(typeof _recentNonMessageScrollIntent==='function'&&_recentNonMessageScrollIntent()) &&
       !(typeof _recentMessageScrollIntent==='function'&&_recentMessageScrollIntent()) &&
@@ -11156,7 +11169,7 @@ function _settleMessageScrollToBottom(force, explicit){
     _settleRAF=requestAnimationFrame(()=>{
       if(token!==_bottomSettleToken) return;
       if(!canWrite()){ ro.disconnect(); if(_settleRO===ro) _settleRO=null; _programmaticScroll=false; return; }
-      _setMessageScrollToBottom(explicit);
+      _setMessageScrollToBottom(explicit,_settleOwner,_settleOwnerIsCurrent);
     });
     // After 300ms of quiet, disconnect — layout is stable.
     clearTimeout(_settleTimer);
@@ -11164,7 +11177,7 @@ function _settleMessageScrollToBottom(force, explicit){
       if(token!==_bottomSettleToken) return;
       if(!canWrite()){ ro.disconnect(); if(_settleRO===ro) _settleRO=null; _programmaticScroll=false; return; }
       ro.disconnect(); if(_settleRO===ro) _settleRO=null;
-      _setMessageScrollToBottom(explicit);
+      _setMessageScrollToBottom(explicit,_settleOwner,_settleOwnerIsCurrent);
     },300);
   });
   _settleRO=ro;
@@ -11187,11 +11200,11 @@ function _settleMessageScrollToBottom(force, explicit){
     if(token!==_bottomSettleToken) return;
     ro.disconnect(); if(_settleRO===ro) _settleRO=null;
     if(!canWrite()){ _programmaticScroll=false; return; }
-    _settleFinalScroll(token);
+    _settleFinalScroll(token,_settleOwner,_settleOwnerIsCurrent);
   },2000);
 }
 
-function _settleFinalScroll(token){
+function _settleFinalScroll(token, owner, validateOwner){
   if(token!==_bottomSettleToken) return;
   // Defer to an actively-gliding chase. The 2s static-content snap would cut a
   // far smooth glide (e.g. the End button from far away) short; if the chase is
@@ -11204,7 +11217,7 @@ function _settleFinalScroll(token){
     return;
   }
   // Snap to the tail via the Glide API (carries the programmatic latch + #3319 retry).
-  jumpToBottom();
+  jumpToBottom(owner,validateOwner);
 }
 function scrollIfPinned(){
   if(!window._autoScrollFollow) return;
@@ -11439,7 +11452,7 @@ function appendScrollContent(target, node, opts){
 }
 function jumpTo(y){ _moveMessages(y, {instant:true}); }
 function jumpToAbsolute(y, opts){ _moveMessages(y, Object.assign({instant:true}, opts||{})); }
-function jumpToBottom(){ const el=document.getElementById('messages'); if(!el) return; _moveMessages(el.scrollHeight-el.clientHeight, {instant:true, asBottom:true}); }
+function jumpToBottom(owner, validateOwner){ const el=document.getElementById('messages'); if(!el) return; _moveMessages(el.scrollHeight-el.clientHeight, {instant:true, asBottom:true, owner:owner||null, ownerIsCurrent:validateOwner}); }
 function jumpToTop(){ _moveMessages(0, {instant:true}); }
 function jumpToRelative(d){ const el=document.getElementById('messages'); if(!el) return; _moveMessages(el.scrollTop + d, {instant:true}); }
 
