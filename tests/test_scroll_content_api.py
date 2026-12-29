@@ -410,3 +410,10 @@ def test_smooth_follow_chase_rejects_stale_owner():
     move = function_body(UI_JS, "_moveMessages")
     assert "_smoothFollowBottom(el, null, false, owner, ownerIsCurrent)" in move
     assert "_smoothFollowBottom(el, y, !opts.asBottom, owner, ownerIsCurrent)" in move
+
+
+def test_dom_replace_and_snapshot_restore_forward_scroll_owner():
+    follow = function_body(UI_JS, "_followMessagesAfterDomReplace")
+    restore = function_body(UI_JS, "_restorePinnedMessageScrollSnapshot")
+    assert "_smoothFollowBottom(el, null, false, owner, ownerIsCurrent)" in follow
+    assert "_smoothFollowBottom(el, target, null, owner, ownerIsCurrent)" in restore

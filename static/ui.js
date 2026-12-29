@@ -10665,8 +10665,16 @@ const GLIDE_CREEP_VEL=15;
 const GLIDE_FLOOR_RESET_PX=60;
 function _smoothFollowBottom(el, fixedTarget, stopOnConverge, owner, validateOwner){
   const ownerIsCurrent=()=>{
+    const currentSid=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||'';
+    // Unknown identity never authorizes a chase frame. Ownerless legacy calls
+    // remain supported only with a known current session and matching DOM.
+    if(!currentSid)return false;
+    if(typeof document==='undefined'||typeof document.getElementById!=='function')return false;
+    if(document.getElementById('messages')!==el)return false;
+    if(owner&&(!owner.sessionId||owner.loadGeneration===null))return false;
     if(typeof validateOwner==='function')return validateOwner();
-    return !owner || (typeof _scrollContentOwnerIsCurrent==='function'&&_scrollContentOwnerIsCurrent(owner));
+    if(owner)return typeof _scrollContentOwnerIsCurrent==='function'&&_scrollContentOwnerIsCurrent(owner);
+    return true;
   };
   if(!ownerIsCurrent())return;
   // A chase is already gliding toward the tail. Let it continue and pick up the
@@ -11150,8 +11158,16 @@ function _followMessagesAfterDomReplace(){
     // active stream) keeps the instant snap-to-tail.
     const streamingActive=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy));
     if(streamingActive){
+      const el=document.getElementById('messages');
+      if(!el)return false;
+      const owner={
+        sessionId:typeof S!=='undefined'&&S&&S.session?String(S.session.session_id||''):'',
+        loadGeneration:typeof _loadSessionGeneration==='number'?_loadSessionGeneration:null,
+        container:el
+      };
+      const ownerIsCurrent=()=>typeof _scrollContentOwnerIsCurrent==='function'&&_scrollContentOwnerIsCurrent(owner);
       _scrollPinned=true;_messageUserUnpinned=false;
-      _smoothFollowBottom(document.getElementById('messages'));
+      _smoothFollowBottom(el, null, false, owner, ownerIsCurrent);
     }else{
       scrollToBottom();
     }
@@ -23383,7 +23399,13 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
     // rebuild during a done-event expand. Use effMaxTop so a COLLAPSED scrollHeight
     // at completion cannot teleport the reader to the top of the session.
     const target=effMaxTop;
-    if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(el, target);
+    const owner={
+      sessionId:typeof S!=='undefined'&&S&&S.session?String(S.session.session_id||''):'',
+      loadGeneration:typeof _loadSessionGeneration==='number'?_loadSessionGeneration:null,
+      container:el
+    };
+    const ownerIsCurrent=()=>typeof _scrollContentOwnerIsCurrent==='function'&&_scrollContentOwnerIsCurrent(owner);
+    if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(el, target, null, owner, ownerIsCurrent);
     else el.scrollTop=target;
   }
   if(rebuildDisplaced&&typeof _reapplyBottomRelativeScrollAfterLayout==='function') _reapplyBottomRelativeScrollAfterLayout(el, preBottom);

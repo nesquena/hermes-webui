@@ -78,7 +78,9 @@ let _messageUserUnpinned=false; let _scrollPinned=true;
 let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _smoothFollowAccel=0;
 const _msgInner={{ appendChild(c){{ c.parentNode=_msgInner; }} }};
 const el={{ scrollHeight:1000, clientHeight:300, scrollTop:0, querySelector:(s)=>(s==='.messages-inner'?_msgInner:null) }};
-global.document=global.document||{{ createElement:()=>({{ className:'', style:{{}}, setAttribute(){{}}, parentNode:null }}), getElementById:()=>null }};
+const S={{session:{{session_id:'sid'}},activeStreamId:null,busy:false}};
+let _loadSessionGeneration=1;
+global.document={{ createElement:()=>({{ className:'', style:{{}}, setAttribute(){{}}, parentNode:null }}), getElementById:(id)=>id==='messages'?el:null }};
 {_glide_consts()}
 {fn_src}
 _smoothFollowBottom(el);
@@ -100,7 +102,9 @@ let _messageUserUnpinned=true; let _scrollPinned=true;
 let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _smoothFollowAccel=0;
 const _msgInner={{ appendChild(c){{ c.parentNode=_msgInner; }} }};
 const el={{ scrollHeight:1000, clientHeight:300, scrollTop:0, querySelector:(s)=>(s==='.messages-inner'?_msgInner:null) }};
-global.document=global.document||{{ createElement:()=>({{ className:'', style:{{}}, setAttribute(){{}}, parentNode:null }}), getElementById:()=>null }};
+const S={{session:{{session_id:'sid'}},activeStreamId:null,busy:false}};
+let _loadSessionGeneration=1;
+global.document={{ createElement:()=>({{ className:'', style:{{}}, setAttribute(){{}}, parentNode:null }}), getElementById:(id)=>id==='messages'?el:null }};
 {_glide_consts()}
 {fn_src}
 _smoothFollowBottom(el);
@@ -137,7 +141,9 @@ let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _sm
 // The element starts with a COLLAPSED scrollHeight: only a 20px scrollable tail.
 const _msgInner={{ appendChild(c){{ c.parentNode=_msgInner; }} }};
 const el={{ scrollHeight:320, clientHeight:300, scrollTop:0, querySelector:(s)=>(s==='.messages-inner'?_msgInner:null) }};
-global.document=global.document||{{ createElement:()=>({{ className:'', style:{{}}, setAttribute(){{}}, parentNode:null }}), getElementById:()=>null }};
+const S={{session:{{session_id:'sid'}},activeStreamId:null,busy:false}};
+let _loadSessionGeneration=1;
+global.document={{ createElement:()=>({{ className:'', style:{{}}, setAttribute(){{}}, parentNode:null }}), getElementById:(id)=>id==='messages'?el:null }};
 {_glide_consts()}
 {fn_src}
 {recheck_src}
@@ -263,7 +269,9 @@ let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _sm
 // Collapsed transcript: only a 20px scrollable tail.
 const _msgInner={{ appendChild(c){{ c.parentNode=_msgInner; }} }};
 const el={{ scrollHeight:320, clientHeight:300, scrollTop:0, querySelector:(s)=>(s==='.messages-inner'?_msgInner:null) }};
-global.document=global.document||{{ createElement:()=>({{ className:'', style:{{}}, setAttribute(){{}}, parentNode:null }}), getElementById:()=>null }};
+const S={{session:{{session_id:'sid'}},activeStreamId:null,busy:false}};
+let _loadSessionGeneration=1;
+global.document={{ createElement:()=>({{ className:'', style:{{}}, setAttribute(){{}}, parentNode:null }}), getElementById:(id)=>id==='messages'?el:null }};
 {_glide_consts()}
 {fn_src}
 {recheck_src}

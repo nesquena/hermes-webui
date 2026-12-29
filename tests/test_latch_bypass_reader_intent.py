@@ -367,6 +367,27 @@ def test_offscreen_harness_requires_production_listener_callback():
     assert metrics["listenerProbeRuns"] == 0, metrics
 
 
+@_node_tests
+def test_smooth_follow_rejects_unknown_ownerless_identity():
+    source = _offscreen_toolcall_chase_source() + """
+    S.session.session_id='';
+    _smoothFollowBottom(el);
+    console.log(JSON.stringify({scheduled:rafQ.length,top:el.scrollTop}));
+    """
+    metrics = _run_node(source)
+    assert metrics["scheduled"] == 0, metrics
+
+
+@_node_tests
+def test_smooth_follow_allows_known_ownerless_legacy_identity():
+    source = _offscreen_toolcall_chase_source() + """
+    _smoothFollowBottom(el);
+    console.log(JSON.stringify({scheduled:rafQ.length,top:el.scrollTop}));
+    """
+    metrics = _run_node(source)
+    assert metrics["scheduled"] > 0, metrics
+
+
 def test_offscreen_harness_uses_production_latch_window(monkeypatch):
     """The harness must follow the production latch value if it changes."""
     changed = UI_JS.replace(

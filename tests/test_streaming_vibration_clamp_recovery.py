@@ -79,12 +79,13 @@ global.performance={ now:()=>now };
 let _messageUserUnpinned=false; let _scrollPinned=true;
 let _lastScrollTop=0; let _lastMessageClientHeight=0;
 let _smoothFollowRAF=0; let _smoothFollowVel=0; let _smoothFollowAccel=0;
-let S={ activeStreamId:'s1', busy:true };
+let S={ session:{session_id:'sid'}, activeStreamId:'s1', busy:true };
+let _loadSessionGeneration=1;
 function _recentMessageWheelIntent(){ return false; }
 function _recentMessageTouchScrollIntent(){ return false; }
 function _recentMessageKeyScrollIntent(){ return false; }
 const document={
-  getElementById(id){ return id==='liveAssistantTurn' ? null : null; },
+  getElementById(id){ return id==='messages'?el:null; },
   createElement(){ return { style:{}, className:'', setAttribute(){}, parentNode:null }; }
 };
 function frame(){ const cb=pending.shift(); if(cb) cb(); now+=16; }
@@ -96,7 +97,7 @@ function frame(){ const cb=pending.shift(); if(cb) cb(); now+=16; }
 _CLAMPED_EL = """
 const el={
   _realH:__REALH__, clientHeight:300, _scrollTop:__TOP__,
-  __smoothTailFloor:__FLOOR__, __smoothTailFloorSid:'', children:[],
+  __smoothTailFloor:__FLOOR__, __smoothTailFloorSid:'sid', children:[],
   get scrollHeight(){ return this._realH + (this.__tailFloorSpacerH||0); },
   querySelector(sel){ return null; },
   appendChild:function(child){ child.parentNode=el; el.children.push(child); }
@@ -129,7 +130,7 @@ def test_clamp_recovery_pins_accumulator_while_clamped_and_snaps_on_recovery():
 {fn_src}
 // Floor established at 700 (maxTop of the 1000px scroller), reader pinned at tail.
 const el={{ scrollHeight:1000, clientHeight:300, scrollTop:700,
-  __smoothTailFloor:700, __smoothTailFloorSid:'', children:[],
+  __smoothTailFloor:700, __smoothTailFloorSid:'sid', children:[],
   querySelector(sel){{ return null; }} }};
 el.appendChild=function(child){{ child.parentNode=el; el.children.push(child); }};
 _smoothFollowBottom(el);   // arm the chase (accumulator seeded to scrollTop=700)
@@ -179,7 +180,7 @@ def test_tail_floor_spacer_holds_scrollHeight_at_the_floor():
 // scrollHeight is a getter: real content height + the spacer's grown height.
 const el={{
   _realH:1000, clientHeight:300, scrollTop:700,
-  __smoothTailFloor:700, __smoothTailFloorSid:'', children:[],
+  __smoothTailFloor:700, __smoothTailFloorSid:'sid', children:[],
   querySelector(sel){{ return null; }},
   get scrollHeight(){{ return this._realH + (this.__tailFloorSpacerH||0); }},
   appendChild:function(child){{ child.parentNode=el; el.children.push(child); }}
@@ -337,7 +338,7 @@ def test_creep_reconciles_external_restore_and_preserves_rounding_fraction():
     {fn_src}
     const el={{
       scrollHeight:1000, clientHeight:300, scrollTop:690,
-      __smoothTailFloor:0, __smoothTailFloorSid:'', children:[],
+      __smoothTailFloor:0, __smoothTailFloorSid:'sid', children:[],
       querySelector(sel){{ return null; }}
     }};
     _smoothFollowBottom(el);

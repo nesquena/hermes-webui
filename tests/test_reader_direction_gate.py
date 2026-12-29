@@ -73,7 +73,9 @@ function _recentMessageTouchScrollIntent(){{ return false; }}
 function _recentMessageKeyScrollIntent(){{ return false; }}
 const _msgInner={{ appendChild(c){{ c.parentNode=_msgInner; }} }};
 const el={{ scrollHeight:1000, clientHeight:300, scrollTop:0, querySelector:(s)=>(s==='.messages-inner'?_msgInner:null) }};
-global.document=global.document||{{ createElement:()=>({{ className:'', style:{{}}, setAttribute(){{}}, parentNode:null }}), getElementById:()=>null }};
+const S={{session:{{session_id:'sid'}},activeStreamId:null,busy:false}};
+let _loadSessionGeneration=1;
+global.document={{ createElement:()=>({{ className:'', style:{{}}, setAttribute(){{}}, parentNode:null }}), getElementById:(id)=>id==='messages'?el:null }};
 {_glide_consts()}
 {fn_src}
 _smoothFollowBottom(el);
@@ -336,6 +338,9 @@ def test_touch_intent_stops_chase_then_schedules_guarded_retry():
     function setTimeout(cb, delay) {{ timers.push({{ cb, delay }}); return timers.length; }}
     function clearTimeout() {{}}
     const el = {{ scrollTop:0, scrollHeight:1000, clientHeight:300, offsetHeight:1000 }};
+    const S = {{session:{{session_id:'sid'}},activeStreamId:null,busy:false}};
+    let _loadSessionGeneration=1;
+    const document = {{getElementById:(id)=>id==='messages'?el:null}};
     {chase}
     function reset(pinned) {{
       _smoothFollowRAF = 0;
