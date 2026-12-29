@@ -64,6 +64,15 @@ def _scroll_listener_registration() -> str:
 _HARNESS_PRELUDE = """
 const el = { scrollHeight: 10000, scrollTop: 9000, clientHeight: 600,
   addEventListener(type, fn) { if (type === 'scroll') scrollHandler = fn; } };
+// Production fails closed for unknown owners. Extracted harnesses must model
+// the session, DOM, and load generation of a real browser event instead.
+const S = {session:{session_id:'sid-1'},activeStreamId:null,busy:false};
+let _loadSessionGeneration = 1;
+const document = {getElementById(id){return id==='messages'?el:null;}};
+function _scrollContentOwnerIsCurrent(owner){
+  return owner.sessionId===S.session.session_id &&
+    owner.loadGeneration===_loadSessionGeneration && owner.container===el;
+}
 let scrollHandler = null;
 let rafQ = [];
 function requestAnimationFrame(cb) { rafQ.push(cb); return rafQ.length; }
@@ -243,9 +252,9 @@ def _offscreen_toolcall_chase_source() -> str:
     let _programmaticScrollSetAt=0;
     let virtualizedRedraws=0;
     var window={{_autoScrollFollow:true}};
-    var document={{getElementById(){{return null;}}}};
-    const S={{activeStreamId:'stream-1',busy:true,session:{{session_id:'sid-1'}}}};
     {prelude}
+    S.activeStreamId='stream-1';
+    S.busy=true;
     let _smoothFollowRAF=0;
     let _smoothFollowVel=0;
     let _smoothFollowAccel=0;
