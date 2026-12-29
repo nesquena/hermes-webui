@@ -1,7 +1,9 @@
 """Lifecycle regression for the diagnostic scroll-direction watchdog."""
 
 import json
+import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -19,6 +21,13 @@ def _run_node(source: str) -> dict:
     if proc.returncode != 0:
         raise AssertionError(f"node harness failed:\n{proc.stderr}")
     return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def _reader_direction_window():
+    """Read the production direction window instead of duplicating its value."""
+    match = re.search(r"^const READER_DIRECTION_WINDOW_MS=[\d.]+;", UI_JS, re.M)
+    assert match, "production READER_DIRECTION_WINDOW_MS declaration not found"
+    return match.group(0)
 
 
 @_node_tests
@@ -45,7 +54,7 @@ const window={{}};
 function clearTimeout(){{}}
 function _cancelMessageJumpScroll(){{}}
 function _clearNewMessageScrollCue(){{}}
-const READER_DIRECTION_WINDOW_MS=600;
+{_reader_direction_window()}
 let _readerScrollDir=-1,_readerScrollDirMs=1000;
 let _watchLastTop=null;
 const _scrollDirWatch=[];
@@ -109,3 +118,15 @@ def test_watchdog_has_page_exit_and_visibility_cleanup_wiring():
     assert "document.addEventListener('visibilitychange'" in UI_JS
     assert "_stopScrollDirectionWatch();" in UI_JS
     assert "_startScrollDirectionWatch();" in UI_JS
+
+
+def test_watchdog_harness_inherits_production_direction_window(monkeypatch):
+    changed = re.sub(
+        r"const READER_DIRECTION_WINDOW_MS=[\d.]+;",
+        "const READER_DIRECTION_WINDOW_MS=250;",
+        UI_JS,
+        count=1,
+    )
+    assert changed != UI_JS
+    monkeypatch.setattr(sys.modules[__name__], "UI_JS", changed)
+    assert _reader_direction_window() == "const READER_DIRECTION_WINDOW_MS=250;"
