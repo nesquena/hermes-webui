@@ -9743,7 +9743,10 @@ if(typeof window!=='undefined'){
           _messageUserUnpinned=false;
           _scrollPinned=true;
           _messageExplicitDetach=false;
-          if(typeof window!=='undefined'&&window._autoScrollFollow&&typeof _setMessageScrollToBottom==='function') _setMessageScrollToBottom(false,_scrollEventOwner,_scrollEventOwnerIsCurrent);
+          if(typeof window!=='undefined'&&window._autoScrollFollow&&typeof _setMessageScrollToBottom==='function'){
+            if(typeof _scrollEventOwner!=='undefined'&&typeof _scrollEventOwnerIsCurrent==='function') _setMessageScrollToBottom(false,_scrollEventOwner,_scrollEventOwnerIsCurrent);
+            else _setMessageScrollToBottom();
+          }
         }else{
         _nearBottomCount=_nearBottomCount+1;
         if(_nearBottomCount>=2){
@@ -9781,7 +9784,10 @@ if(typeof window!=='undefined'){
           // was progressively stranded mid-transcript (the "jump back" report).
           // Keep the pin and re-snap to the true bottom instead of unpinning.
           _nearBottomCount=0;
-          if(typeof _setMessageScrollToBottom==='function') _setMessageScrollToBottom(false,_scrollEventOwner,_scrollEventOwnerIsCurrent);
+          if(typeof _setMessageScrollToBottom==='function'){
+            if(typeof _scrollEventOwner!=='undefined'&&typeof _scrollEventOwnerIsCurrent==='function') _setMessageScrollToBottom(false,_scrollEventOwner,_scrollEventOwnerIsCurrent);
+            else _setMessageScrollToBottom();
+          }
         }else{
           _nearBottomCount=0;
           _scrollPinned=false;
