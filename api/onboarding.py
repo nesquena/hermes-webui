@@ -673,30 +673,25 @@ def _provider_api_key_present(
     # ``... or {}`` degrades that null to an empty mapping (salvage of #3967).
     providers_cfg = cfg.get("providers") or {}
     if isinstance(providers_cfg, dict):
-        # #8664 P2-2 (review 2026-11-02): the selector is canonicalised before
-        # this runs, so a request that still spells the LEGACY slug arrives here
-        # as ``mistral`` while the stored record is ``providers.mistralai``. An
-        # exact-key lookup then reports "no key configured" and onboarding
-        # raises ``MISTRAL_API_KEY is required`` for a config that already holds
-        # a usable key. Resolve the record the same canonical-aware way the
-        # catalog and the endpoint lookup do, so stored-key detection and
-        # connection ownership agree on ONE record. A genuinely absent key must
-        # still be rejected, so this only widens WHICH records are inspected —
+        # #8664: the stored-key lookup reads the record that OWNS the identity
+        # — the single enabled record `_canonical_equivalent_provider_key`
+        # returned above — not whichever duplicate happens to carry the
+        # spelling the caller used. A disabled duplicate's leftover
+        # ``api_key`` must not make the setup look ready: disabled records
+        # claim no identity (Greptile P2, 2026-12-29). A genuinely absent key
+        # is still rejected, so this only decides WHICH record is inspected —
         # it never treats a missing value as present.
         # #8664: refuse a dual-record Mistral identity BEFORE the exact-key
         # shortcut below, or one record's stored key would make an ambiguous
         # config look usable. Non-Mistral providers return ``None`` here and
         # keep their exact-key behaviour.
         canonical_key = _canonical_equivalent_provider_key(provider, providers_cfg)
-        provider_cfg = providers_cfg.get(provider, {})
-        if not (
-            isinstance(provider_cfg, dict)
-            and str(provider_cfg.get("api_key") or "").strip()
-        ):
-            if canonical_key and canonical_key != provider:
-                sibling_cfg = providers_cfg.get(canonical_key)
-                if isinstance(sibling_cfg, dict):
-                    provider_cfg = sibling_cfg
+        if _is_mistral_provider_identity(provider):
+            provider_cfg = (
+                providers_cfg.get(canonical_key, {}) if canonical_key else {}
+            )
+        else:
+            provider_cfg = providers_cfg.get(provider, {})
         if (
             isinstance(provider_cfg, dict)
             and str(provider_cfg.get("api_key") or "").strip()
