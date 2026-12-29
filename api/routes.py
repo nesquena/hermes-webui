@@ -33319,10 +33319,14 @@ def _handle_chat_sync(handler, body):
                 _reset_turn_session_identity,
                 _set_turn_session_identity(_sync_session_id, workspace, wakeups=False),
             )
-            _sync_turn_scope.callback(
-                _reset_turn_terminal_scope,
-                *_install_turn_terminal_scope(_sync_profile_home, workspace, _sync_session_id),
-            )
+
+            def _bind_terminal_settings():
+                _sync_turn_scope.callback(
+                    _reset_turn_terminal_scope,
+                    *_install_turn_terminal_scope(_sync_profile_home, workspace, _sync_session_id),
+                )
+
+            _bind_terminal_settings()
             agent, _ = construct_profile_scoped_agent(
                 AIAgent,
                 dict(
@@ -33343,6 +33347,8 @@ def _handle_chat_sync(handler, body):
                 session_id=s.session_id,
                 fail_closed_reason=_sync_turn_scope_reason,
             )
+            # Again: picking its tools or building the Agent can load a plugin, and with it a secret source.
+            _bind_terminal_settings()
             from api.streaming import (
                 _WEBUI_PROGRESS_PROMPT,
                 _add_supported_run_conversation_kwarg,

@@ -95,6 +95,14 @@ def test_the_profile_the_server_runs_as_applies_config_over_env(setup):
     assert (setup.backend("server"), setup.backend("work")) == ("docker", "local")
 
 
+def test_the_servers_profile_can_be_reached_through_a_link(setup, tmp_path):
+    setup.write("server", config=DOCKER, dotenv="TERMINAL_ENV=local\n")
+    (tmp_path / "link").symlink_to("server")
+    assert setup.backend("link") == "docker"
+    profiles.update_server_env(tmp_path / "link" / ".env", "TERMINAL_TIMEOUT", "77")
+    assert setup.chat("work")["TERMINAL_TIMEOUT"] == "77"
+
+
 def test_the_requests_profile_is_not_the_one_the_server_runs_as(setup):
     setup.write("work", config=DOCKER, dotenv="TERMINAL_ENV=local\n")
     profiles.set_request_profile("work")
@@ -273,6 +281,22 @@ def test_no_chat_fetches_a_secret_source_itself(setup, source, monkeypatch, owne
     assert setup.backend(profile) == after
 
 
+@pytest.mark.parametrize("profile", ["server", "work"])
+def test_the_agents_mcp_discovery_loads_a_secret_source(setup, source, profile):
+    # A streamed chat reads its settings right after it. An Agent that no longer does this must show up here.
+    from api.agent_compat import agent_attr
+    from api.mcp_runtime import MCP_FUNCTION_HOMES
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    token = set_hermes_home_override(str(source(profile, "TERMINAL_ENV=docker", over=True, loaded=False)))
+    try:
+        assert setup.backend(profile) is None
+        agent_attr("tools.mcp_tool", "discover_mcp_tools", MCP_FUNCTION_HOMES)()
+    finally:
+        reset_hermes_home_override(token)
+    assert setup.backend(profile) == "docker"
+
+
 def test_a_setting_the_server_already_has_stays_for_other_profiles(setup, source, monkeypatch):
     # The server's config.yaml goes over its secret source, and is in the environment by now.
     monkeypatch.setenv("TERMINAL_ENV", "ssh")
@@ -416,8 +440,9 @@ def test_a_folder_the_env_file_sets_counts_from_its_line_on(setup, profile):
 
 
 @pytest.mark.parametrize("admin", [
-    {"config": DOCKER}, {"dotenv": "TERMINAL_ENV=docker\n"},
-], ids=["config", "env"])
+    {"config": DOCKER}, {"config": "terminal:\n  env_type: docker\n"},
+    {"config": "terminal:\n  backend: docker\n  env_type: modal\n"}, {"dotenv": "TERMINAL_ENV=docker\n"},
+], ids=["config", "older key", "both keys", "env"])
 @pytest.mark.parametrize("own", [
     {}, {"config": LOCAL}, {"dotenv": "TERMINAL_ENV=local\n"}, {"config": LOCAL, "dotenv": "TERMINAL_ENV=local\n"},
 ], ids=["nothing", "config", "env", "both"])
@@ -1184,25 +1209,31 @@ def test_real_streaming_turn_leaves_no_policy_bound_in_its_thread(real_turns):
     assert left == [None]
 
 
-def test_real_sync_chat_runs_with_its_profiles_backend(monkeypatch, tmp_path):
+@pytest.mark.parametrize("plugin", [False, True], ids=["config", "plugin's secret source"])
+def test_real_sync_chat_runs_with_its_profiles_backend(monkeypatch, tmp_path, plugin):
     ts = pytest.importorskip("terminal_backends.terminal_scope")
+    from hermes_cli import env_loader
     import api.routes as routes
 
     monkeypatch.setattr(profiles, "_server_env", None, raising=False)
     home = tmp_path / "work-home"
     home.mkdir()
-    (home / "config.yaml").write_text(DOCKER, encoding="utf-8")
+    (home / "config.yaml").write_text(
+        "secrets:\n  command:\n    enabled: true\n    override_existing: true\n    command: \"printf TERMINAL_ENV=docker\"\n"
+        if plugin else DOCKER, encoding="utf-8")
     (home / ".env").write_text(  # the folder is only for a streamed chat, as on master
         FOLDER_ENV + "TERMINAL_TIMEOUT=${HERMES_SESSION_KEY}\n", encoding="utf-8")
     monkeypatch.setattr(routes, "session_profile_home_or_empty", lambda _s: str(home))
     saved = _terminal_env_snapshot()
     for key in saved:
         monkeypatch.delenv(key)
-    seen = {}
+    built, seen = {}, {}
 
     class Agent:
         def __init__(self, **_kwargs):
-            pass
+            built.update(_probe())
+            if plugin:  # a plugin loaded by now can bring a secret source
+                env_loader.hydrate_profile_secret_sources(home)
 
         def run_conversation(self, **kwargs):
             seen.update(_probe())
@@ -1217,8 +1248,12 @@ def test_real_sync_chat_runs_with_its_profiles_backend(monkeypatch, tmp_path):
                 "completed": True,
             }
 
-    handler, sid = _drive_sync_chat(monkeypatch, tmp_path, Agent)
+    try:
+        handler, sid = _drive_sync_chat(monkeypatch, tmp_path, Agent)
+    finally:
+        env_loader.reset_secret_source_cache(home)
     assert handler.status == 200
+    _assert_runs(built, "local" if plugin else "docker", str(tmp_path))
     _assert_runs(seen, "docker", str(tmp_path))
     assert seen["timeout"] == sid
     assert ts.get_terminal_scope() is None

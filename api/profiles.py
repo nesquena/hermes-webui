@@ -1641,6 +1641,9 @@ def turn_terminal_env(home: Path, chat_env: dict[str, str] | None = None) -> dic
     config = settings(profile)
     with refs_read_from({**lookup, **managed}):
         admin_config = _expand_env_vars(admin_config)
+        section = admin_config.get('terminal')
+        if isinstance(section, dict) and section.get('env_type') is not None:
+            section.setdefault('backend', section['env_type'])  # the older key; a profile's backend would win
         pinned = settings(admin_config)
         # Merged with the profile's, so that a mapping such as docker_env keeps the profile's entries.
         merged = settings(_deep_merge(profile, admin_config))
