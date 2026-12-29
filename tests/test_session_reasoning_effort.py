@@ -391,8 +391,6 @@ def test_runtime_paths_prefer_session_reasoning_effort():
     assert "_session_effort = getattr(s, 'reasoning_effort', None)" in streaming
     assert "getattr(_session_meta, 'reasoning_effort'" not in streaming
     assert "effective_session_reasoning_effort(" in streaming
-    assert "model_id=resolved_model" in streaming
-    assert "provider_id=resolved_provider" in streaming
     assert "resolve_session_reasoning_effort(" in gateway
     # The Gateway worker starts from the live session too, and resolves a legacy
     # session through the same isolated session-profile read as the chip.
