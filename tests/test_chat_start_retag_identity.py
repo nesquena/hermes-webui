@@ -215,3 +215,88 @@ def test_chat_start_refuses_retag_when_session_becomes_nonempty_or_pinned(
         assert disk.get("pending_user_message") != "hello", (
             "the refused turn's message leaked into the persisted pending state"
         )
+
+
+@pytest.mark.parametrize("evicted", [True, False], ids=["evicted-in-gap", "resident"])
+def test_chat_start_preserves_a_concurrent_owner_claim(store, monkeypatch, evicted):
+    """A third-party profile claim in the resolve/admission gap must win.
+
+    The requested retag is allowed to fail closed on the repaired head, but it
+    must never replace the concurrent writer's owner. Frozen master admits the
+    turn and preserves that owner, so the assertion deliberately checks the
+    ownership invariant rather than requiring the new refusal status.
+    """
+    import api.routes as routes
+
+    directory, sessions = store
+    calls = []
+    monkeypatch.setattr(routes, "_run_agent_streaming", lambda *a, **k: calls.append((a, k)))
+    real_retag = routes._retag_empty_session_profile
+    injected = {}
+
+    def retag_then_concurrent_claim(session, requested_profile):
+        result = real_retag(session, requested_profile)
+        if session.session_id == SID and result[1] == "retagged" and not injected:
+            injected["done"] = True
+            session.profile = "gamma"
+            session.save(touch_updated_at=False)
+            if evicted:
+                sessions.pop(SID, None)
+        return result
+
+    monkeypatch.setattr(routes, "_retag_empty_session_profile", retag_then_concurrent_claim)
+
+    h = _Handler()
+    routes._handle_chat_start(h, {"session_id": SID, "message": "hello", "profile": "beta"})
+
+    assert _disk_profile(directory) == "gamma", (
+        "chat/start overwrote the concurrent owner claim: "
+        f"status={h.status}, persisted profile={_disk_profile(directory)!r}"
+    )
+    resident = sessions.get(SID)
+    if resident is not None:
+        assert getattr(resident, "profile", None) == "gamma"
+    if h.status is not None and int(h.status) >= 400:
+        assert calls == [], "a worker was launched for the refused retag"
+
+
+@pytest.mark.parametrize("evicted", [True, False], ids=["evicted-in-gap", "resident"])
+def test_chat_start_external_refusal_leaves_no_retag_residue(store, monkeypatch, evicted):
+    """A retag refused after the session turns external must not stay persisted.
+
+    The concurrent writer saves the lock-outside retag along with its external
+    marker. If admission then refuses, the repair must restore the previous
+    owner; frozen master has no refusal branch and remains a valid control.
+    """
+    import api.routes as routes
+
+    directory, sessions = store
+    calls = []
+    monkeypatch.setattr(routes, "_run_agent_streaming", lambda *a, **k: calls.append((a, k)))
+    real_retag = routes._retag_empty_session_profile
+    injected = {}
+
+    def retag_then_externalise(session, requested_profile):
+        result = real_retag(session, requested_profile)
+        if session.session_id == SID and result[1] == "retagged" and not injected:
+            injected["done"] = True
+            session.raw_source = "cli"
+            session.save(touch_updated_at=False)
+            if evicted:
+                sessions.pop(SID, None)
+        return result
+
+    monkeypatch.setattr(routes, "_retag_empty_session_profile", retag_then_externalise)
+
+    h = _Handler()
+    routes._handle_chat_start(h, {"session_id": SID, "message": "hello", "profile": "beta"})
+
+    if h.status is not None and int(h.status) >= 400:
+        assert _disk_profile(directory) == "alpha", (
+            "a refused retag left its lock-outside profile on disk: "
+            f"status={h.status}, persisted profile={_disk_profile(directory)!r}"
+        )
+        resident = sessions.get(SID)
+        if resident is not None:
+            assert getattr(resident, "profile", None) == "alpha"
+        assert calls == [], "a worker was launched for the refused external retag"

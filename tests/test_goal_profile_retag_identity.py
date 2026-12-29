@@ -310,3 +310,98 @@ def test_goal_refuses_retag_when_session_becomes_nonempty_or_pinned(
         assert disk.get("pending_user_message") != "ship the feature", (
             "the refused kickoff's prompt leaked into the persisted pending state"
         )
+
+
+@pytest.mark.parametrize("evicted", [True, False], ids=["evicted-in-gap", "resident"])
+def test_goal_preserves_a_concurrent_owner_claim(store, monkeypatch, tmp_path, evicted):
+    """A third-party profile claim in the goal kickoff gap must win.
+
+    Frozen master admits the kickoff and preserves the concurrent owner; the
+    repaired head may refuse, but must not replace that owner with the
+    stale requested profile.
+    """
+    import api.routes as routes
+
+    directory, sessions = store
+    calls = []
+    monkeypatch.setattr(routes, "_run_agent_streaming", lambda *a, **k: calls.append((a, k)))
+    real_retag = routes._retag_empty_session_profile
+    injected = {}
+
+    def retag_then_concurrent_claim(session, requested_profile):
+        result = real_retag(session, requested_profile)
+        if session.session_id == SID and result[1] == "retagged" and not injected:
+            injected["done"] = True
+            session.profile = "gamma"
+            session.save(touch_updated_at=False)
+            if evicted:
+                sessions.pop(SID, None)
+        return result
+
+    monkeypatch.setattr(routes, "_retag_empty_session_profile", retag_then_concurrent_claim)
+
+    handler = _Handler(tmp_path=tmp_path)
+    routes._handle_goal_command(handler, {
+        "session_id": SID,
+        "profile": "beta",
+        "args": "ship the feature",
+        "workspace": str(tmp_path),
+        "model": MODEL,
+        "model_provider": PROVIDER,
+    })
+
+    disk = json.loads((directory / f"{SID}.json").read_text(encoding="utf-8"))
+    assert disk.get("profile") == "gamma", (
+        "goal kickoff overwrote the concurrent owner claim: "
+        f"status={handler.status}, persisted profile={disk.get('profile')!r}"
+    )
+    resident = sessions.get(SID)
+    if resident is not None:
+        assert getattr(resident, "profile", None) == "gamma"
+    if handler.status is not None and int(handler.status) >= 400:
+        assert calls == [], "a goal worker was launched for the refused retag"
+
+
+@pytest.mark.parametrize("evicted", [True, False], ids=["evicted-in-gap", "resident"])
+def test_goal_external_refusal_leaves_no_retag_residue(store, monkeypatch, tmp_path, evicted):
+    """A goal retag refused after externalisation must roll its residue back."""
+    import api.routes as routes
+
+    directory, sessions = store
+    calls = []
+    monkeypatch.setattr(routes, "_run_agent_streaming", lambda *a, **k: calls.append((a, k)))
+    real_retag = routes._retag_empty_session_profile
+    injected = {}
+
+    def retag_then_externalise(session, requested_profile):
+        result = real_retag(session, requested_profile)
+        if session.session_id == SID and result[1] == "retagged" and not injected:
+            injected["done"] = True
+            session.raw_source = "cli"
+            session.save(touch_updated_at=False)
+            if evicted:
+                sessions.pop(SID, None)
+        return result
+
+    monkeypatch.setattr(routes, "_retag_empty_session_profile", retag_then_externalise)
+
+    handler = _Handler(tmp_path=tmp_path)
+    routes._handle_goal_command(handler, {
+        "session_id": SID,
+        "profile": "beta",
+        "args": "ship the feature",
+        "workspace": str(tmp_path),
+        "model": MODEL,
+        "model_provider": PROVIDER,
+    })
+
+    if handler.status is not None and int(handler.status) >= 400:
+        disk = json.loads((directory / f"{SID}.json").read_text(encoding="utf-8"))
+        assert disk.get("profile") == "alpha", (
+            "a refused goal retag left its lock-outside profile on disk: "
+            f"status={handler.status}, persisted profile={disk.get('profile')!r}"
+        )
+        resident = sessions.get(SID)
+        if resident is not None:
+            assert getattr(resident, "profile", None) == "alpha"
+        assert calls == [], "a goal worker was launched for the refused external retag"

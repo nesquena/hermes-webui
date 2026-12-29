@@ -1030,47 +1030,77 @@ def _apply_admitted_profile_retag(admitted, requested_profile, previous_profile)
     """Re-apply a profile retag on the canonical admitted object, fail-closed.
 
     The handler retagged the object resolved OUTSIDE the session lock. Between
-    that eligibility check and the admission, a concurrent writer can make the
-    session nonempty or pinned -- or, with no eviction, ``admitted`` IS that
-    outside object and already carries the new profile. So the re-apply must
-    re-run the emptiness/pin checks instead of short-circuiting on the owner:
-    an owner match would be our own lock-outside write, not a fresh check.
+    that eligibility check and the admission, a concurrent writer can change
+    the owner again, make the session nonempty or pinned -- or, with no
+    eviction, ``admitted`` IS that outside object and already carries the new
+    profile. So the re-apply must accept only the owner it checked outside or
+    the idempotent value it wrote itself; a third-party claim must survive.
+    It must also re-run the emptiness/pin checks instead of short-circuiting
+    on the owner: an owner match would be our own lock-outside write, not a
+    fresh check.
 
     Runs under the session lock (the caller holds ``_get_session_agent_lock``);
     LOCK is taken only for the field reads/writes below, keeping the
     session_lock -> LOCK order used by the admission publish. It never calls
-    ``_retag_empty_session_profile`` (which takes LOCK itself).
+    ``_retag_empty_session_profile`` (which takes LOCK itself). When a refusal
+    undoes our lock-outside retag, the previous owner is saved here because a
+    concurrent writer may already have persisted that transient value.
 
     Returns ``(applied, reason, current_profile)``.
     """
     from api.gateway_sessions import external_session
 
+    restore_previous = False
     with LOCK:
         session_profile = getattr(admitted, "profile", None)
+        requested_matches = _profiles_match(session_profile, requested_profile)
         if (
             getattr(admitted, "read_only", False)
             or getattr(admitted, "is_cli_session", False)
             or external_session(vars(admitted))
         ):
-            return False, "external", session_profile
-        has_persisted_turns = bool(
-            getattr(admitted, "messages", None)
-            or getattr(admitted, "context_messages", None)
-            or getattr(admitted, "pending_user_message", None)
-        )
-        is_pinned = bool(getattr(admitted, "pinned", False))
-        if has_persisted_turns:
-            if _profiles_match(session_profile, requested_profile):
-                # The profile is still the value our lock-outside retag wrote
-                # (no concurrent writer claimed it again): undo that write.
+            if requested_matches:
+                # Undo only our lock-outside retag. A third-party owner claim
+                # (or the previous owner) must remain untouched on refusal.
                 admitted.profile = previous_profile
-            return False, "nonempty", getattr(admitted, "profile", None)
-        if is_pinned:
-            if _profiles_match(session_profile, requested_profile):
-                admitted.profile = previous_profile
-            return False, "pinned_empty", getattr(admitted, "profile", None)
-        admitted.profile = requested_profile
-        return True, "retagged", requested_profile
+                restore_previous = True
+            reason = "external"
+        else:
+            has_persisted_turns = bool(
+                getattr(admitted, "messages", None)
+                or getattr(admitted, "context_messages", None)
+                or getattr(admitted, "pending_user_message", None)
+            )
+            is_pinned = bool(getattr(admitted, "pinned", False))
+            if has_persisted_turns:
+                if requested_matches:
+                    # The profile is still the value our lock-outside retag
+                    # wrote: undo that write, never a third-party claim.
+                    admitted.profile = previous_profile
+                    restore_previous = True
+                reason = "nonempty"
+            elif is_pinned:
+                if requested_matches:
+                    admitted.profile = previous_profile
+                    restore_previous = True
+                reason = "pinned_empty"
+            elif not (
+                requested_matches
+                or _profiles_match(session_profile, previous_profile)
+            ):
+                # The canonical owner changed after the lock-outside
+                # eligibility check. Fail closed instead of replacing it.
+                reason = "owner_changed"
+            else:
+                admitted.profile = requested_profile
+                return True, "retagged", requested_profile
+
+    # Session.save() takes the persistence lock and must not run under the
+    # global cache LOCK. The caller still holds the per-session lock, so the
+    # compensation write cannot race another session writer.
+    if restore_previous:
+        admitted.save(touch_updated_at=False)
+    return False, reason, getattr(admitted, "profile", None)
 
 
 def _session_profile_mismatch_payload(session_id, session_profile):
