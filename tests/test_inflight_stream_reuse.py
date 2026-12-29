@@ -5,49 +5,14 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from tests._jsfn import function_body as _function_body
+from tests._jsfn import function_body as _function_decl
+
 REPO_ROOT = Path(__file__).parent.parent
 MESSAGES_JS = (REPO_ROOT / "static" / "messages.js").read_text(encoding="utf-8")
 SESSIONS_JS = (REPO_ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
 UI_JS = (REPO_ROOT / "static" / "ui.js").read_text(encoding="utf-8")
 NODE = shutil.which("node")
-
-
-def _function_body(src: str, name: str) -> str:
-    marker = f"function {name}("
-    start = src.find(marker)
-    assert start != -1, f"{name}() not found"
-    brace = src.find("){", start)
-    assert brace != -1, f"{name}() body not found"
-    brace += 1
-    depth = 1
-    i = brace + 1
-    while i < len(src) and depth:
-        if src[i] == "{":
-            depth += 1
-        elif src[i] == "}":
-            depth -= 1
-        i += 1
-    assert depth == 0, f"{name}() body did not close"
-    return src[brace + 1 : i - 1]
-
-
-def _function_decl(src: str, name: str) -> str:
-    marker = f"function {name}("
-    start = src.find(marker)
-    assert start != -1, f"{name}() not found"
-    brace = src.find("){", start)
-    assert brace != -1, f"{name}() body not found"
-    brace += 1
-    depth = 1
-    i = brace + 1
-    while i < len(src) and depth:
-        if src[i] == "{":
-            depth += 1
-        elif src[i] == "}":
-            depth -= 1
-        i += 1
-    assert depth == 0, f"{name}() body did not close"
-    return src[start:i]
 
 
 def test_attach_live_stream_reuses_existing_same_stream_transport():

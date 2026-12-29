@@ -1,15 +1,10 @@
 """Shared JS function-body extractor for the node-harness regression tests.
 
-The naive brace counter (count every ``{``/``}``) trips on a brace inside a
-string literal or comment. ``renderMessages`` is ~2000 lines and carries several,
-so the body never "closed" and the assertions errored at extraction (the
-"body did not close" / "body not found" failures across the scroll tests). This
-scanner skips line/block comments and single/double-quoted strings, and counts
-braces in real code state. Backticks are skipped and braces inside template
-literals (including ``${...}`` expressions) are counted as code braces —
-``renderMessages``' template literals balance under this counting, so the body
-closes at the real function end. A template-literal stack that SKIPS those braces
-leaves the depth one short and the body never closes.
+The naive brace counter (count every ``{``/``}``) trips on braces inside
+strings, template literals, regular expressions, or comments.  This scanner
+skips those lexical regions and counts braces only in real code state.  Template
+literal expressions are skipped as balanced units, so braces in template text
+cannot terminate the surrounding function early.
 """
 
 import re
@@ -17,18 +12,128 @@ import shutil
 from pathlib import Path
 
 
+_REGEX_PREFIX_KEYWORDS = {
+    "await", "case", "delete", "else", "in", "instanceof", "of",
+    "return", "typeof", "void", "yield",
+}
+
+
+def _regex_can_start(src: str, index: int) -> bool:
+    """Return whether a slash at ``index`` begins a regex literal."""
+    j = index - 1
+    while j >= 0 and src[j].isspace():
+        j -= 1
+    if j < 0:
+        return True
+    if src[j] in "=(:,![{;?!&|+-*%^~<>}":
+        return True
+    word = re.search(r"([A-Za-z_$][\w$]*)$", src[max(0, j - 24):j + 1])
+    return bool(word and word.group(1) in _REGEX_PREFIX_KEYWORDS)
+
+
+def _skip_string(src: str, index: int, quote: str) -> int:
+    index += 1
+    while index < len(src):
+        if src[index] == "\\":
+            index += 2
+            continue
+        if src[index] == quote:
+            return index + 1
+        index += 1
+    return index
+
+
+def _skip_regex(src: str, index: int) -> int:
+    index += 1
+    in_class = False
+    while index < len(src):
+        ch = src[index]
+        if ch == "\\":
+            index += 2
+            continue
+        if ch == "\n":
+            return index
+        if ch == "[":
+            in_class = True
+        elif ch == "]":
+            in_class = False
+        elif ch == "/" and not in_class:
+            return index + 1
+        index += 1
+    return index
+
+
+def _skip_line_comment(src: str, index: int) -> int:
+    end = src.find("\n", index + 2)
+    return len(src) if end < 0 else end
+
+
+def _skip_block_comment(src: str, index: int) -> int:
+    end = src.find("*/", index + 2)
+    return len(src) if end < 0 else end + 2
+
+
+def _skip_template(src: str, index: int) -> int:
+    """Skip a template literal, including nested expressions/templates."""
+    index += 1
+    while index < len(src):
+        ch = src[index]
+        if ch == "\\":
+            index += 2
+            continue
+        if ch == "`":
+            return index + 1
+        if ch == "$" and index + 1 < len(src) and src[index + 1] == "{":
+            index = _skip_template_expression(src, index + 2)
+            continue
+        index += 1
+    return index
+
+
+def _skip_template_expression(src: str, index: int) -> int:
+    """Skip through the closing brace of a ``${...}`` expression."""
+    depth = 1
+    while index < len(src):
+        ch = src[index]
+        nxt = src[index + 1] if index + 1 < len(src) else ""
+        if ch in ("'", '"'):
+            index = _skip_string(src, index, ch)
+            continue
+        if ch == "`":
+            index = _skip_template(src, index)
+            continue
+        if ch == "/" and nxt == "/":
+            index = _skip_line_comment(src, index)
+            continue
+        if ch == "/" and nxt == "*":
+            index = _skip_block_comment(src, index)
+            continue
+        if ch == "/" and nxt not in ("/", "*") and _regex_can_start(src, index):
+            index = _skip_regex(src, index)
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return index
+
+
 def function_body(src: str, name: str) -> str:
-    """Return the full ``function name(...) { ... }`` source text via a state-aware
-    brace scan. Returns from the ``function`` keyword through the matching close
-    brace, so callers can assert on either the signature or the body."""
+    """Return the full ``function name(...) { ... }`` source text.
+
+    The result starts at the ``function`` keyword and ends at the matching
+    close brace, so callers can assert on either the signature or the body.
+    """
     match = re.search(
         rf"(?m)^\s*(?:async\s+)?function\s+{re.escape(name)}\s*\(", src
     )
     assert match is not None, f"{name} not found"
     start = match.start()
-    # Skip the parameter list so a default value like `options={}` is not mistaken
-    # for the start of the function body — otherwise the first `{` is the default's
-    # opening brace and the body closes at its `}`, truncating the function.
+    # Skip the parameter list so a default value like ``options={}`` is not
+    # mistaken for the start of the function body.
     paren = src.find("(", start)
     assert paren != -1, f"{name} params not found"
     pdepth = 0
@@ -47,47 +152,23 @@ def function_body(src: str, name: str) -> str:
     depth = 0
     i = brace
     n = len(src)
-    in_str = None          # active quote char or None
-    in_line_comment = False
-    in_block_comment = False
     while i < n:
         ch = src[i]
         nxt = src[i + 1] if i + 1 < n else ""
-        if in_line_comment:
-            if ch == "\n":
-                in_line_comment = False
-            i += 1
-            continue
-        if in_block_comment:
-            if ch == "*" and nxt == "/":
-                in_block_comment = False
-                i += 2
-                continue
-            i += 1
-            continue
-        if in_str is not None:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == in_str:
-                in_str = None
-            i += 1
-            continue
-        # Real code state.
-        if ch == "/" and nxt == "/":
-            in_line_comment = True
-            i += 2
-            continue
-        if ch == "/" and nxt == "*":
-            in_block_comment = True
-            i += 2
-            continue
         if ch in ("'", '"'):
-            in_str = ch
-            i += 1
+            i = _skip_string(src, i, ch)
             continue
         if ch == "`":
-            i += 1
+            i = _skip_template(src, i)
+            continue
+        if ch == "/" and nxt == "/":
+            i = _skip_line_comment(src, i)
+            continue
+        if ch == "/" and nxt == "*":
+            i = _skip_block_comment(src, i)
+            continue
+        if ch == "/" and nxt not in ("/", "*") and _regex_can_start(src, i):
+            i = _skip_regex(src, i)
             continue
         if ch == "{":
             depth += 1
