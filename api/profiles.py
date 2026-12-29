@@ -1518,14 +1518,53 @@ def _profile_config_terminal_env(home: Path, dotenv: dict[str, str]) -> dict[str
 
 
 _server_env: dict[str, str] | None = None
+_server_env_lock = threading.Lock()
 
 
 def _remember_server_env() -> dict[str, str]:
     """The server's own environment, copied before the first chat puts its profile's values in ``os.environ``."""
     global _server_env
-    if _server_env is None:
-        _server_env = dict(os.environ)
-    return _server_env
+    with _server_env_lock:
+        if _server_env is None:
+            _server_env = dict(os.environ)
+        return _server_env
+
+
+def update_server_env(env_path: Path, key: str, value: str | None) -> None:
+    """Apply a key saved in, or removed from, the ``.env`` at *env_path* to the remembered copy.
+
+    Only for the profile the server runs as. Another profile's keys are its own. Call it before
+    ``os.environ`` changes, so that a copy first taken here doesn't have the key either.
+    """
+    server = _remember_server_env()
+    server_home = Path(_resolve_profile_home_for_name(_active_profile)).expanduser()
+    if Path(env_path).expanduser().parent.resolve() != server_home.resolve():
+        return
+    if value is None:
+        server.pop(key, None)
+    else:
+        server[key] = value
+
+
+def _secret_source_values(home: Path, *, server: bool = False) -> tuple[dict[str, str], dict[str, str]]:
+    """What the profile's configured secret sources supply: values that fill gaps, then those set over its ``.env``.
+
+    The Agent fetches them once per profile. For the profile the server runs as, its own load also puts
+    them in ``os.environ``, but skips that once they count as fetched. So a fetch made here first is forgotten.
+    """
+    from hermes_cli import env_loader
+
+    # An older Agent has neither function: it can't say whether they are loaded, nor which ones win.
+    ready = getattr(env_loader, 'secret_sources_ready', env_loader.get_secret_source_values)
+    record = getattr(env_loader, 'get_secret_source_record', None)
+    fetch = not (server and ready(home))
+    if fetch:
+        env_loader.hydrate_profile_secret_sources(home)
+    values = env_loader.get_secret_source_values(home)
+    over = record(home)[1] if record else values
+    if server and fetch:
+        env_loader.reset_secret_source_cache(home)
+    return {k: v for k, v in values.items() if k not in over}, {k: v for k, v in values.items() if k in over}
 
 
 def turn_terminal_env(home: Path) -> dict[str, str]:
@@ -1534,7 +1573,7 @@ def turn_terminal_env(home: Path) -> dict[str, str]:
     The server's own values, then the profile's files as they are now, then what the administrator
     sets. The Agent's own functions read the files.
     """
-    server = _remember_server_env()
+    server_env = _remember_server_env()
     from hermes_cli.config import _expand_env_vars, apply_terminal_config_to_env
     from hermes_cli.config_env_refs import refs_read_from
     from hermes_cli.env_loader import resolve_home_dotenv_layers
@@ -1547,23 +1586,39 @@ def turn_terminal_env(home: Path) -> dict[str, str]:
 
     home = Path(home).expanduser()
     server_home = Path(_resolve_profile_home_for_name(_active_profile)).expanduser()
+    is_server = home.resolve() == server_home.resolve()
+    fills, over = _secret_source_values(server_home, server=True)
+    server = {**server_env, **{k: v for k, v in fills.items() if not server_env.get(k)}}
+    # What a reference can name. A key saved since the start doesn't replace one that a source sets.
+    lookup = {**server, **over}
 
     # A reference in the profile's files may name a line further down in its .env.
     below = {k: v for k, v in _read_profile_dotenv(home).items() if '${' not in v}
-    lookup = {**server, **below, 'HERMES_HOME': str(home)}
-    dotenv, _ = resolve_home_dotenv_layers(home, include_managed=False, lookup_env=lookup)
+    dotenv, _ = resolve_home_dotenv_layers(
+        home, include_managed=False, lookup_env={**lookup, **below, 'HERMES_HOME': str(home)})
+    fills, over = ({}, over) if is_server else _secret_source_values(home)
+    env = {**dotenv, **over}
     # A reference in the administrator's files never takes a value from the profile.
-    _, managed = resolve_home_dotenv_layers(server_home, lookup_env=server)
-    with refs_read_from({**lookup, **dotenv, **managed}):
-        profile = _expand_env_vars(load_profile_config(home, env={}))
-        config = settings(profile)
-    with refs_read_from({**server, **managed}):
+    _, managed = resolve_home_dotenv_layers(server_home, lookup_env=lookup)
+    own_refs = {**fills, **env, **managed, 'HERMES_HOME': str(home)}
+    config = load_profile_config(home, env={})
+    with refs_read_from({**lookup, **own_refs}):
+        profile = _expand_env_vars(config)
+    terminal = config.get('terminal')
+    if isinstance(terminal, dict) and not is_server:
+        # A list or mapping, such as docker_env, never takes a value from outside the profile: a reference
+        # only the server could fill stays as written.
+        with refs_read_from(own_refs):
+            profile['terminal'].update(
+                {k: _expand_env_vars(v) for k, v in terminal.items() if isinstance(v, (dict, list))})
+    config = settings(profile)
+    with refs_read_from({**lookup, **managed}):
         pinned = settings(apply_managed_overlay({}))
         # Merged with the profile's, so that a mapping such as docker_env keeps the profile's entries.
         pinned = {k: v for k, v in settings(apply_managed_overlay(profile)).items() if k in pinned}
 
     # In the profile the server runs as, config.yaml goes over the .env; in any other, under it.
-    own = {**dotenv, **config} if home.resolve() == server_home.resolve() else {**config, **dotenv}
+    own = {**env, **config} if is_server else {**fills, **config, **env}
     # First the config.yaml settings that only WebUI passes on, such as local_persistent.
     chosen = {**_profile_config_terminal_env(home, dotenv), **own, **managed, **pinned}
     if 'TERMINAL_DOCKER_IMAGE' in chosen:

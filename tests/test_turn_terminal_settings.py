@@ -41,7 +41,7 @@ def setup(tmp_path, monkeypatch):
     for key in [key for key in os.environ if key.startswith("TERMINAL_")]:
         monkeypatch.delenv(key)
     monkeypatch.delenv("WEBUI_TEST_UNSET_VALUE", raising=False)
-    monkeypatch.setattr(profiles, "_server_env", None)
+    monkeypatch.setattr(profiles, "_server_env", None, raising=False)
     monkeypatch.setattr(profiles, "_loaded_profile_env_keys", set())
     monkeypatch.setattr(profiles, "_active_profile", "server")
     monkeypatch.setattr(profiles, "_resolve_profile_home_for_name", lambda name: tmp_path / name)
@@ -149,7 +149,152 @@ def test_a_save_or_a_profile_switch_changes_the_servers_values(setup, monkeypatc
             os.environ.pop(key, None)
 
 
+def _save_key(env_file, value):
+    from api.providers import _write_env_file
+
+    _write_env_file(env_file, {"WEBUI_TEST_KEY": value})
+
+
+@pytest.mark.parametrize("value", ["new", None], ids=["replaced", "removed"])
+def test_a_key_saved_or_removed_while_running_is_the_one_chats_get(setup, monkeypatch, value):
+    monkeypatch.setenv("WEBUI_TEST_KEY", "old")
+    home = setup.write("server", config="terminal:\n  docker_env: {K: '${WEBUI_TEST_KEY}'}\n", dotenv="WEBUI_TEST_KEY=old\n")
+    setup.write("work", config="terminal:\n  ssh_key: ${WEBUI_TEST_KEY}\n")
+    assert json.loads(setup.chat("server")["TERMINAL_DOCKER_ENV"]) == {"K": "old"}
+    assert setup.chat()["TERMINAL_SSH_KEY"] == "old"
+    _save_key(home / ".env", value)
+    expected = value or "${WEBUI_TEST_KEY}"
+    assert json.loads(setup.chat("server")["TERMINAL_DOCKER_ENV"]) == {"K": expected}
+    assert setup.chat()["TERMINAL_SSH_KEY"] == expected
+
+
+@pytest.mark.parametrize("value", ["new", None], ids=["replaced", "removed"])
+def test_a_key_saved_in_another_profile_is_not_the_servers(setup, monkeypatch, value):
+    monkeypatch.setenv("WEBUI_TEST_KEY", "server")
+    setup.write("server", config="terminal:\n  ssh_key: ${WEBUI_TEST_KEY}\n")
+    assert setup.chat("server")["TERMINAL_SSH_KEY"] == "server"
+    profiles.set_request_profile("work")
+    try:
+        _save_key(setup.write("work", dotenv="WEBUI_TEST_KEY=own\n") / ".env", value)
+    finally:
+        profiles.clear_request_profile()
+    assert setup.chat("server")["TERMINAL_SSH_KEY"] == "server"
+
+
+def test_a_key_another_profile_saves_before_the_first_chat_is_not_the_servers(setup, monkeypatch):
+    monkeypatch.setenv("WEBUI_TEST_KEY", "server")
+    setup.write("server", config="terminal:\n  ssh_key: ${WEBUI_TEST_KEY}\n")
+    _save_key(setup.write("work", dotenv="WEBUI_TEST_KEY=own\n") / ".env", "new")
+    assert setup.chat("server")["TERMINAL_SSH_KEY"] == "server"
+
+
+# Secret sources.
+
+
+@pytest.fixture
+def source(setup, monkeypatch):
+    """Give a profile a secret source that prints *lines*. It goes over the ``.env`` when *over* is set."""
+    from hermes_cli import env_loader
+
+    if not hasattr(env_loader, "get_secret_source_record"):
+        pytest.skip("this Agent doesn't say which values go over the .env")
+    monkeypatch.setattr(env_loader, "_SECRET_SOURCES", {})
+    monkeypatch.setattr(env_loader, "_SOURCE_SUPPLIED_NAMES", set())
+    homes = []
+
+    def write(name, lines, *, over, config="", dotenv=None):
+        home = setup.write(name, dotenv=dotenv, config=(
+            f"secrets:\n  command:\n    enabled: true\n    override_existing: {str(over).lower()}\n"
+            f"    command: \"printf '{lines}'\"\n{config}"))
+        homes.append(home)
+        return home
+
+    yield write
+    for home in homes:
+        env_loader.reset_secret_source_cache(home)
+
+
+@pytest.mark.parametrize("over,backend", [(True, "docker"), (False, "local")], ids=["over", "gaps only"])
+@pytest.mark.parametrize("profile", ["server", "work"])
+def test_a_secret_source_goes_over_the_env_file_only_when_it_says_so(setup, source, profile, over, backend):
+    source(profile, "TERMINAL_ENV=docker", over=over, dotenv="TERMINAL_ENV=local\n")
+    assert setup.backend(profile) == backend
+
+
+@pytest.mark.parametrize("profile", ["server", "work"])
+def test_a_secret_source_fills_what_the_profile_leaves_open(setup, source, profile):
+    source(profile, "TERMINAL_ENV=docker", over=False)
+    assert setup.backend(profile) == "docker"
+    setup.write(profile, dotenv="TERMINAL_ENV=local\n")
+    assert setup.backend(profile) == "local"
+
+
+def test_a_secret_source_that_only_fills_gaps_leaves_the_launchers_value(setup, source, monkeypatch):
+    monkeypatch.setenv("WEBUI_TEST_KEY", "launcher")
+    source("server", "WEBUI_TEST_KEY=source", over=False, config="terminal:\n  ssh_key: ${WEBUI_TEST_KEY}\n")
+    assert setup.chat("server")["TERMINAL_SSH_KEY"] == "launcher"
+
+
+@pytest.mark.parametrize("profile", ["server", "work"])
+def test_a_reference_takes_the_secret_sources_value(setup, source, profile):
+    source(profile, "WEBUI_TEST_KEY=real", over=True, dotenv="WEBUI_TEST_KEY=placeholder\n",
+           config="terminal:\n  docker_env: {K: '${WEBUI_TEST_KEY}'}\n  ssh_key: ${WEBUI_TEST_KEY}\n")
+    values = setup.chat(profile)
+    assert (json.loads(values["TERMINAL_DOCKER_ENV"]), values["TERMINAL_SSH_KEY"]) == ({"K": "real"}, "real")
+
+
+def test_the_servers_secret_source_still_goes_over_a_key_saved_later(setup, source):
+    home = source("server", "WEBUI_TEST_KEY=source", over=True)
+    setup.write("work")
+    setup.write("admin", config="terminal:\n  ssh_key: ${WEBUI_TEST_KEY}\n")
+    _save_key(home / ".env", "saved")
+    assert (setup.chat("server")["TERMINAL_SSH_KEY"], setup.chat()["TERMINAL_SSH_KEY"]) == ("source", "source")
+
+
+def test_a_setting_the_server_already_has_stays_for_other_profiles(setup, source, monkeypatch):
+    # The server's config.yaml goes over its secret source, and is in the environment by now.
+    monkeypatch.setenv("TERMINAL_ENV", "ssh")
+    source("server", "TERMINAL_ENV=docker", over=True)
+    assert setup.backend("work") == "ssh"
+
+
+def test_the_servers_secret_source_is_read_again_until_the_agent_loads_it(setup, source, tmp_path):
+    ready = tmp_path / "ready"
+    ready.touch()
+    home = source("server", "", over=True)
+    config = (home / "config.yaml").read_text()
+    (home / "config.yaml").write_text(config.replace("printf ''", f"cat {ready}"))
+    assert setup.backend("server") != "docker"
+    ready.write_text("TERMINAL_ENV=docker\n")
+    assert setup.backend("server") == "docker"
+
+
+def test_reading_the_servers_secret_source_leaves_it_to_the_agents_own_load(setup, source):
+    # Once it counts as fetched, the Agent no longer puts its values in the environment.
+    from hermes_cli import env_loader
+
+    home = source("server", "TERMINAL_ENV=docker", over=True)
+    assert setup.backend("server") == "docker"
+    assert env_loader.get_secret_source_values(home) == {}
+    env_loader.hydrate_profile_secret_sources(home)
+    assert setup.backend("server") == "docker"
+    assert env_loader.get_secret_source_values(home) == {"TERMINAL_ENV": "docker"}
+
+
 # References.
+
+
+@pytest.mark.parametrize("key,name,text", [
+    ("docker_env", "TERMINAL_DOCKER_ENV", "{K: '${WEBUI_TEST_KEY}', OWN: '${OWN}'}"),
+    ("docker_volumes", "TERMINAL_DOCKER_VOLUMES", "['${WEBUI_TEST_KEY}', '${OWN}']"),
+])
+def test_a_list_or_mapping_never_takes_another_profiles_value(setup, monkeypatch, key, name, text):
+    monkeypatch.setenv("WEBUI_TEST_KEY", "server")
+    for profile in ("server", "work"):
+        setup.write(profile, dotenv="OWN=own\n", config=f"terminal:\n  {key}: {text}\n")
+    got = {profile: setup.chat(profile)[name] for profile in ("server", "work")}
+    assert ("server" in got["server"], "own" in got["server"]) == (True, True)
+    assert ("server" in got["work"], "${WEBUI_TEST_KEY}" in got["work"], "own" in got["work"]) == (False, True, True)
 
 
 def test_references_in_an_env_file(setup, monkeypatch):
@@ -669,7 +814,7 @@ def real_turns(request, monkeypatch):
     monkeypatch.setattr(profiles, "get_profile_runtime_env", real_runtime_env)
     monkeypatch.setattr(profiles, "_resolve_hermes_home_override", real_home_override)
     # The server's own values: what the environment holds when the first turn starts.
-    monkeypatch.setattr(profiles, "_server_env", None)
+    monkeypatch.setattr(profiles, "_server_env", None, raising=False)
     monkeypatch.setattr(profiles, "_active_profile", "default")
     monkeypatch.setattr(profiles, "_DEFAULT_HERMES_HOME", request.getfixturevalue("tmp_path") / "server-home")
 
@@ -867,7 +1012,7 @@ def test_real_sync_chat_runs_with_its_profiles_backend(monkeypatch, tmp_path):
     ts = pytest.importorskip("terminal_backends.terminal_scope")
     import api.routes as routes
 
-    monkeypatch.setattr(profiles, "_server_env", None)
+    monkeypatch.setattr(profiles, "_server_env", None, raising=False)
     home = tmp_path / "work-home"
     home.mkdir()
     (home / "config.yaml").write_text(DOCKER, encoding="utf-8")
