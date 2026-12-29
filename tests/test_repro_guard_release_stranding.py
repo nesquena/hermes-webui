@@ -24,14 +24,30 @@ _node_tests = pytest.mark.skipif(not _node_available, reason="node not available
 
 
 def _run_guard_release(*, pre_height: int, post_height: int, client_height: int,
-                       reader_top: int) -> dict:
-    """Drive the REAL first-frame release: arm the guard, run the first rAF
-    (which releases the pin and restores the snapshot), then shrink the content
-    to model the browser clamp. Asserts the restore write occurred in that
-    first frame and the reader ends at the new tail."""
+                       reader_top: int, early_restore: bool = False) -> dict:
+    """Drive the REAL first-frame release with the shrink at guard release.
+
+    The write log records whether each write happened after the release and at
+    the post-shrink height. The optional early-restore mode models the invalid
+    case Greptile identified: an old-height write followed by release-only
+    callback work and a browser clamp.
+    """
     guard_fn = _extract_fn(UI_JS, "_prepareLiveAnchorScrollRebuildGuard")
     restore_fn = _extract_fn(UI_JS, "_restoreLiveAnchorScrollSnapshotAfterRebuild")
     restore_same_fn = _extract_fn(UI_JS, "_restoreMessageScrollSnapshotSameFrame")
+    early_restore_js = ""
+    early_restore_call = ""
+    if early_restore:
+        early_restore_js = """
+const _realRestoreSameFrame = _restoreMessageScrollSnapshotSameFrame;
+let _earlyRestorePending = true;
+_restoreMessageScrollSnapshotSameFrame = (snapshot) => {
+  if (!_earlyRestorePending) return;
+  _earlyRestorePending = false;
+  _realRestoreSameFrame(snapshot);
+};
+"""
+        early_restore_call = "_restoreMessageScrollSnapshotSameFrame(scrollSnapshot);"
     script = f"""
 const S = {{ activeStreamId: 's1', busy: true }};
 let _messageUserUnpinned = false;
@@ -44,13 +60,17 @@ const messagesEl = {{
   clientHeight: {client_height},
   _scrollTop: {reader_top},
 }};
-let _scrollTopWrites = 0;
+let _scrollTopWrites = [];
+let _releaseSeen = false;
 Object.defineProperty(messagesEl, 'scrollTop', {{
   get() {{ return this._scrollTop; }},
   // A real browser caps scrollTop at scrollHeight - clientHeight. A
   // plain-object stub that accepts 725 on a 900px content is
   // impossible — the cap is what makes the test honest.
-  set(v) {{ _scrollTopWrites++; this._scrollTop = Math.min(v, Math.max(0, this.scrollHeight - this.clientHeight)); }},
+  set(v) {{
+    _scrollTopWrites.push({{atHeight:this.scrollHeight,releaseSeen:_releaseSeen,value:v}});
+    this._scrollTop = Math.min(v, Math.max(0, this.scrollHeight - this.clientHeight));
+  }},
 }});
 const $ = (id) => id === 'messages' ? messagesEl : id === 'msgInner' ? msgInner : null;
 let _rafQueue = [];
@@ -65,6 +85,7 @@ const performance = {{ now: () => 0 }};
 {guard_fn}
 {restore_same_fn}
 {restore_fn}
+{early_restore_js}
 
 const scrollSnapshot = {{
   scrollHeight: {pre_height}, top: {reader_top}, bottom: {pre_height} - {reader_top} - {client_height},
@@ -72,20 +93,24 @@ const scrollSnapshot = {{
 }};
 const guard = _prepareLiveAnchorScrollRebuildGuard(scrollSnapshot);
 const armedMinHeight = msgInner.style.minHeight;
+const _productionRelease = guard.release;
+guard.release = () => {{
+  if (_productionRelease) _productionRelease();
+  // Releasing the min-height lets the rebuilt content reach its real height.
+  // Model the resulting layout and browser clamp separately from JS writes.
+  messagesEl.scrollHeight = {post_height};
+  _releaseSeen = true;
+  messagesEl._scrollTop = Math.min(messagesEl._scrollTop, Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight));
+}};
 
-// Production first-frame release: the callback releases the guard and
-// restores the snapshot before the simulated content shrink/clamp below.
-const _writesBeforeFirstFrame = _scrollTopWrites;
+{early_restore_call}
+// The real outer callback releases first, then restores at the new height.
 _restoreLiveAnchorScrollSnapshotAfterRebuild(scrollSnapshot, guard);
 const _firstFrame = _rafQueue.shift();
 if (_firstFrame) _firstFrame();
-const _writesAfterFirstFrame = _scrollTopWrites;
-// The first callback has released the guard and written the pinned tail.
-// Then model the browser observing the smaller content and clamping any
-// stranded position; that clamp is separate from the restore write.
-messagesEl.scrollHeight = {post_height};
 const _newMaxTop = Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight);
-messagesEl.scrollTop = Math.min(messagesEl.scrollTop, _newMaxTop);
+// A browser clamp is not a JS restore write and must not satisfy restoreWrote.
+messagesEl._scrollTop = Math.min(messagesEl._scrollTop, _newMaxTop);
 const newMaxTop = Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight);
 
 console.log(JSON.stringify({{
@@ -95,7 +120,8 @@ console.log(JSON.stringify({{
   newMaxTop,
   atNewTail: messagesEl.scrollTop === Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight),
   repinned: _scrollPinned === true && _nearBottomCount === 2,
-  restoreWrote: _writesAfterFirstFrame > _writesBeforeFirstFrame,
+  restoreWrote: _scrollTopWrites.some(w => w.releaseSeen && w.atHeight === {post_height}),
+  restoreWrites: _scrollTopWrites,
 }}));
 """
     r = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
@@ -119,4 +145,15 @@ def test_guard_holds_minheight_and_releases_cleanly():
     assert out["scrollTopAfterRelease"] == out["newMaxTop"], f"reader must end at the new tail ({out['newMaxTop']}), not stranded above it: {out}"
     assert out["atNewTail"] is True, f"reader must be at the new tail after the first-frame release: {out}"
     assert out["repinned"] is True, f"restore must re-pin the reader so the chase resumes: {out}"
-    assert out["restoreWrote"] is True, f"restore must WRITE scrollTop in the first release frame, not rely on the browser clamp: {out}"
+    assert out["restoreWrote"] is True, f"restore must WRITE scrollTop after release at the new height, not rely on the browser clamp: {out}"
+
+
+@_node_tests
+def test_early_restore_does_not_satisfy_release_write_check():
+    """The old false-positive is red-capable: an early old-height write plus
+    a browser clamp may reach the tail, but it is not a post-release restore."""
+    out = _run_guard_release(pre_height=1000, post_height=900, client_height=272,
+                             reader_top=725, early_restore=True)
+    print("EARLY GUARD OUT:", out)
+    assert out["atNewTail"] is True, out
+    assert out["restoreWrote"] is False, f"early write must not count as the first-frame restore: {out}"
