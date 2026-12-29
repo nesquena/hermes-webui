@@ -98,6 +98,7 @@ def _clear_stream_state(config, routes):
         getattr(config, "ACTIVE_RUNS", None),
         getattr(config, "STREAM_SESSION_OWNERS", None),
         getattr(config, "STREAM_GOAL_RELATED", None),
+        getattr(config, "SESSION_WRITEBACK_OWNERS", None),
         getattr(routes, "STREAMS", None),
     ):
         if registry is not None:
@@ -215,6 +216,62 @@ def test_chat_start_refuses_retag_when_session_becomes_nonempty_or_pinned(
         assert disk.get("pending_user_message") != "hello", (
             "the refused turn's message leaked into the persisted pending state"
         )
+
+
+@pytest.mark.parametrize("evicted", [True, False], ids=["evicted-in-gap", "resident"])
+def test_chat_start_refusal_restores_a_session_pinned_in_the_gap(store, monkeypatch, evicted):
+    """A pin save in the gap must not make the refused profile stick.
+
+    The retag changes the in-cache profile before admission. A concurrent pin
+    (``Session.save`` from ``/api/session/pin``) persists that transient
+    profile to the sidecar, so "sidecar already carries the requested owner"
+    is not evidence of another start's admitted claim here: a refused start
+    must still restore the previous owner instead of moving a pinned session.
+    """
+    import api.routes as routes
+
+    directory, sessions = store
+    calls = []
+    monkeypatch.setattr(routes, "_run_agent_streaming", lambda *a, **k: calls.append((a, k)))
+
+    real_resolve = routes._get_or_materialize_session
+
+    def resolve_then_gap(sid, **kw):
+        s = real_resolve(sid, **kw)
+        if sid == SID and evicted:
+            sessions.pop(sid, None)
+        return s
+
+    monkeypatch.setattr(routes, "_get_or_materialize_session", resolve_then_gap)
+
+    injected = {}
+    real_under_lock = routes._resolve_session_under_lock
+
+    def resolve_under_lock_then_pin(sid, outside=None):
+        canonical = real_under_lock(sid, outside)
+        if sid == SID and not injected:
+            injected["done"] = True
+            canonical.pinned = True
+            # Session.save carries the in-cache profile to the sidecar: the
+            # disk now says ``beta`` although the start is refused.
+            canonical.save(touch_updated_at=False)
+        return canonical
+
+    monkeypatch.setattr(routes, "_resolve_session_under_lock", resolve_under_lock_then_pin)
+
+    h = _Handler()
+    routes._handle_chat_start(h, {"session_id": SID, "message": "hello", "profile": "beta"})
+    assert h.status == 409, bytes(h.body)
+    assert _disk_profile(directory) == "alpha", (
+        "the pin save persisted the refused retag's profile into the sidecar: "
+        f"persisted profile is {_disk_profile(directory)!r}"
+    )
+    resident = sessions.get(SID)
+    if resident is not None:
+        assert getattr(resident, "profile", None) == "alpha", (
+            f"canonical profile is {getattr(resident, 'profile', None)!r}, not alpha"
+        )
+    assert calls == [], "a turn worker was launched for a refused retag"
 
 
 @pytest.mark.parametrize("evicted", [True, False], ids=["evicted-in-gap", "resident"])

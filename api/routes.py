@@ -1095,7 +1095,12 @@ def _apply_admitted_profile_retag(admitted, requested_profile, previous_profile)
                     restore_previous = True
                 reason = "nonempty"
             elif is_pinned:
-                if requested_matches and not persisted_requested:
+                # A pin write in the gap can persist our transient profile to
+                # the sidecar (Session.save carries it), so "persisted as
+                # requested" is NOT evidence of another admitted claim here.
+                # The retag only ever applied to an empty, unpinned session;
+                # restoring our absent-selection write never discards turns.
+                if requested_matches:
                     admitted.profile = previous_profile
                     restore_previous = True
                 reason = "pinned_empty"

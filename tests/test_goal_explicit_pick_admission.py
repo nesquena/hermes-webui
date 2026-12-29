@@ -97,6 +97,7 @@ def _clear_stream_state(config, models, routes):
         getattr(config, "ACTIVE_RUNS", None),
         getattr(config, "STREAM_SESSION_OWNERS", None),
         getattr(config, "STREAM_GOAL_RELATED", None),
+        getattr(config, "SESSION_WRITEBACK_OWNERS", None),
         getattr(routes, "STREAMS", None),
     ):
         if registry is not None:
