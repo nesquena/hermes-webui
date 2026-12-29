@@ -186,7 +186,7 @@ The `steer_delivered` path uses `appendScrollContent` for inline steer rows and 
 
 ## Message-pane listener ownership
 
-The native `#messages` scroll listener captures the session ID, load generation, transcript generation, container, reader-input generation, and jump generation at each scroll event, before scheduling its rAF. The deferred callback revalidates that owner and the current `#messages` element before pin/unpin, geometry, cue, and history-prefetch work. Its bottom-follow calls pass the same owner and validator through the optional `_setMessageScrollToBottom(instant, owner, validateOwner)` parameters into Glide, so later chase/recheck retries cannot outlive the listener's ownership. Other callers remain ownerless legacy calls with their existing behavior.
+The native `#messages` scroll listener captures the session ID, load generation, transcript generation, container, reader-input generation, and jump generation at each scroll event, before scheduling its rAF. The deferred callback revalidates that owner and the current `#messages` element before pin/unpin, geometry, cue, and history-prefetch work. Missing DOM, an empty session ID, or a null load generation fails closed rather than bypassing ownership validation. Its bottom-follow calls pass the same owner and validator through the optional `_setMessageScrollToBottom(instant, owner, validateOwner)` parameters into Glide, so later chase/recheck retries cannot outlive the listener's ownership. Other callers remain ownerless legacy calls with their existing behavior. Regression: `tests/test_message_scroll_listener_owner.py`.
 
 ## Bottom-settle ownership
 

@@ -71,7 +71,7 @@ let _messagesGeneration = 1;
 let _messageScrollInputGeneration = 0;
 let _messageJumpScrollGeneration = 0;
 let currentMessagesElement = null;
-const document = {getElementById(id){return id==='messages'?currentMessagesElement:null;}};
+let document = {getElementById(id){return id==='messages'?currentMessagesElement:null;}};
 const el = {
   scrollHeight:1000, clientHeight:100, scrollTop:800,
   addEventListener(type, fn){if(type==='scroll') scrollHandler=fn;}
@@ -122,6 +122,7 @@ function _loadOlderMessages(){olderCalls++;}
 function _scheduleDeferredOlderMessagesLoad(){olderCalls++;}
 __VALIDATOR__
 __REGISTRATION__
+__SETUP__
 scrollHandler();
 const callback = rafQueue.shift();
 __MUTATION__
@@ -145,11 +146,18 @@ console.log(JSON.stringify({
         "input": "_messageScrollInputGeneration=1;",
         "jump": "_messageJumpScrollGeneration=1;",
     }
+    setups = {
+        "empty-session": "S.session.session_id='';",
+        "null-load": "_loadSessionGeneration=null;",
+        "no-document": "document=undefined;",
+    }
     results = {}
-    for scenario in ["control", *mutations]:
+    for scenario in ["control", *mutations, *setups]:
         mutation = mutations.get(scenario, "")
+        setup = setups.get(scenario, "")
         script = (template.replace("__VALIDATOR__", validator)
                   .replace("__REGISTRATION__", registration)
+                  .replace("__SETUP__", setup)
                   .replace("__MUTATION__", mutation)
                   .replace("__SCENARIO__", scenario))
         proc = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
@@ -157,7 +165,7 @@ console.log(JSON.stringify({
         results[scenario] = json.loads(proc.stdout.strip().splitlines()[-1])
     assert results["control"]["pinChanged"] is True, results["control"]
     assert results["control"]["cancelCalls"] == 1, results["control"]
-    for scenario in mutations:
+    for scenario in [*mutations, *setups]:
         assert results[scenario]["pinChanged"] is False, (scenario, results[scenario])
         assert results[scenario]["cancelCalls"] == 0, (scenario, results[scenario])
         assert results[scenario]["olderCalls"] == 0, (scenario, results[scenario])

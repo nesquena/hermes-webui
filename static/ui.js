@@ -9662,10 +9662,10 @@ if(typeof window!=='undefined'){
     if(typeof _messageScrollInputGeneration==='number')_scrollEventOwner.inputGeneration=_messageScrollInputGeneration;
     if(typeof _messageJumpScrollGeneration==='number')_scrollEventOwner.jumpGeneration=_messageJumpScrollGeneration;
     const _scrollEventOwnerIsCurrent=()=>{
-      // Extracted listener harnesses may have no DOM; production always has it.
-      if(typeof document==='undefined'||typeof document.getElementById!=='function')return true;
+      // Unknown DOM, session, or load identity must fail closed.
+      if(typeof document==='undefined'||typeof document.getElementById!=='function')return false;
       if(document.getElementById('messages')!==el)return false;
-      if(!_scrollEventOwner.sessionId || _scrollEventOwner.loadGeneration===null)return true;
+      if(!_scrollEventOwner.sessionId || _scrollEventOwner.loadGeneration===null)return false;
       return typeof _scrollContentOwnerIsCurrent==='function'&&_scrollContentOwnerIsCurrent(_scrollEventOwner);
     };
     if(_messageJumpScrollOwner){
