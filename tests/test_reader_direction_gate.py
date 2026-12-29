@@ -385,6 +385,7 @@ def test_watchdog_expires_direction_and_resets_on_session_switch():
     {_glide_consts()}
     let _watchLastTop = null;
     const _scrollDirWatch = [];
+    let _scrollDirWatchRAF = 0, _scrollDirWatchActive = true;
     let _lastScrollTop = null, _lastMessageClientHeight = null, _lastMessageScrollHeight = null;
     let _messageScrollInputTailHeight = null;
     let _messageScrollInputTailConsumedGeneration = 0, _messageScrollInputTailGeneration = 0;

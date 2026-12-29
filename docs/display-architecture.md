@@ -376,9 +376,13 @@ the fractional accumulator. Regression:
 
 `_watchScrollDirection` uses the reader direction only while its timestamp is
 inside `READER_DIRECTION_WINDOW_MS`; expired direction produces no warnings.
-Session switches clear `_readerScrollDir`, `_readerScrollDirMs`, and
-`_watchLastTop`, preventing cross-chat comparisons. Regression:
-`tests/test_reader_direction_gate.py::test_watchdog_expires_direction_and_resets_on_session_switch`.
+`_scrollDirWatchRAF` and `_scrollDirWatchActive` own the frame loop. Page exit
+and hidden visibility cancel it; visible/page-show restarts it. Session switches
+use `_restartScrollDirectionWatch` to cancel/reschedule the frame and clear
+`_watchLastTop`, both diagnostic buffers, and their `window` references,
+preventing cross-chat comparisons. Regressions:
+`tests/test_reader_direction_gate.py::test_watchdog_expires_direction_and_resets_on_session_switch` and
+`tests/test_scroll_direction_watchdog_lifecycle.py`.
 
 ### Manual-intent chase retry
 

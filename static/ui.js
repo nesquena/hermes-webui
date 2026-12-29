@@ -9145,7 +9145,21 @@ function _logOpposingDir(kind,detail){
 // code is correct this log stays empty. Inspect via window.__scrollDirWatch.
 let _watchLastTop=null;
 const _scrollDirWatch=[];
+let _scrollDirWatchRAF=0;
+let _scrollDirWatchActive=false;
+function _clearScrollDirectionDiagnostics(){
+  _watchLastTop=null;
+  _scrollDirWatch.length=0;
+  _opposingDirLog.length=0;
+  if(typeof window!=='undefined'){
+    window.__scrollDirWatch=null;
+    window.__scrollDirLog=null;
+  }
+}
 function _watchScrollDirection(){
+  _scrollDirWatchRAF=0;
+  if(!_scrollDirWatchActive) return;
+  if(typeof document!=='undefined'&&document.hidden){ _stopScrollDirectionWatch(); return; }
   const el=(typeof document!=='undefined')?document.getElementById('messages'):null;
   if(el){
     const top=el.scrollTop;
@@ -9165,12 +9179,48 @@ function _watchScrollDirection(){
   } else {
     _watchLastTop=null;
   }
-  if(typeof requestAnimationFrame==='function')requestAnimationFrame(_watchScrollDirection);
+  if(_scrollDirWatchActive&&typeof requestAnimationFrame==='function'){
+    _scrollDirWatchRAF=requestAnimationFrame(_watchScrollDirection);
+  }
 }
-// Start the watchdog once the DOM is ready; it reschedules itself every frame.
+function _startScrollDirectionWatch(){
+  if(_scrollDirWatchActive||(typeof document!=='undefined'&&document.hidden)) return;
+  _scrollDirWatchActive=true;
+  if(typeof requestAnimationFrame==='function'){
+    _scrollDirWatchRAF=requestAnimationFrame(_watchScrollDirection);
+  }
+}
+function _stopScrollDirectionWatch(){
+  _scrollDirWatchActive=false;
+  if(_scrollDirWatchRAF&&typeof cancelAnimationFrame==='function'){
+    cancelAnimationFrame(_scrollDirWatchRAF);
+  }
+  _scrollDirWatchRAF=0;
+  _clearScrollDirectionDiagnostics();
+}
+function _restartScrollDirectionWatch(){
+  if(_scrollDirWatchRAF&&typeof cancelAnimationFrame==='function'){
+    cancelAnimationFrame(_scrollDirWatchRAF);
+  }
+  _scrollDirWatchRAF=0;
+  _clearScrollDirectionDiagnostics();
+  if(_scrollDirWatchActive&&typeof requestAnimationFrame==='function'){
+    _scrollDirWatchRAF=requestAnimationFrame(_watchScrollDirection);
+  }
+}
+// The diagnostic runs only while the page is visible; every exit clears its
+// frame handle, samples, and diagnostic buffers.
 if(typeof document!=='undefined'){
-  if(document.readyState==='loading'){ document.addEventListener('DOMContentLoaded',()=>requestAnimationFrame(_watchScrollDirection)); }
-  else { requestAnimationFrame(_watchScrollDirection); }
+  if(document.readyState==='loading'){ document.addEventListener('DOMContentLoaded',_startScrollDirectionWatch,{once:true}); }
+  else { _startScrollDirectionWatch(); }
+  if(typeof window!=='undefined'&&typeof window.addEventListener==='function'){
+    window.addEventListener('pagehide',_stopScrollDirectionWatch);
+    window.addEventListener('pageshow',()=>{if(!document.hidden)_startScrollDirectionWatch();});
+  }
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden) _stopScrollDirectionWatch();
+    else _startScrollDirectionWatch();
+  });
 }
 let _newMessageCueVisible=false;
 let _lastMessageRenderAt=-Infinity;
@@ -9392,7 +9442,10 @@ function _resetScrollDirectionTracker(){
   _touchStartY=null;
   _readerScrollDir=0;
   _readerScrollDirMs=-Infinity;
-  _watchLastTop=null;
+  // Session boundaries invalidate the old transcript's diagnostics and frame.
+  // The fallback keeps isolated function-extraction harnesses compatible.
+  if(typeof _restartScrollDirectionWatch==='function') _restartScrollDirectionWatch();
+  else _watchLastTop=null;
   _messageTouchScrollActive=false;
   _lastMessageTouchScrollIntentMs=-Infinity;
   // #4970 review: also clear low-delta wheel intent on session switch, else a
