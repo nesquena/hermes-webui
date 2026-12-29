@@ -250,11 +250,28 @@ def test_a_reference_takes_the_secret_sources_value(setup, source, profile):
 
 
 def test_the_servers_secret_source_still_goes_over_a_key_saved_later(setup, source):
+    from hermes_cli import env_loader
+
     home = source("server", "WEBUI_TEST_KEY=source", over=True)
+    env_loader.hydrate_profile_secret_sources(home)
     setup.write("work")
     setup.write("admin", config="terminal:\n  ssh_key: ${WEBUI_TEST_KEY}\n")
     _save_key(home / ".env", "saved")
     assert (setup.chat("server")["TERMINAL_SSH_KEY"], setup.chat()["TERMINAL_SSH_KEY"]) == ("source", "source")
+
+
+@pytest.mark.parametrize("over,after", [(True, None), (False, "docker")], ids=["over", "gaps only"])
+def test_another_profiles_chat_never_fetches_the_servers_secret_source(setup, source, monkeypatch, over, after):
+    # A slow or hanging source, added while the server runs, would hold up every such chat.
+    from hermes_cli import env_loader
+
+    home, fetch, fetched = source("server", "TERMINAL_ENV=docker", over=over), env_loader.hydrate_profile_secret_sources, []
+    monkeypatch.setattr(env_loader, "hydrate_profile_secret_sources", lambda home: fetched.append(home.name) or fetch(home))
+    monkeypatch.setattr(profiles, "_server_sources_lock", None)  # taking the lock fails: a fetch may hold it
+    assert setup.backend("work") is None
+    assert "server" not in fetched
+    fetch(home)  # the Agent's own load, in a chat of the server's profile
+    assert setup.backend("work") == after
 
 
 def test_a_setting_the_server_already_has_stays_for_other_profiles(setup, source, monkeypatch):

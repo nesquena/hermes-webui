@@ -1547,24 +1547,27 @@ def update_server_env(env_path: Path, key: str, value: str | None) -> None:
         server[key] = value
 
 
-def _secret_source_values(home: Path, *, server: bool = False) -> tuple[dict[str, str], dict[str, str]]:
+def _secret_source_values(home: Path, *, server: bool = False, fetch: bool = True) -> tuple[dict[str, str], dict[str, str]]:
     """What the profile's configured secret sources supply: values that fill gaps, then those set over its ``.env``.
 
     The Agent fetches them once per profile. For the profile the server runs as, its own load also puts
     them in ``os.environ``, but skips that once they count as fetched. So a fetch made here first is forgotten,
-    under a lock: another chat must not look in between and find nothing.
+    under a lock: another chat must not look in between and find nothing. Without *fetch*, only what the
+    Agent has loaded already.
     """
     from hermes_cli import env_loader
 
     # An older Agent has neither function: it can't say whether they are loaded, nor which ones win.
     ready = getattr(env_loader, 'secret_sources_ready', env_loader.get_secret_source_values)
     record = getattr(env_loader, 'get_secret_source_record', None)
-    with _server_sources_lock if server else nullcontext():
-        fetch = not (server and ready(home))
+    with _server_sources_lock if server and fetch else nullcontext():
+        fetch = fetch and not (server and ready(home))
         if fetch:
             env_loader.hydrate_profile_secret_sources(home)
-        values = env_loader.get_secret_source_values(home)
-        over = record(home)[1] if record else values
+        if record:
+            values, over = record(home)
+        else:
+            values = over = env_loader.get_secret_source_values(home)
         if server and fetch:
             env_loader.reset_secret_source_cache(home)
     return {k: v for k, v in values.items() if k not in over}, {k: v for k, v in values.items() if k in over}
@@ -1611,7 +1614,8 @@ def turn_terminal_env(home: Path, chat_env: dict[str, str] | None = None) -> dic
     home = Path(home).expanduser()
     server_home = Path(_resolve_profile_home_for_name(_active_profile)).expanduser()
     is_server = home.resolve() == server_home.resolve()
-    fills, over = _secret_source_values(server_home, server=True)
+    # As on master, a chat of another profile doesn't wait for a source the server's profile gained since the start.
+    fills, over = _secret_source_values(server_home, server=True, fetch=is_server)
     server = {**server_env, **{k: v for k, v in fills.items() if not server_env.get(k)}}
     # What a reference can name. A key saved since the start doesn't replace one that a source sets.
     lookup = {**server, **over, **(chat_env or {})}
