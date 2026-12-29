@@ -86,7 +86,12 @@ def store(tmp_path, monkeypatch):
     # Keep deleted-id memory and stream registries isolated across tests.
     deleted_ids = set(routes._DELETED_SESSION_IDS)
     deleted_gen = dict(routes._DELETED_SESSION_GENERATION)
-    for registry in (config.STREAMS, config.ACTIVE_RUNS, config.STREAM_SESSION_OWNERS):
+    for registry in (
+        config.STREAMS,
+        config.ACTIVE_RUNS,
+        config.STREAM_SESSION_OWNERS,
+        config.SESSION_WRITEBACK_OWNERS,
+    ):
         registry.clear()
     config.SESSION_AGENT_CACHE.clear()
 
@@ -95,6 +100,7 @@ def store(tmp_path, monkeypatch):
     config.STREAMS.clear()
     config.ACTIVE_RUNS.clear()
     config.STREAM_SESSION_OWNERS.clear()
+    config.SESSION_WRITEBACK_OWNERS.clear()
     models.STREAMS.clear()
     routes._DELETED_SESSION_IDS.clear()
     routes._DELETED_SESSION_IDS.update(deleted_ids)
