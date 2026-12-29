@@ -105,8 +105,8 @@ def test_sse_recovery_paths_capture_follow_intent_and_refollow():
             assert _compact("if(_wasFollowingAtDisconnect && typeof _moveMessages==='function'){") in c, (
                 "disconnect guard must use owner-aware Glide movement"
             )
-            assert _compact("_moveMessages(el.scrollHeight-el.clientHeight,{asBottom:true,owner:recoveryOwner})") in c, (
-                "disconnect movement must carry the full recovery owner"
+            assert _compact("_moveMessages(el.scrollHeight-el.clientHeight,{asBottom:true,owner:recoveryOwner,ownerIsCurrent:canRefollowAfterRecovery})") in c, (
+                "disconnect movement must carry the full owner and closure-aware deferred validator"
             )
         else:
             assert _compact(f"if({guard} && typeof scrollToBottom==='function') scrollToBottom()") in c, (

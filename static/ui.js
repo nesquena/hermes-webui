@@ -11293,7 +11293,12 @@ function scrollIfPinned(){
 function _moveMessages(target, opts){
   opts=opts||{};
   const owner=opts.owner||null;
-  const ownerIsCurrent=()=>!owner || (typeof _scrollContentOwnerIsCurrent==='function'&&_scrollContentOwnerIsCurrent(owner));
+  const ownerIsCurrent=()=>{
+    // A continuation can supply its own closure-aware validator when the owner
+    // includes stream/source state that is not globally visible to this file.
+    if(typeof opts.ownerIsCurrent==='function')return opts.ownerIsCurrent();
+    return !owner || (typeof _scrollContentOwnerIsCurrent==='function'&&_scrollContentOwnerIsCurrent(owner));
+  };
   if(!ownerIsCurrent())return;
   const el=document.getElementById('messages');
   if(!el) return;
@@ -11391,8 +11396,6 @@ function _scrollContentOwnerIsCurrent(owner){
      (typeof _messageScrollInputGeneration!=='number'||owner.inputGeneration!==_messageScrollInputGeneration))return false;
   if(owner.jumpGeneration!==undefined &&
      (typeof _messageJumpScrollGeneration!=='number'||owner.jumpGeneration!==_messageJumpScrollGeneration))return false;
-  if(owner.streamId!==undefined &&
-     (typeof streamId==='undefined'||owner.streamId!==streamId))return false;
   if(owner.messages!==undefined &&
      (typeof S==='undefined'||!Array.isArray(S.messages)||S.messages!==owner.messages||
       S.messages.length!==owner.messagesLength||

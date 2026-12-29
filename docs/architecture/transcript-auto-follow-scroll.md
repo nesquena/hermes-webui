@@ -159,7 +159,7 @@ recovery await. `_handleStreamError` uses that token when deciding whether its
 post-recovery `_moveMessages()` is allowed. It captures the transcript, container,
 reader-input, and jump generations after its own error-marker mutation, then
 revalidates them and reads sticky follower intent immediately before movement.
-The resulting full owner is also checked by Glide's deferred retries. A
+The resulting full owner and closure-aware validator are also checked by Glide's deferred retries. A
 same-session reload, replacement stream/container/transcript, or newer reader
 action suppresses only the stale re-follow; terminal error finalization still runs.
 

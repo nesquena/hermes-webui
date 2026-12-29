@@ -169,6 +169,7 @@ def test_deferred_glide_retry_rechecks_full_recovery_owner():
     const document={getElementById(id){return id==='messages'?el:null;}};
     const window={_autoScrollFollow:true};
     let streamId='st1';
+    let currentStreamId='st1';
     const S={session:{session_id:'sess'},messages:[{id:1}]};
     let _loadSessionGeneration=1,_messagesGeneration=1;
     let _messageScrollInputGeneration=0,_messageJumpScrollGeneration=0;
@@ -191,24 +192,27 @@ def test_deferred_glide_retry_rechecks_full_recovery_owner():
     function _recentMessageKeyScrollIntent(){return false;}
     function _smoothFollowBottom(){throw new Error('instant path should not start a chase');}
     """ + validator + "\n" + move + r"""
-    function scenario(invalidateReader){
+    function scenario(invalidateReader,invalidateStream){
       writes=0; el._top=900; _scrollPinned=true; _messageUserUnpinned=false;
-      _messageScrollInputGeneration=0; raf.length=0;
+      _messageScrollInputGeneration=0; currentStreamId='st1'; raf.length=0;
       const owner={sessionId:'sess',loadGeneration:1,streamId:'st1',
         messagesGeneration:1,container:el,inputGeneration:0,jumpGeneration:0,
         messages:S.messages,messagesLength:S.messages.length,lastMessage:S.messages[0]};
-      _moveMessages(900,{instant:true,asBottom:true,owner});
+      const ownerIsCurrent=()=>currentStreamId===owner.streamId && _scrollContentOwnerIsCurrent(owner);
+      _moveMessages(900,{instant:true,asBottom:true,owner,ownerIsCurrent});
       const immediate=writes;
       if(invalidateReader) _messageScrollInputGeneration=1;
+      if(invalidateStream) currentStreamId='other';
       const retry=raf.shift(); if(retry) retry();
       return {immediate:immediate,after:writes};
     }
-    const stale=scenario(true), valid=scenario(false);
-    console.log(JSON.stringify({stale:stale,valid:valid}));
+    const staleReader=scenario(true,false), staleStream=scenario(false,true), valid=scenario(false,false);
+    console.log(JSON.stringify({staleReader:staleReader,staleStream:staleStream,valid:valid}));
     """
     result = _run_node(src)
-    assert result["stale"]["immediate"] == 1, result
-    assert result["stale"]["after"] == 1, "stale reader input must suppress the deferred write"
+    for stale in ("staleReader", "staleStream"):
+        assert result[stale]["immediate"] == 1, result
+        assert result[stale]["after"] == 1, stale + " must suppress the deferred write"
     assert result["valid"]["immediate"] == 1, result
     assert result["valid"]["after"] == 2, "a current owner must retain the deferred retry"
 

@@ -9392,7 +9392,7 @@ function _wireSSE(source){
       if(canRefollowAfterRecovery()){
         if(_wasFollowingAtDisconnect && typeof _moveMessages==='function'){
           const el=document.getElementById('messages');
-          if(el) _moveMessages(el.scrollHeight-el.clientHeight,{asBottom:true,owner:recoveryOwner});
+          if(el) _moveMessages(el.scrollHeight-el.clientHeight,{asBottom:true,owner:recoveryOwner,ownerIsCurrent:canRefollowAfterRecovery});
         }
       }
       _markSessionViewed(activeSid, S.messages.length);
