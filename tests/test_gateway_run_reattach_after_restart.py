@@ -956,3 +956,99 @@ def test_reattach_drops_a_replayed_approval_the_gateway_already_settled(isolated
     assert relayed == []
     assert opened == [0]
     assert _saved(sid)["messages"][-1]["content"] == "checking done"
+
+
+def test_relay_does_not_stamp_gateway_seq_while_a_redaction_tail_is_held():
+    """A frame whose redactor still holds a tail must not become a replay cursor.
+
+    Pre-restart relay of a split secret: the redactor holds the marker tail
+    (``sk-``) and releases only the prefix. Stamping ``gateway_seq`` on that
+    journal row would let a WebUI restart resume past it with fresh redactors:
+    the held text is lost and the rest of the key replays with no marker left
+    to mask (#9226 review).
+    """
+    import threading
+
+    from api import helpers
+
+    secret = "sk" + "-" + ("Ab3xY9" * 9)[:42]
+    frames = [
+        {"event": "message.delta", "delta": "the key is " + secret[:3], "seq": 4},
+    ]
+    lines = ["data: " + json.dumps(frame) for frame in frames] + ["data: [DONE]"]
+
+    class _Resp:
+        def __iter__(self):
+            return iter(line.encode("utf-8") for line in lines)
+
+    emitted = []
+    gateway_chat._relay_gateway_run_events(
+        _Resp(), "sid", "stream", "run", "http://gateway.invalid", "",
+        put_gateway_event=lambda name, data: emitted.append((name, dict(data or {}))),
+        cancel_event=threading.Event(),
+        delta_redactor=helpers.StreamDeltaRedactor(),
+    )
+    tokens = [d for name, d in emitted if name == "token"]
+    assert tokens and tokens[0]["text"] == "the key is ", emitted
+    assert "gateway_seq" not in tokens[0], (
+        "a frame whose redaction tail is still held must not advance the gateway cursor"
+    )
+
+
+def test_restart_does_not_replay_past_a_held_redaction_tail(isolated_sessions, monkeypatch):
+    """A restart while the redactor held a tail must not replay the rest of the secret.
+
+    Pre-restart relay of a split secret: the redactor holds ``sk-`` and only
+    the released prefix reaches the journal. If that row carried gateway_seq, a
+    restart would resume after it with fresh redactors, drop the held text and
+    replay the key body with no marker left to mask (#9226 review). Without a
+    cursor the restart polls the run status for the authoritative output.
+    """
+    from api import helpers
+    from api.run_journal import append_run_event
+
+    sid, stream_id = _orphaned_gateway_turn(run_id="run_held_tail_restart")
+    secret = "sk" + "-" + ("Ab3xY9" * 9)[:42]
+    lines = [
+        "id: 4",
+        "data: " + json.dumps({"event": "message.delta", "delta": "the key is " + secret[:3], "seq": 4}),
+        "data: [DONE]",
+    ]
+
+    class _Resp:
+        def __iter__(self):
+            return iter(line.encode("utf-8") for line in lines)
+
+    gateway_chat._relay_gateway_run_events(
+        _Resp(), sid, stream_id, "run_held_tail_restart", "http://gateway.invalid", "",
+        put_gateway_event=lambda name, data: append_run_event(sid, stream_id, name, data),
+        cancel_event=threading.Event(),
+        delta_redactor=helpers.StreamDeltaRedactor(),
+    )
+
+    opened = []
+    statuses = iter(["running"])
+
+    def open_events(base_url, headers, run_id, last_seq=-1):
+        opened.append(last_seq)
+        return _sse((5, {"event": "message.delta", "delta": secret[3:] + " in the note"}))
+
+    monkeypatch.setattr(gateway_chat, "_open_gateway_run_events", open_events)
+    monkeypatch.setattr(
+        gateway_chat, "_get_gateway_run_status",
+        lambda b, k, r: {
+            "run_id": r,
+            "status": next(statuses, "completed"),
+            "output": "the key is redacted in the note",
+        },
+    )
+    gateway_chat.resume_gateway_runs_after_restart()
+    _wait_for_reattach_threads()
+
+    assert opened == [], "a held redaction tail must not become a replay cursor"
+    tokens = [
+        str(e["payload"].get("text") or "")
+        for e in _journal(sid, stream_id) if e["event"] == "token"
+    ]
+    assert all(secret[3:] not in t for t in tokens), tokens
+    assert _saved(sid)["messages"][-1]["content"] == "the key is redacted in the note"

@@ -1117,7 +1117,20 @@ def _relay_gateway_run_events(
 
     def emit(event_name, data):
         if seq is not None and isinstance(data, dict):
-            data = {**data, "gateway_seq": seq}
+            # #9226 review: a token/reasoning frame whose redactor still holds
+            # a tail is not a complete redaction state. On a WebUI restart the
+            # held text and its tail window are gone while the recorded cursor
+            # would skip the event — the buffered text is lost and the next
+            # deltas (mid-secret) replay through fresh redactors unmasked.
+            # Leave gateway_seq off such a row so
+            # _restore_relayed_gateway_state falls back to polling the run
+            # status for the authoritative output instead of replaying.
+            tail_held = (
+                (event_name == "token" and delta_redactor.has_pending_tail())
+                or (event_name == "reasoning" and reasoning_redactor.has_pending_tail())
+            )
+            if not tail_held:
+                data = {**data, "gateway_seq": seq}
         put_gateway_event(event_name, data)
 
     def feed_reasoning(delta):

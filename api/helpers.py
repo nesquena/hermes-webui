@@ -2011,6 +2011,15 @@ class StreamDeltaRedactor:
         self._remember_emitted(released)
         return released
 
+    def has_pending_tail(self) -> bool:
+        """True while feed() is holding text back for the next delta.
+
+        #9226 review: a frame emitted while text is still held is not a
+        complete redaction state — a WebUI restart would lose the held text and
+        its tail window, so such a frame must not stamp a replay cursor.
+        """
+        return bool(self._tail)
+
     def snapshot_tail(self) -> str:
         """Return the redacted held tail without releasing it.
 
