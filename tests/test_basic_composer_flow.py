@@ -77,6 +77,10 @@ const _recentMessageKeyScrollIntent=()=>_keyIntent;
 {glide_consts}
 {setup}
 const el={{ scrollHeight:1000, clientHeight:300, scrollTop:0 }};
+// Match the browser identity required by deferred ownerless legacy rechecks.
+const S={{session:{{session_id:'sid'}},activeStreamId:null,busy:false}};
+let _loadSessionGeneration=1;
+global.document={{getElementById:(id)=>id==='messages'?el:null}};
 {fn_src}
 {recheck_src}
 {body}

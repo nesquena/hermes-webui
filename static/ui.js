@@ -10495,9 +10495,16 @@ function _scheduleBottomRecheck(el, owner, validateOwner){
   const recheckSid=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||'';
   const recheckOwner=owner||null;
   const ownerIsCurrent=()=>{
+    const currentSid=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||'';
+    // Unknown identity never authorizes a deferred write. Ownerless legacy
+    // callers remain supported only when the current session and DOM are known.
+    if(!currentSid)return false;
+    if(typeof document==='undefined'||typeof document.getElementById!=='function')return false;
+    if(document.getElementById('messages')!==el)return false;
+    if(recheckOwner&&(!recheckOwner.sessionId||recheckOwner.loadGeneration===null))return false;
     if(typeof validateOwner==='function')return validateOwner();
-    if(!recheckOwner)return true;
-    return typeof _scrollContentOwnerIsCurrent==='function'&&_scrollContentOwnerIsCurrent(recheckOwner);
+    if(recheckOwner)return typeof _scrollContentOwnerIsCurrent==='function'&&_scrollContentOwnerIsCurrent(recheckOwner);
+    return true;
   };
   if(!ownerIsCurrent())return;
   // Re-check every 400ms until the reader is genuinely at the bottom, up to
@@ -11191,7 +11198,8 @@ function _settleMessageScrollToBottom(force, explicit){
   if(typeof _messageScrollInputGeneration==='number')_settleOwner.inputGeneration=_messageScrollInputGeneration;
   if(typeof _messageJumpScrollGeneration==='number')_settleOwner.jumpGeneration=_messageJumpScrollGeneration;
   const _settleOwnerIsCurrent=()=>{
-    if(!_settleOwner.sessionId || _settleOwner.loadGeneration===null)return true;
+    // Empty session or load identity is unknown, not an ownerless legacy call.
+    if(!_settleOwner.sessionId || _settleOwner.loadGeneration===null)return false;
     return typeof _scrollContentOwnerIsCurrent==='function'&&_scrollContentOwnerIsCurrent(_settleOwner);
   };
   // Observe the GROWING content node, not the scroll container. #messages is the

@@ -60,6 +60,7 @@ function _recentMessageWheelIntent(){return false;}
 function _recentMessageKeyScrollIntent(){return false;}
 __VALIDATOR__
 __SETTLE__
+__SETUP__
 _settleMessageScrollToBottom(false, false);
 const initialWrites = writes;
 const observer = observers[0];
@@ -84,17 +85,22 @@ console.log(JSON.stringify({
         "input": "_messageScrollInputGeneration=1;",
         "jump": "_messageJumpScrollGeneration=1;",
     }
+    setups = {
+        "empty-session": "S.session.session_id='';",
+        "null-load": "_loadSessionGeneration=null;",
+    }
     results = {}
-    for scenario in ["control", *mutations]:
+    for scenario in ["control", *mutations, *setups]:
         script = (template.replace("__VALIDATOR__", validator)
                   .replace("__SETTLE__", settle)
                   .replace("__MUTATION__", mutations.get(scenario, ""))
+                  .replace("__SETUP__", setups.get(scenario, ""))
                   .replace("__SCENARIO__", scenario))
         proc = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
         assert proc.returncode == 0, proc.stderr
         results[scenario] = json.loads(proc.stdout.strip().splitlines()[-1])
     assert results["control"]["deferredWrites"] == 1, results["control"]
-    for scenario in mutations:
+    for scenario in [*mutations, *setups]:
         assert results[scenario]["deferredWrites"] == 0, (scenario, results[scenario])
 
 

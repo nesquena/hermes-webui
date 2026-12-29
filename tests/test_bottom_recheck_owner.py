@@ -131,7 +131,27 @@ currentEl=newEl;
 _scheduleBottomRecheck(newEl);
 drainTimers();
 const controlCalls=calls.length;
-console.log(JSON.stringify({sessionCalls,domCalls,controlCalls}));
+// Unknown identity must not authorize a delayed chase, even for legacy calls.
+resetScenario();
+S.session.session_id='';
+currentEl=oldEl;
+_scheduleBottomRecheck(oldEl);
+drainTimers();
+const emptySessionCalls=calls.length;
+resetScenario();
+S.session.session_id='chat-a';
+currentEl=null;
+_scheduleBottomRecheck(oldEl);
+drainTimers();
+const missingDomCalls=calls.length;
+resetScenario();
+S.session.session_id='chat-a';
+currentEl=oldEl;
+const incompleteOwner={sessionId:'',loadGeneration:null};
+_scheduleBottomRecheck(oldEl,incompleteOwner,()=>true);
+drainTimers();
+const incompleteOwnerCalls=calls.length;
+console.log(JSON.stringify({sessionCalls,domCalls,controlCalls,emptySessionCalls,missingDomCalls,incompleteOwnerCalls}));
 """.replace("__RECHECK_SRC__", recheck_src)
     result = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
@@ -139,6 +159,8 @@ console.log(JSON.stringify({sessionCalls,domCalls,controlCalls}));
     assert out["sessionCalls"] == 0, f"recheck ran after session change: {out}"
     assert out["domCalls"] == 0, f"recheck ran after DOM owner replacement: {out}"
     assert out["controlCalls"] == 1, f"current-owner recheck did not run: {out}"
+    for key in ("emptySessionCalls", "missingDomCalls", "incompleteOwnerCalls"):
+        assert out[key] == 0, f"unknown owner identity authorized a delayed chase: {key}: {out}"
 
 
 @_node_tests
