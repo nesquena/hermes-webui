@@ -1,5 +1,6 @@
 """Regression tests for preserving live streams across session switches."""
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -48,6 +49,342 @@ def _function_decl(src: str, name: str) -> str:
         i += 1
     assert depth == 0, f"{name}() body did not close"
     return src[start:i]
+
+
+# ── Behavioural harnesses: real send() / real loadSession() in a Node VM ────
+#
+# The tests below must observe the ROW STATE the user sees (S.messages), not a
+# source string: a test that would still pass after the fix is reverted is
+# testing nothing (docs/GUIDELINES.md rule 6). Both harnesses extract the
+# shipped function verbatim and run it against stubbed browser seams (DOM,
+# fetch, localStorage); the function under test itself is unmodified.
+
+
+def _js_function(src: str, name: str) -> str:
+    """Extract a top-level JS function (async or plain) verbatim."""
+    plain = src.find(f"function {name}(")
+    async_at = src.find(f"async function {name}(")
+    candidates = [p for p in (plain, async_at) if p != -1]
+    assert candidates, f"{name}() not found"
+    start = min(candidates)
+    brace = src.index("{", start)
+    depth = 0
+    for i in range(brace, len(src)):
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[start : i + 1]
+    raise AssertionError(f"{name}() did not close")
+
+
+def _js_function_optional(src: str, name: str) -> str:
+    try:
+        return _js_function(src, name)
+    except (AssertionError, ValueError):
+        return ""
+
+
+def _js_const(src: str, name: str) -> str:
+    marker = f"const {name}="
+    if marker not in src:
+        return ""
+    start = src.index(marker)
+    return src[start : src.index(";", start) + 1]
+
+
+def _node_env() -> dict:
+    """Strip Hermes's injected NODE_CHANNEL_FD before spawning node.
+
+    An inherited channel fd makes the child abort (SIGABRT) while tearing down
+    its IPC channel after the harness has already printed its results.
+    """
+    env = dict(os.environ)
+    env.pop("NODE_CHANNEL_FD", None)
+    env.pop("HERMES_WEBUI_TEST_STATE_DIR", None)
+    return env
+
+
+def _run_node_stdin(script: str) -> subprocess.CompletedProcess:
+    """Feed a (possibly large) harness over stdin, not argv.
+
+    The preludes embed real slices of static/*.js; a single argv string is
+    capped (MAX_ARG_STRLEN), so the script always goes over stdin.
+    """
+    assert NODE, "node not on PATH"
+    return subprocess.run(
+        [NODE, "-"],
+        input=script,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_node_env(),
+        cwd=REPO_ROOT,
+        timeout=120,
+    )
+
+
+_SEND_VM_HARNESS = r"""
+const vm = require('vm');
+const SEND_SRC = __SEND_SRC__;
+const HELPERS = __HELPERS__;
+const START_RESPONSE = __START_RESPONSE__;
+const THROW_LOCAL_STORAGE = __THROW_LOCAL_STORAGE__;
+const WARNS = [];
+
+const el = () => ({ value:'', style:{}, dataset:{}, classList:{add(){},remove(){},toggle(){},contains(){return false;}},
+  appendChild(){}, addEventListener(){}, setAttribute(){}, removeAttribute(){}, focus(){}, click(){},
+  querySelector(){return null;}, querySelectorAll(){return [];}, children:[], textContent:'', innerHTML:'' });
+
+const target = {
+  console: { log:(...a)=>console.log(...a), warn:(...a)=>WARNS.push(a.join(' ')), error:(...a)=>console.error(...a) },
+  setTimeout:()=>0, clearTimeout:()=>{}, setInterval:()=>0, clearInterval:()=>{},
+  document:{ querySelector(){return null;}, querySelectorAll(){return [];}, getElementById(){return null;},
+             createElement(){return el();}, addEventListener(){}, body:el(), documentElement:el() },
+  localStorage:{ getItem(){return null;}, setItem(){ if(THROW_LOCAL_STORAGE) throw new Error('quota'); }, removeItem(){} },
+  history:{ replaceState(){}, pushState(){} },
+  location:{ pathname:'/', search:'', href:'http://x/' },
+  navigator:{ clipboard:{ writeText:async()=>{} } },
+  S:{ session:{ session_id:'sid-1', model:'m', model_provider:'p', workspace:null, profile:null, title:'Chat' },
+      activeProfile:'default', busy:false, messages:[], pendingFiles:[], _pendingSessionToolsets:null },
+  INFLIGHT:{}, LIVE_STREAMS:{},
+  _sendInProgress:false, _sendInProgressSid:null,
+  _drainingGoalContinuationId:'', _pendingMoaConfig:null, _pendingSelections:[], _pendingPickMatch:null,
+  api: async (url) => {
+    if (url === '/api/chat/start') return JSON.parse(JSON.stringify(START_RESPONSE));
+    return {};
+  },
+  uploadPendingFiles: async () => [],
+  queueSessionMessage(){}, shiftQueuedSessionMessage: () => null,
+  updateQueueBadge(){}, renderTray(){}, autoResize(){}, renderMessages(){}, setBusy(){},
+  showToast(){}, hideApprovalCard(){}, hideClarifyCard(){}, removeThinking(){}, setStatus(){},
+  setComposerStatus(){}, stopApprovalPolling(){}, stopClarifyPolling(){}, syncModelChip(){},
+  clearInflightState(){}, clearOptimisticSessionStreaming(){}, renderSessionList(){},
+  _saveComposerDraftNow(){},
+  _chatPayloadModelState: () => ({ model:'m', model_provider:'p' }),
+  _isSessionCurrentPane: (sid) => !!(target.S.session && target.S.session.session_id === sid),
+  _composerTextWithPendingSelections: () => target.__msg.value,
+  _clearComposerAfterQueuedSelectionSend(){}, _clearComposerDraft(){},
+  attachLiveStream(){}, _flushSelectionBlocksToComposer(){},
+  __msg: el(),
+};
+for (const k of ['Array','String','Object','Number','Boolean','JSON','Math','Date','Promise','RegExp',
+                 'TypeError','Error','RangeError','Map','Set','WeakMap','Symbol','parseInt','parseFloat',
+                 'isNaN','isFinite','encodeURIComponent','decodeURIComponent','structuredClone',
+                 'TextEncoder','TextDecoder','Intl','BigInt','queueMicrotask','setImmediate','clearImmediate']) {
+  if (k in globalThis) target[k] = globalThis[k];
+}
+target.$ = (id) => (id === 'msg' ? target.__msg : el());
+target.window = target; target.globalThis = target;
+
+const ctx = new Proxy(target, {
+  has: (t, k) => k in t,
+  get: (t, k) => (k in t ? t[k] : (t[k] = () => {})),
+});
+vm.createContext(ctx);
+vm.runInContext(HELPERS, ctx);
+vm.runInContext(SEND_SRC, ctx);
+
+(async () => {
+  target.__msg.value = 'hello there';
+  try { await target.send(); } catch (e) { console.log('SEND_ERR=' + JSON.stringify(String(e && e.message || e))); }
+  const users = target.S.messages.filter(m => m && m.role === 'user')
+    .map(m => ({ content: m.content, _ts: m._ts === undefined ? null : m._ts }));
+  console.log('USERS=' + JSON.stringify(users));
+  console.log('SESSION_STAMP=' + JSON.stringify(target.S.session.pending_started_at));
+  console.log('WARNS=' + JSON.stringify(WARNS));
+})().catch(e => console.log('HARNESS_ERR ' + (e && e.stack || e)));
+"""
+
+
+def _run_send_in_vm(start_response: dict, throw_local_storage: bool = False) -> dict:
+    """Run the real send() against a stubbed /api/chat/start response.
+
+    Returns the observable user rows in S.messages, the session stamp and the
+    swallowed optional-step warnings.
+    """
+    helpers = "\n".join(
+        _js_function(MESSAGES_JS, name)
+        for name in ("_runOptionalPreStartUiStep", "_runOptionalPostStartUiStep")
+    )
+    script = (
+        _SEND_VM_HARNESS.replace("__SEND_SRC__", json.dumps(_js_function(MESSAGES_JS, "send")))
+        .replace("__HELPERS__", json.dumps(helpers))
+        .replace("__START_RESPONSE__", json.dumps(start_response))
+        .replace("__THROW_LOCAL_STORAGE__", "true" if throw_local_storage else "false")
+    )
+    result = _run_node_stdin(script)
+    assert result.returncode == 0, result.stderr or result.stdout
+    fields = {}
+    for line in result.stdout.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key in ("USERS", "SESSION_STAMP", "WARNS"):
+            fields[key] = json.loads(value)
+    assert "USERS" in fields, result.stdout + result.stderr
+    return {
+        "users": fields["USERS"],
+        "session_stamp": fields.get("SESSION_STAMP"),
+        "warns": fields.get("WARNS", []),
+    }
+
+
+_LOAD_SESSION_STUBS = r"""
+const assert = require('assert');
+var S = {session:{session_id:'s1'}, messages:[], busy:true};
+let _oldestIdx = 0; let _loadingOlder = false; let reads = 0;
+let _loadingSessionId = 's1'; let _loadSessionGeneration = 0;
+let _pendingCarryForwardSnapshot = null;
+let _sameSessionForceReloadHint = null; let _messagesTruncated = false;
+let _msgLimitMax = 500;
+const _MSG_LIMIT_MAX = 500;
+var INFLIGHT = {}; var window = {};
+var document = {getElementById:() => null};
+var localStorage = {getItem:() => null, setItem:() => {}, removeItem:() => {}};
+function $(){return null;}
+function _messageReloadLimitForSession(){return 30;}
+function _clearSameSessionForceReloadHint(){}
+function clearLiveToolCards(){}
+function _syncToolCallsForLoadedMessages(){}
+function _isSessionActivelyViewedForList(){return true;}
+function _setSessionViewedCount(){}
+function _captureSameSessionForceReloadHint(){}
+function _rearmActiveSessionStream(){}
+function stopApprovalPolling(){}
+function hideApprovalCard(){}
+function _updateYoloPill(){}
+function _resolveSessionModelForDisplaySoon(){}
+function _acknowledgeSessionVisit(){}
+function _setActiveSessionUrl(){}
+function _isMessagingSession(){return false;}
+function _hideHandoffHint(){}
+function _deferWorkspaceRefreshForSession(){}
+function syncTopbar(){}
+function renderMessages(){}
+function renderSessionList(){}
+function ensureLiveWorklogShell(){}
+function startApprovalPolling(){}
+function setComposerStatus(){}
+function setStatus(){}
+function updateSendBtn(){}
+function updateQueueBadge(){}
+function setBusy(value){S.busy = value;}
+function showToast(){}
+"""
+
+_LOAD_SESSION_UI_PRODUCER = (
+    "_pendingCurrentTailUserMessage",
+    "_messageTimestampSeconds",
+    "_activeTurnTokenMatches",
+    "_pendingActiveTurnUserMessage",
+    "getPendingSessionMessage",
+    "_isContextCompactionMessage",
+    "_isContextCompactionText",
+    "msgContent",
+)
+
+_LOAD_SESSION_OPTIONAL = (
+    "_inflightHasVisibleLiveState",
+    "_serverLiveSnapshotToolId",
+    "_serverLiveSnapshotInflight",
+    "_selectLiveRecoveryInflight",
+    "_notifyRunJournalSideEffectRecoveryTruncation",
+    "_renderRuntimeJournalAnchorActivityScene",
+    "_projectInflightMessagesForActivityBursts",
+    "_ensureInflightLiveAssistantMessage",
+    "_prepareRunningLiveTail",
+    "_dropCurrentTurnAssistantMessages",
+    "_inflightTurnOwnerStart",
+    "_inflightNamesOtherStream",
+)
+
+_LOAD_SESSION_MSG_CONTENT_FALLBACK = r"""
+if (typeof msgContent !== 'function') {
+  var msgContent = function (m) {
+    if (!m) return '';
+    if (Array.isArray(m.content)) {
+      return m.content
+        .filter(function (p) { return p && p.type === 'text'; })
+        .map(function (p) { return String(p.text || ''); })
+        .join('');
+    }
+    return m.content == null ? '' : String(m.content);
+  };
+}
+"""
+
+_LOAD_SESSION_VIEW = (
+    "const view=(rows)=>rows.map(m=>m?({role:m.role,content:String(m.content),"
+    "ts:m._ts===undefined?null:m._ts,live:!!m._live,"
+    "displayOnly:!!m._displayOnlyRow,"
+    "owner:m._recoveredTurnStart===undefined?null:m._recoveredTurnStart}):null);"
+)
+
+
+def _sessions_helper_slice() -> str:
+    """Every sessions.js helper from _messageComparableText to the paging code."""
+    start = SESSIONS_JS.find("function _messageComparableText")
+    end = SESSIONS_JS.find("// Load older messages", start)
+    assert start != -1 and end != -1, "sessions.js helper slice markers not found"
+    return SESSIONS_JS[start:end]
+
+
+def _load_session_prelude() -> str:
+    """Real loadSession + _ensureMessagesLoaded with stubbed DOM/transport."""
+    slice_src = _sessions_helper_slice()
+    parts = [
+        _LOAD_SESSION_STUBS,
+        _js_const(UI_JS, "_PENDING_ACTIVE_TURN_TS_EPSILON"),
+    ]
+    parts += [_js_function_optional(UI_JS, name) for name in _LOAD_SESSION_UI_PRODUCER]
+    parts.append(slice_src)
+    parts.append(_LOAD_SESSION_MSG_CONTENT_FALLBACK)
+    parts += [
+        _js_function_optional(SESSIONS_JS, name)
+        for name in _LOAD_SESSION_OPTIONAL
+        if f"function {name}(" not in slice_src
+    ]
+    parts += [
+        _js_function(SESSIONS_JS, "loadSession"),
+        _js_function(SESSIONS_JS, "_ensureMessagesLoaded"),
+        _LOAD_SESSION_VIEW,
+    ]
+    return "\n".join(part for part in parts if part)
+
+
+def _run_load_session_shape(shape: dict) -> dict:
+    """Drive the real loadSession(sid) over a persisted + INFLIGHT shape.
+
+    `shape` carries the session metadata the server would answer, the saved
+    transcript rows and the INFLIGHT cache rows; only DOM/transport are stubs.
+    """
+    session = json.dumps(shape["session"])
+    saved = json.dumps(shape["saved"])
+    inflight = json.dumps(shape["inflight"])
+    body = f"""
+function api(url){{
+  const session={session};
+  if(url.includes('messages=1')){{
+    reads++;
+    session.messages={saved};
+    session._messages_offset={int(shape["offset"])};
+    session._messages_truncated={json.dumps(shape["offset"] > 0)};
+  }}
+  return Promise.resolve({{session}});
+}}
+INFLIGHT.s1={{"messages":{inflight},"toolCalls":[],"streamId":{json.dumps(shape["stream_id"])}}};
+(async()=>{{
+  await loadSession('s1',{{force:true}});
+  assert.equal(_loadingSessionId,null);
+  process.stdout.write('ROWS='+JSON.stringify(view(S.messages)));
+}})().catch(e=>{{console.error(String(e&&e.stack||e));process.exit(1);}});
+"""
+    result = _run_node_stdin(_load_session_prelude() + "\n" + body)
+    assert result.returncode == 0, result.stderr or result.stdout
+    for line in result.stdout.splitlines():
+        if line.startswith("ROWS="):
+            return {"rows": json.loads(line[len("ROWS=") :])}
+    raise AssertionError(f"loadSession harness produced no ROWS: {result.stdout!r}")
 
 
 def test_attach_live_stream_reuses_existing_same_stream_transport():
@@ -2032,147 +2369,123 @@ assert.strictEqual(usersBug.length, 2,
 
 
 def test_message_js_syncs_user_msg_ts_to_server_stamp():
-    """Verify static/messages.js assigns the server-returned
-    pending_started_at to userMsg._ts in the /api/chat/start callback."""
-    src = MESSAGES_JS
-    pattern = r"pending_started_at\s*=\s*startData\.pending_started_at"
-    matches = list(re.finditer(pattern, src))
-    assert len(matches) >= 1, "Could not find pending_started_at assignment"
-    for m in matches:
-        window = src[m.start():m.start() + 600]
-        if "userMsg._ts" in window and "startData.pending_started_at" in window:
-            return
-    raise AssertionError("userMsg._ts not synced to startData.pending_started_at near assignment")
+    """Real send(): the optimistic user row's _ts must become the server stamp.
+
+    Drives the shipped send() against a stubbed /api/chat/start response that
+    carries pending_started_at, then reads the user row from S.messages — the
+    row the pane renders. Regression for #6649 round 3: without the sync the
+    optimistic _ts (client Date.now) and the persisted timestamp (server
+    started_at) differ by network delay, the strict-timestamp branch refuses to
+    match them, and the duplicate user row returns.
+    """
+    server_stamp = 1000.25
+    result = _run_send_in_vm(
+        {"stream_id": "st-1", "session_id": "sid-1", "pending_started_at": server_stamp}
+    )
+    users = result["users"]
+    assert len(users) == 1, f"expected one optimistic user row, got {users!r}"
+    assert users[0]["content"] == "hello there", users
+    assert users[0]["_ts"] == server_stamp, (
+        "send() did not sync the optimistic user row's _ts to the server "
+        f"pending_started_at: row={users!r} expected {server_stamp}"
+    )
+    assert result["session_stamp"] == server_stamp, (
+        "send() did not adopt the server pending_started_at on S.session: "
+        f"{result['session_stamp']!r}"
+    )
 
 
 def test_load_session_keeps_completed_assistant_when_live_tail_not_prepared():
-    """Review finding #1 (data-loss): the completed assistant must NOT be
-    dropped when the live tail has no preserved content yet.
+    """Real loadSession(): a completed assistant row must survive when the live
+    tail cannot take it over (drop-and-replace, never drop-then-maybe-empty).
 
-    Regression for #6649 round 4: loadSession previously dropped the
-    settled assistant unconditionally. If the live assistant has no text,
-    the completed assistant is the authoritative response — removing it
-    loses the answer before any live row can take over (drop-then-maybe-empty).
-    The drop must be guarded by _prepareRunningLiveTail returning true.
+    Regression for #6649 round 4: loadSession used to drop the settled
+    assistant unconditionally. These cases drive the shipped loadSession(sid)
+    over the persisted + INFLIGHT shapes and read S.messages — the restored
+    transcript rows.
     """
-    src = SESSIONS_JS
-    # The recovery path must call _prepareRunningLiveTail and capture its result
-    assert "_prepareRunningLiveTail(S.messages,inflightMessages,S.session)" in src
-    # The drop must be conditional on the prepared live tail
-    drop_call = "S.messages=_dropCurrentTurnAssistantMessages(S.messages);"
-    assert drop_call in src
-    drop_pos = src.find(drop_call)
-    # The drop must be inside an if that checks liveTailPrepared
-    assert "const liveTailPrepared=_prepareRunningLiveTail" in src
-    prepared_pos = src.find("const liveTailPrepared=_prepareRunningLiveTail")
-    assert prepared_pos < drop_pos
-    # Between the prepare and the drop there must be an if guard on liveTailPrepared
-    between = src[prepared_pos:drop_pos]
-    assert "if(liveTailPrepared)" in between, (
-        "drop must be guarded by liveTailPrepared (drop-and-replace, never drop-then-maybe-empty)"
+    session = {
+        "session_id": "s1",
+        "active_stream_id": "stream-1",
+        "pending_started_at": 100,
+        "pending_user_message": "hello",
+        "tool_calls": [],
+        "last_usage": {},
+        "message_count": 2,
+    }
+
+    # Case 1 — divergent live partial: _prepareRunningLiveTail returns false, so
+    # the authoritative persisted answer must stay and the stale partial must
+    # not replace it. An unconditional drop loses the answer entirely.
+    diverged = _run_load_session_shape(
+        {
+            "session": session,
+            "saved": [
+                {"role": "user", "content": "hello", "timestamp": 100},
+                {"role": "assistant", "content": "authoritative answer", "_ts": 101},
+            ],
+            "inflight": [
+                {"role": "user", "content": "hello", "_ts": 100, "_pending": True},
+                {"role": "assistant", "_live": True, "content": "stale live partial"},
+            ],
+            "stream_id": "stream-1",
+            "offset": 0,
+        }
+    )
+    assistants = [row for row in diverged["rows"] if row["role"] == "assistant"]
+    assert [a["content"] for a in assistants] == ["authoritative answer"], (
+        "loadSession dropped or replaced the completed assistant while the live "
+        f"tail was not prepared: rows={diverged['rows']!r}"
+    )
+    assert all(not a["live"] for a in assistants), diverged["rows"]
+
+    # Case 2 — nothing to take over (empty live row, empty persisted text):
+    # _prepareRunningLiveTail returns false, so the settled row must survive.
+    nothing = _run_load_session_shape(
+        {
+            "session": session,
+            "saved": [
+                {"role": "user", "content": "hello", "timestamp": 100},
+                {"role": "assistant", "content": "", "_ts": 101},
+            ],
+            "inflight": [
+                {"role": "user", "content": "hello", "_ts": 100, "_pending": True},
+                {"role": "assistant", "_live": True, "content": ""},
+            ],
+            "stream_id": "stream-1",
+            "offset": 0,
+        }
+    )
+    assistants_none = [row for row in nothing["rows"] if row["role"] == "assistant"]
+    assert len(assistants_none) == 1, (
+        f"settled assistant lost when live tail is not prepared: rows={nothing['rows']!r}"
+    )
+    assert assistants_none[0]["ts"] == 101 and not assistants_none[0]["live"], (
+        "the surviving row must be the persisted settled assistant, not an empty "
+        f"live row: rows={nothing['rows']!r}"
     )
 
-    # Behavioural check: _prepareRunningLiveTail returns false when neither
-    # the live assistant nor the persisted current-turn assistant has text —
-    # the completed assistant row is then the only settled record and must
-    # survive (never drop-then-maybe-empty).
-    assert NODE, "node not on PATH"
-    start = SESSIONS_JS.find("function _messageComparableText")
-    end = SESSIONS_JS.find("// Load older messages", start)
-    assert start != -1 and end != -1
-    helper_src = SESSIONS_JS[start:end]
-    script = f"""
-const assert = require('assert');
-{helper_src}
-// Live assistant with no text AND no persisted current-turn text ->
-// _prepareRunningLiveTail must return false (nothing preserved anywhere)
-let base = [
-  {{role:'user', content:'hello'}},
-  {{role:'assistant', content:'authoritative answer'}},
-];
-let inflightEmptyLive = [
-  {{role:'user', content:'hello'}},
-  {{role:'assistant', _live:true, content:''}},
-];
-let prepared = _prepareRunningLiveTail(base, inflightEmptyLive);
-// The empty live row is backfilled from the persisted current-turn text,
-// so the content IS preserved into the live row -> drop is safe.
-assert.strictEqual(prepared, true,
-  'Persisted current-turn text must be backfilled into the empty live row');
-if(prepared){{
-  base = _dropCurrentTurnAssistantMessages(base);
-}}
-let assistants = base.filter(m => m.role === 'assistant');
-assert.strictEqual(assistants.length, 0,
-  'Drop is safe once the live row holds the preserved content');
-
-// True data-loss shape: no live text AND no persisted current-turn text.
-// The settled assistant row is the only record and must NOT be dropped.
-let baseEmpty = [
-  {{role:'user', content:'hello'}},
-  {{role:'assistant', content:''}},
-];
-let inflightNone = [
-  {{role:'user', content:'hello'}},
-  {{role:'assistant', _live:true, content:''}},
-];
-let preparedNone = _prepareRunningLiveTail(baseEmpty, inflightNone);
-assert.strictEqual(preparedNone, false,
-  'Nothing preserved -> live tail is NOT prepared');
-if(preparedNone){{
-  baseEmpty = _dropCurrentTurnAssistantMessages(baseEmpty);
-}}
-let assistantsNone = baseEmpty.filter(m => m.role === 'assistant');
-assert.strictEqual(assistantsNone.length, 1,
-  'Settled assistant must survive when live tail is not prepared');
-
-// Positive control: live assistant matching persisted text -> prepared -> drop is safe
-// (the live row was backfilled to match the persisted response, so the drop
-// is a true drop-and-replace; the authoritative text is preserved in the live row)
-let base2 = [
-  {{role:'user', content:'hello'}},
-  {{role:'assistant', content:'same answer'}},
-];
-let inflightLive = [
-  {{role:'user', content:'hello'}},
-  {{role:'assistant', _live:true, content:'same answer'}},
-];
-// compactPersisted === compactLive -> live.content = persistedText -> return true
-let prepared2 = _prepareRunningLiveTail(base2, inflightLive);
-assert.strictEqual(prepared2, true,
-  'Live assistant matching persisted text must be prepared (drop-and-replace)');
-if(prepared2){{
-  base2 = _dropCurrentTurnAssistantMessages(base2);
-}}
-let assistants2 = base2.filter(m => m.role === 'assistant');
-assert.strictEqual(assistants2.length, 0,
-  'Completed assistant may be dropped when live content matches persisted');
-
-// Companion control: live text genuinely differs from persisted text.
-// _prepareRunningLiveTail must return false so the drop is skipped and the
-// authoritative settled response survives (#6649 greptile P1 at sessions.js:2711).
-let base2b = [
-  {{role:'user', content:'hello'}},
-  {{role:'assistant', content:'authoritative persisted answer'}},
-];
-let inflightDiverges = [
-  {{role:'user', content:'hello'}},
-  {{role:'assistant', _live:true, content:'stale live partial'}},
-];
-let prepared2b = _prepareRunningLiveTail(base2b, inflightDiverges);
-assert.strictEqual(prepared2b, false,
-  'Live text diverging from persisted must return false (drop would lose authoritative response)');
-if(prepared2b){{
-  base2b = _dropCurrentTurnAssistantMessages(base2b);
-}}
-let assistants2b = base2b.filter(m => m.role === 'assistant');
-assert.strictEqual(assistants2b.length, 1,
-  'Settled assistant must survive when live text diverges from persisted');
-assert.strictEqual(assistants2b[0].content, 'authoritative persisted answer',
-  'The surviving assistant must be the authoritative persisted response');
-"""
-    result = subprocess.run([NODE, "-e", script], capture_output=True, text=True, check=False)
-    assert result.returncode == 0, result.stderr
+    # Case 3 — positive control: empty live row is backfilled from the persisted
+    # current-turn text, so the live row may take over without losing the text.
+    backfilled = _run_load_session_shape(
+        {
+            "session": session,
+            "saved": [
+                {"role": "user", "content": "hello", "timestamp": 100},
+                {"role": "assistant", "content": "authoritative answer", "_ts": 101},
+            ],
+            "inflight": [
+                {"role": "user", "content": "hello", "_ts": 100, "_pending": True},
+                {"role": "assistant", "_live": True, "content": ""},
+            ],
+            "stream_id": "stream-1",
+            "offset": 0,
+        }
+    )
+    assistants_live = [row for row in backfilled["rows"] if row["role"] == "assistant"]
+    assert [a["content"] for a in assistants_live] == ["authoritative answer"], (
+        f"backfilled live tail lost the persisted answer: rows={backfilled['rows']!r}"
+    )
 
 
 def test_gateway_user_msg_timestamp_uses_pending_started_at():
@@ -2225,28 +2538,34 @@ assert.strictEqual(_sameTranscriptMessage(e, f), false,
 
 
 def test_message_js_ts_sync_moved_before_throwing_post_start_ui():
-    """Review finding #4 (_ts sync swallowed): the userMsg._ts sync must run
-    BEFORE any optional/throwing post-start UI operation (e.g. the guarded
-    localStorage.setItem inside _runOptionalPostStartUiStep). If a later
-    step throws, the sync must not be skipped.
+    """Real send(): the user-row _ts sync must already have happened when a
+    post-start optional UI step throws.
+
+    Review finding #4 (_ts sync swallowed): a later guarded step (here the
+    localStorage.setItem inside the post-start UI step) throws a quota error.
+    The step failure is swallowed by _runOptionalPostStartUiStep, but the user
+    row must already carry the server stamp — otherwise the client keeps its
+    old timestamp and the duplicate user row returns.
     """
-    src = MESSAGES_JS
-    # The sync block must appear before the _runOptionalPostStartUiStep call
-    sync_marker = "if(startData && typeof startData.pending_started_at==='number'){"
-    assert sync_marker in src
-    sync_pos = src.find(sync_marker)
-    ui_pos = src.find("_runOptionalPostStartUiStep('post-start ui/bookkeeping'")
-    assert ui_pos != -1
-    assert sync_pos < ui_pos, (
-        "userMsg._ts sync must run BEFORE _runOptionalPostStartUiStep"
+    server_stamp = 1000.25
+    result = _run_send_in_vm(
+        {
+            "stream_id": "st-1",
+            "session_id": "sid-1",
+            "pending_started_at": server_stamp,
+            "effective_model": "m2",
+        },
+        throw_local_storage=True,
     )
-    # The sync block must set userMsg._ts
-    window = src[sync_pos:ui_pos]
-    assert "userMsg._ts=startData.pending_started_at" in window
-    # The old in-step sync block must be gone (no duplicate late assignment)
-    late = src[ui_pos:ui_pos + 2000]
-    assert "userMsg._ts" not in late, (
-        "userMsg._ts must not be assigned again inside the guarded UI step"
+    assert any("post-start ui/bookkeeping" in warn for warn in result["warns"]), (
+        "the throwing post-start UI step never ran, so this case proves "
+        f"nothing: warns={result['warns']!r}"
+    )
+    users = result["users"]
+    assert len(users) == 1, f"expected one optimistic user row, got {users!r}"
+    assert users[0]["_ts"] == server_stamp, (
+        "a throwing post-start UI step swallowed the user-row _ts sync: "
+        f"row={users[0]!r} expected {server_stamp}"
     )
 
 
