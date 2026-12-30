@@ -16218,6 +16218,164 @@ def _tool_call_assistant_should_precede_content_assistant(existing: dict, msg: d
     )
 
 
+def _is_steer_message_for_order(message: dict) -> bool:
+    """Return whether a row represents a typed or marker-wrapped steer."""
+    if not isinstance(message, dict) or message.get("role") != "user":
+        return False
+    if message.get("display_kind") == "steer":
+        return True
+    content = message.get("content")
+    if isinstance(content, str):
+        text = content
+    elif (
+        isinstance(content, list)
+        and len(content) == 1
+        and isinstance(content[0], dict)
+    ):
+        text = content[0].get("text", "")
+    else:
+        text = ""
+    return isinstance(text, str) and "[OUT-OF-BAND USER MESSAGE" in text
+
+
+def _message_order_key(message: dict):
+    """Return an exact sequence-matching key, normalizing steer wrappers."""
+    if _is_steer_message_for_order(message):
+        content = message.get("content")
+        if isinstance(content, str):
+            text = content
+        elif (
+            isinstance(content, list)
+            and len(content) == 1
+            and isinstance(content[0], dict)
+            and isinstance(content[0].get("text"), str)
+        ):
+            text = content[0]["text"]
+        else:
+            text = None
+        if isinstance(text, str):
+            # Reuse the protocol unwrappers so raw state.db rows and clean
+            # sidecar rows describe the same steer for sequence matching.
+            from api.streaming import _strip_workspace_prefix, _unwrap_single_oob_frame
+
+            text = _strip_workspace_prefix(text, include_legacy=True)
+            unwrapped = _unwrap_single_oob_frame(text)
+            if unwrapped is not None:
+                text = unwrapped
+            text = _strip_workspace_prefix(text, include_legacy=True)
+            return ("steer", " ".join(text.split()))
+    return _session_message_visible_key(message, normalize_workspace_prefix=True)
+
+
+def _message_indices_for_durable_order(messages: list, target: dict) -> list[int]:
+    """Return exact counterpart indices without using timestamp ordering."""
+    is_steer = _is_steer_message_for_order(target)
+    target_key = _message_order_key(target)
+    candidates = [
+        index
+        for index, message in enumerate(messages)
+        if _message_order_key(message) == target_key
+        and _message_private_identity_compatible(message, target)
+    ]
+    if not candidates:
+        return []
+    if not is_steer:
+        target_row_id = _state_db_row_identity(target)
+        if target_row_id is not None:
+            row_matches = [
+                index
+                for index in candidates
+                if _state_db_row_identity(messages[index]) == target_row_id
+            ]
+            if row_matches:
+                candidates = row_matches
+    target_timestamp = _message_exact_timestamp(target)
+    if target_timestamp is not None and len(candidates) > 1:
+        exact = [
+            index
+            for index in candidates
+            if _message_exact_timestamp(messages[index]) == target_timestamp
+        ]
+        if not exact:
+            # Multiple rows with the same visible key but no matching timestamp
+            # are ambiguous; never let an older steer capture a newer group.
+            return []
+        candidates = exact
+    if is_steer:
+        target_steer_id = target.get("steer_id")
+        if target_steer_id is not None:
+            candidates = [
+                index
+                for index in candidates
+                if messages[index].get("steer_id") in (None, target_steer_id)
+            ]
+        steer_ids = {
+            messages[index].get("steer_id")
+            for index in candidates
+            if messages[index].get("steer_id") is not None
+        }
+        # Different steer IDs are different submissions, even when their text
+        # and timestamps happen to match. Do not guess a placement for them.
+        if not candidates or len(steer_ids) > 1:
+            return []
+        return candidates
+    if len(candidates) == 1:
+        return candidates
+    if target_timestamp is not None:
+        exact = [
+            index
+            for index in candidates
+            if _message_exact_timestamp(messages[index]) == target_timestamp
+        ]
+        if len(exact) == 1:
+            return exact
+    return []
+
+
+def _repair_steer_durable_order(messages: list, state_messages: list) -> None:
+    """Keep steers before their following durable row despite clock skew.
+
+    The sidecar can already contain a streamed assistant response while the
+    state.db row for the steer was appended later with a slightly newer wall
+    clock timestamp. Chronological insertion alone then reverses the durable
+    sequence. Move only an unambiguous steer (or one shared-steer duplicate
+    group) ahead of its immediate following non-tool row; leave ambiguous
+    duplicates and tool-call/result blocks alone.
+    """
+    for state_index, steer in enumerate(state_messages[:-1]):
+        if not _is_steer_message_for_order(steer):
+            continue
+        next_message = state_messages[state_index + 1]
+        if next_message.get("role") == "tool" or next_message.get("tool_calls"):
+            continue
+        steer_indices = _message_indices_for_durable_order(messages, steer)
+        next_indices = _message_indices_for_durable_order(messages, next_message)
+        if not steer_indices or len(next_indices) != 1:
+            continue
+        next_index = next_indices[0]
+        if next_index in steer_indices or max(steer_indices) < next_index:
+            continue
+        # A multi-row group is safe to move only when it is contiguous; this
+        # preserves the order of duplicate rows for one logical steer.
+        if steer_indices != list(range(steer_indices[0], steer_indices[-1] + 1)):
+            continue
+        next_row = messages[next_index]
+        rows = [messages[index] for index in steer_indices]
+        steer_index_set = set(steer_indices)
+        remaining = [
+            message for index, message in enumerate(messages)
+            if index not in steer_index_set
+        ]
+        insert_at = next(
+            (index for index, message in enumerate(remaining) if message is next_row),
+            None,
+        )
+        if insert_at is None:
+            continue
+        remaining[insert_at:insert_at] = rows
+        messages[:] = remaining
+
+
 def _insert_state_message_chronologically(messages: list, msg: dict) -> bool:
     """Insert a state.db-only row before newer sidecar rows when safe.
 
@@ -17346,6 +17504,8 @@ def _merge_session_messages_append_only_impl(
                 and row.get("role") == "assistant"
             ):
                 row["_stopped_db_successor"] = True
+    if incoming_provenance == "state_db":
+        _repair_steer_durable_order(merged_messages, state_messages)
     return merged_messages
 
 

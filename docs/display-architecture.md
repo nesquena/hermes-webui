@@ -104,12 +104,21 @@ textarea, and remains non-permanent while it is waiting for an agent handling
 attempt. After the standalone row is appended and `_webui_steer_activated`
 emits `phase='drain'`, that steer is promoted into the live transcript with its
 inline box and response boundary; settlement leaves the durable displayed row.
-An unhandled steer returns through `pending_steer_leftover` to the composer at
-terminal settlement. Short-lived in-flight race deletion markers expire after
+At a WebUI final text response, a permitted follow-up call drains one ticketless
+steer after the current answer, appends and activates its row, and continues the
+loop; repeat until no ticketless steers remain. An unhandled steer returns through
+`pending_steer_leftover` to the composer at terminal settlement. Short-lived in-flight race deletion markers expire after
 30 seconds, while database-backed/server-confirmed deletion markers remain
 authoritative for the page lifecycle. Regressions are in
 `tests/test_steer_tombstone_ttl.py`, `tests/test_steer_transient_order.py`, and
 `tests/test_steer_terminal_settlement.py`.
+
+Durable `state.db` order, not wall-clock timestamp order, defines a steer's
+response boundary during reconciliation. If a sidecar response and steer row have
+sub-second timestamp skew, `_repair_steer_durable_order` moves an unambiguous
+steer (or one shared-steer duplicate group) before its immediate next durable
+non-tool row. Ambiguous duplicates and tool-call/result blocks are left unchanged.
+Regression: `tests/test_steer_order_merge.py`.
 
 ### Steer-created live segments
 
