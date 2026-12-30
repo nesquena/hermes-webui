@@ -156,7 +156,7 @@ def _rebuild_recovery_session_index(session_dir: Path) -> None:
     ``Session`` cache entries whose backing JSON files are absent from this
     directory; those would immediately audit as ``index_missing_file`` rows.
     """
-    from api.models import _load_session_from_path
+    from api.models import _load_session_from_path, external_session_index_write_scope
 
     entry_map: dict[str, dict] = {}
     for path in sorted(session_dir.glob('*.json')):
@@ -185,7 +185,8 @@ def _rebuild_recovery_session_index(session_dir: Path) -> None:
             fh.write(json.dumps(entries, ensure_ascii=False, indent=2))
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, index_path)
+        with external_session_index_write_scope():
+            os.replace(tmp, index_path)
     except Exception:
         try:
             tmp.unlink(missing_ok=True)

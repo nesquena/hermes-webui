@@ -322,3 +322,37 @@ def test_external_index_write_with_unreadable_post_stamp_refuses_certification()
         )
     finally:
         routes._session_list_cache_source_stamp_snapshot = original
+
+
+def test_recovery_index_rebuild_uses_external_write_scope(tmp_path, monkeypatch):
+    import api.session_recovery as session_recovery
+
+    _store(tmp_path, monkeypatch, show_cli=False)
+    ws_old = str(tmp_path / "ws_rec_old")
+    (tmp_path / "ws_rec_old").mkdir()
+    _save_session(tmp_path, "sess_9704_recovery", "Initial Title", ws_old, ts=1000.0)
+    routes._clear_session_list_cache()
+
+    session_dir = models.SESSION_DIR
+    sidecar_path = session_dir / "sess_9704_recovery.json"
+    data = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    data["title"] = "Recovered Title"
+    sidecar_path.write_text(json.dumps(data), encoding="utf-8")
+
+    real_replace = session_recovery.os.replace
+    seen_active = {"value": None}
+    pre_ver, _ = models.external_session_index_write_state()
+
+    def spy_replace(src, dst):
+        if str(dst).endswith("_index.json"):
+            seen_active["value"] = models.external_session_index_write_state()[1]
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(session_recovery.os, "replace", spy_replace)
+    session_recovery._rebuild_recovery_session_index(session_dir)
+    post_ver, post_active = models.external_session_index_write_state()
+
+    assert seen_active["value"] == 1
+    assert post_active == 0
+    assert post_ver == pre_ver + 2
+
