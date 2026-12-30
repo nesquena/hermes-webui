@@ -9582,10 +9582,32 @@ _SIDEBAR_RECONCILE_PROVED_MAX = _SIDEBAR_RECONCILE_DEFERRED_MAX
 # arriving work.
 _SIDEBAR_RECONCILE_REVALIDATE_MAX = 32
 _SIDEBAR_RECONCILE_REVALIDATE_ABSENT = object()
-_SIDEBAR_RECONCILE_REVALIDATE_TICK = 0
+_SIDEBAR_RECONCILE_REVALIDATE_TICKS: "collections.OrderedDict[str, int]" = (
+    collections.OrderedDict()
+)
 _SIDEBAR_RECONCILE_REVALIDATE_WINDOWS: "collections.OrderedDict[str, tuple[int, int]]" = (
     collections.OrderedDict()
 )
+
+
+def _current_sidebar_reconcile_revalidate_tick(store_scope: str) -> int:
+    """Return the current revalidation tick for *store_scope* (caller holds ``_SIDEBAR_RECONCILE_PROVED_LOCK``)."""
+    if not store_scope:
+        return 0
+    tick = _SIDEBAR_RECONCILE_REVALIDATE_TICKS.get(store_scope, 0)
+    if store_scope in _SIDEBAR_RECONCILE_REVALIDATE_TICKS:
+        _SIDEBAR_RECONCILE_REVALIDATE_TICKS.move_to_end(store_scope)
+    return tick
+
+
+def _bump_sidebar_reconcile_revalidate_tick(store_scope: str) -> int:
+    """Advance and return the revalidation tick for *store_scope* (caller holds ``_SIDEBAR_RECONCILE_PROVED_LOCK``)."""
+    tick = _SIDEBAR_RECONCILE_REVALIDATE_TICKS.get(store_scope, 0) + 1
+    _SIDEBAR_RECONCILE_REVALIDATE_TICKS[store_scope] = tick
+    _SIDEBAR_RECONCILE_REVALIDATE_TICKS.move_to_end(store_scope)
+    while len(_SIDEBAR_RECONCILE_REVALIDATE_TICKS) > _SIDEBAR_RECONCILE_PROVED_MAX:
+        _SIDEBAR_RECONCILE_REVALIDATE_TICKS.popitem(last=False)
+    return tick
 
 
 def _sidebar_reconcile_store_scope() -> str:
@@ -9885,7 +9907,6 @@ def _revalidated_capped_sidebar_proofs(
     stamp, so every proof gets a turn within a bounded number of builds
     whatever else keeps arriving.
     """
-    global _SIDEBAR_RECONCILE_REVALIDATE_TICK
     if not store_scope:
         return {}
     with _SIDEBAR_RECONCILE_PROVED_LOCK:
@@ -9906,8 +9927,7 @@ def _revalidated_capped_sidebar_proofs(
         if not candidates:
             _SIDEBAR_RECONCILE_REVALIDATE_WINDOWS.pop(store_scope, None)
             return {}
-        _SIDEBAR_RECONCILE_REVALIDATE_TICK += 1
-        tick = _SIDEBAR_RECONCILE_REVALIDATE_TICK
+        tick = _bump_sidebar_reconcile_revalidate_tick(store_scope)
         window = -(-len(candidates) // _SIDEBAR_RECONCILE_REVALIDATE_MAX) + 1
         _SIDEBAR_RECONCILE_REVALIDATE_WINDOWS[store_scope] = (tick, window)
         _SIDEBAR_RECONCILE_REVALIDATE_WINDOWS.move_to_end(store_scope)
@@ -10068,7 +10088,7 @@ def _record_proved_sidebar_reconcile(
         ).get(session_id)
     key = (store_scope, session_id)
     with _SIDEBAR_RECONCILE_PROVED_LOCK:
-        tick = _SIDEBAR_RECONCILE_REVALIDATE_TICK
+        tick = _current_sidebar_reconcile_revalidate_tick(store_scope)
         _SIDEBAR_RECONCILE_PROVED[key] = (
             revision,
             visible_total,
