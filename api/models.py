@@ -9583,6 +9583,9 @@ _SIDEBAR_RECONCILE_PROVED_MAX = _SIDEBAR_RECONCILE_DEFERRED_MAX
 _SIDEBAR_RECONCILE_REVALIDATE_MAX = 32
 _SIDEBAR_RECONCILE_REVALIDATE_ABSENT = object()
 _SIDEBAR_RECONCILE_REVALIDATE_TICK = 0
+_SIDEBAR_RECONCILE_REVALIDATE_WINDOWS: "collections.OrderedDict[str, tuple[int, int]]" = (
+    collections.OrderedDict()
+)
 
 
 def _sidebar_reconcile_store_scope() -> str:
@@ -9901,21 +9904,39 @@ def _revalidated_capped_sidebar_proofs(
                 continue
             candidates.append((int(proved[2]) if len(proved) > 2 else 0, str(sid)))
         if not candidates:
+            _SIDEBAR_RECONCILE_REVALIDATE_WINDOWS.pop(store_scope, None)
             return {}
         _SIDEBAR_RECONCILE_REVALIDATE_TICK += 1
         tick = _SIDEBAR_RECONCILE_REVALIDATE_TICK
+        window = -(-len(candidates) // _SIDEBAR_RECONCILE_REVALIDATE_MAX) + 1
+        _SIDEBAR_RECONCILE_REVALIDATE_WINDOWS[store_scope] = (tick, window)
+        _SIDEBAR_RECONCILE_REVALIDATE_WINDOWS.move_to_end(store_scope)
+        while len(_SIDEBAR_RECONCILE_REVALIDATE_WINDOWS) > _SIDEBAR_RECONCILE_PROVED_MAX:
+            _SIDEBAR_RECONCILE_REVALIDATE_WINDOWS.popitem(last=False)
     candidates.sort()
     selected = [sid for _stamp, sid in candidates[:_SIDEBAR_RECONCILE_REVALIDATE_MAX]]
     observed = _state_db_active_message_counts(store_scope, selected)
     with _SIDEBAR_RECONCILE_PROVED_LOCK:
         for sid in selected:
             proved = _SIDEBAR_RECONCILE_PROVED.get((store_scope, sid))
-            if proved is not None:
-                _SIDEBAR_RECONCILE_PROVED[(store_scope, sid)] = (
-                    proved[0],
-                    proved[1],
-                    tick,
-                ) + tuple(proved[3:])
+            if proved is None:
+                continue
+            obs_count = observed.get(sid)
+            is_decisive = isinstance(obs_count, int) and not isinstance(obs_count, bool)
+            recorded_active = proved[3] if len(proved) > 3 else None
+            prev_decisive = (
+                proved[4]
+                if len(proved) > 4
+                else (proved[2] if len(proved) > 2 else 0)
+            )
+            decisive_tick = tick if is_decisive else prev_decisive
+            _SIDEBAR_RECONCILE_PROVED[(store_scope, sid)] = (
+                proved[0],
+                proved[1],
+                tick,
+                recorded_active,
+                decisive_tick,
+            ) + tuple(proved[5:])
     return observed
 
 
@@ -9961,7 +9982,26 @@ def _proved_sidebar_reconcile_floor(
             if status != "growth":
                 return None
             observed = revalidated_active_count
-            if observed is _SIDEBAR_RECONCILE_REVALIDATE_ABSENT or observed is None:
+            if observed is _SIDEBAR_RECONCILE_REVALIDATE_ABSENT:
+                published = _SIDEBAR_RECONCILE_REVALIDATE_WINDOWS.get(store_scope)
+                if published is None:
+                    return None
+                published_tick, published_window = published
+                if len(entry) > 4:
+                    decisive_tick = entry[4]
+                elif len(entry) > 2:
+                    decisive_tick = entry[2]
+                else:
+                    return None
+                try:
+                    age = int(published_tick) - int(decisive_tick)
+                    window = int(published_window)
+                except (TypeError, ValueError):
+                    return None
+                if age < 0 or age > window:
+                    return None
+                return proved_total
+            if observed is None:
                 return None
             try:
                 observed_active = int(observed)
@@ -10028,11 +10068,13 @@ def _record_proved_sidebar_reconcile(
         ).get(session_id)
     key = (store_scope, session_id)
     with _SIDEBAR_RECONCILE_PROVED_LOCK:
+        tick = _SIDEBAR_RECONCILE_REVALIDATE_TICK
         _SIDEBAR_RECONCILE_PROVED[key] = (
             revision,
             visible_total,
-            _SIDEBAR_RECONCILE_REVALIDATE_TICK,
+            tick,
             recorded_active,
+            tick,
         )
         _SIDEBAR_RECONCILE_PROVED.move_to_end(key)
         while len(_SIDEBAR_RECONCILE_PROVED) > _SIDEBAR_RECONCILE_PROVED_MAX:
