@@ -268,14 +268,17 @@ implements the requirements above for session switch, refresh, and reconnect:
 - **Replacement policy for completed assistant rows.** When the current
   turn's user row is already in the loaded transcript and a completed
   assistant row for that same turn follows it (a lost `done` event), the
-  settled row is replaced — never dropped-then-maybe-empty. Its text is
-  first preserved into the live row (backfilled when the live row is empty
-  or a prefix of the settled text; a divergent live partial is flagged
-  `_supersededBySettled` and filtered out of the merge so the authoritative
-  answer is never shown twice), and only then is the settled row dropped
-  before the inflight merge. When the persisted tail does NOT belong to the
-  current turn (deferred save), settled rows are never touched and the live
-  turn is appended as-is.
+  live row is reconciled before the inflight merge. An empty or prefix live
+  row is backfilled with the settled text; matching/compact-equal text is
+  aligned to the settled copy; and a live strict extension is kept as
+  progress. In those prepared cases the settled row is dropped only after
+  the live row can preserve or extend it. A genuinely divergent live partial
+  takes a different path: its content is reconciled to the settled text and
+  the row is flagged `_supersededBySettled`, `_prepareRunningLiveTail`
+  returns `false`, the settled row stays in the loaded transcript, and the
+  merge filters the flagged partial instead of showing both. When the
+  persisted tail does NOT belong to the current turn (deferred save),
+  settled rows are never touched and the live turn is appended as-is.
 
 - **Timestamp authority: client `_ts` vs server `pending_started_at`.** The
   client's optimistic `_ts` is provisional; the server's `pending_started_at`
