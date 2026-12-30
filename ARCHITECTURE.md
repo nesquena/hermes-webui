@@ -2177,8 +2177,9 @@ incremental writes leave the marker unchanged.
 On refresh the sidecar determines `profile`, including an explicit null for
 the root profile. Legacy facts include the owner. When the prefix omits
 `profile` and those facts are unavailable, a read-only owner lookup handles
-fields after `messages`. The bounded listing cache keys owners by file
-signature so edits invalidate the result.
+fields after `messages`. If that lookup fails, the current listing omits
+the row and leaves the index intact for a later retry. The bounded listing
+cache keys owners by file signature so edits invalidate the result.
 
 #### New Workspace Infrastructure
 

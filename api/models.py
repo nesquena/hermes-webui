@@ -8623,7 +8623,7 @@ def _refresh_index_rows_from_sidecar_metadata(
             try:
                 sidecar.profile = _listing_profile(sid)
             except (KeyError, ValueError, OSError):
-                out.append(session)
+                # Omit this row for this poll. The cached owner may be stale.
                 continue
         compact = sidecar.compact(include_runtime=True)
         refreshed = dict(session)

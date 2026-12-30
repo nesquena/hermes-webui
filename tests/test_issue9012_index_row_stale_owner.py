@@ -244,6 +244,32 @@ def test_pending_row_keeps_late_profile_on_legacy_cache_hit(tmp_path, monkeypatc
     assert changed["profile"] == "default"
 
 
+def test_refresh_hides_unverified_owner_until_sidecar_recovers(tmp_path, monkeypatch):
+    index = tmp_path / "_index.json"
+    monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", index)
+    monkeypatch.setattr(models, "SESSIONS", {})
+
+    row = dict(session_id="late-owner", title="Pending", created_at=1.0, updated_at=2.0,
+               message_count=1, last_message_at=2.0)
+    cached = dict(row, profile="work", has_pending_user_message=True)
+    index.write_bytes(json.dumps([cached]).encode())
+    path = tmp_path / "late-owner.json"
+    # An external writer can put the owner after the metadata-only prefix.
+    sidecar = dict(row, messages=[{"role": "user", "content": "hi", "timestamp": 2.0}], profile=42)
+    invalid = json.dumps(sidecar).encode()
+    path.write_bytes(invalid)
+
+    assert models.all_sessions(include_lineage_metadata=False) == []
+    assert path.read_bytes() == invalid
+    assert json.loads(index.read_bytes()) == [cached]
+
+    sidecar["profile"] = "personal"
+    path.write_bytes(json.dumps(sidecar).encode())
+    [restored] = models.all_sessions(include_lineage_metadata=False)
+    assert restored["profile"] == "personal"
+
+
 def _track_transcript_parses(monkeypatch):
     reads = []
     loads = json.loads
