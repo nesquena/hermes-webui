@@ -825,3 +825,227 @@ assert.strictEqual(result.assistants, 2);
     assert payload["rows"] == expected, payload["rows"]
     assert payload["assistants"] == 2, payload["rows"]
     assert payload["prepared"] is True, payload
+
+
+# =====================================================================
+# 2026-12-25 maintainer review — the composed assistant-only recovery case.
+#
+# The review asked for: an assistant-only recovery whose loaded transcript
+# carries the CURRENT user only as the server's `_active_turn_user` marker
+# (no `timestamp` / `_ts` at all) plus a saved assistant, driven through the
+# literal loadSession order — prepare -> conditional drop -> merge — in BOTH
+# the single- and the multi-segment form, asserting ONE prompt and each
+# reconciled segment exactly once in the correct order. The two earlier cases
+# pinned the pieces (the exact-witness helper directly, and a provisional
+# user inside the recovery tail); this one composes them through the real
+# chain the review named. Controls: a distinct turn, a previous answer with
+# the same text, and a repeated recovery over the same inflight rows.
+# =====================================================================
+
+# The base transcript shape the review describes: the current prompt exists
+# ONLY as the server's marker (no timestamp, so no timestamp precision rule
+# can pair it), followed by an assistant row the server already saved.
+_MARKED_NO_TS_BASE = (
+    "[{ role:'user', content:'go', _active_turn_user:true },"
+    " { role:'assistant', content:'Preparing export' }]"
+)
+
+
+def _prompt_count(rows: list, text: str = "user:go") -> int:
+    return sum(1 for row in rows if row == text)
+
+
+def test_marked_no_timestamp_user_single_segment_composed_recovery():
+    """Assistant-only, single-segment: prepare -> conditional drop -> merge must
+    keep exactly one prompt and replace the saved prefix with the live answer."""
+    body = """
+const result = _driveCase(
+  'r14_marked_no_ts_single',
+  { session_id: 'sid-r14a', active_stream_id: 's1',
+    pending_started_at: 200, pending_user_message: 'go', messages: [] },
+  __BASE__,
+  [ { role:'assistant', content:'Preparing export\\n\\nExport is ready', _live:true } ]
+);
+console.log(JSON.stringify(result));
+assert.strictEqual(result.prepared, true,
+  'the marked no-timestamp user must own the saved assistant row');
+assert.deepStrictEqual(result.rows, __EXPECTED__);
+assert.strictEqual(result.assistants, 1);
+"""
+    expected = ["user:go", "assistant:Preparing export\n\nExport is ready"]
+    payload = _run_payload(
+        body.replace("__BASE__", _MARKED_NO_TS_BASE)
+            .replace("__EXPECTED__", json.dumps(expected))
+    )
+    assert payload["rows"] == expected, payload["rows"]
+    assert payload["assistants"] == 1, payload["rows"]
+    assert payload["prepared"] is True, payload
+    assert _prompt_count(payload["rows"]) == 1, payload["rows"]
+
+
+def test_marked_no_timestamp_user_multisegment_composed_recovery():
+    """Assistant-only, multi-segment: the single saved assistant is a prefix of
+    the first live segment, and a second live segment adds the tail. The chain
+    must keep ONE prompt and each segment exactly once, in order."""
+    body = """
+const result = _driveCase(
+  'r14_marked_no_ts_multi',
+  { session_id: 'sid-r14b', active_stream_id: 's1',
+    pending_started_at: 200, pending_user_message: 'go', messages: [] },
+  __BASE__,
+  [
+    { role:'assistant', content:'Preparing export\\n\\nExport is ready',
+      _live:true, _liveSegmentSeq:1 },
+    { role:'assistant', content:'Tail note', _live:true, _liveSegmentSeq:2 },
+  ]
+);
+console.log(JSON.stringify(result));
+assert.strictEqual(result.prepared, true,
+  'the multi-segment branch must reach its ownership gate with the marked row');
+assert.deepStrictEqual(result.rows, __EXPECTED__);
+assert.strictEqual(result.assistants, 2);
+"""
+    expected = [
+        "user:go",
+        "assistant:Preparing export\n\nExport is ready",
+        "assistant:Tail note",
+    ]
+    payload = _run_payload(
+        body.replace("__BASE__", _MARKED_NO_TS_BASE)
+            .replace("__EXPECTED__", json.dumps(expected))
+    )
+    assert payload["rows"] == expected, payload["rows"]
+    assert payload["assistants"] == 2, payload["rows"]
+    assert payload["prepared"] is True, payload
+    assert _prompt_count(payload["rows"]) == 1, payload["rows"]
+
+
+def test_marked_no_timestamp_user_multisegment_keeps_each_segment_once():
+    """The same composed shape with BOTH saved segments equal to the live text:
+    no segment may render twice, and the saved-only segment stays in place."""
+    body = """
+const result = _driveCase(
+  'r14_marked_no_ts_multi_equal',
+  { session_id: 'sid-r14c', active_stream_id: 's1',
+    pending_started_at: 200, pending_user_message: 'go', messages: [] },
+  [ { role:'user', content:'go', _active_turn_user:true },
+    { role:'assistant', content:'seg one' },
+    { role:'assistant', content:'seg two' } ],
+  [
+    { role:'assistant', content:'seg one', _live:true, _liveSegmentSeq:1 },
+    { role:'assistant', content:'seg two', _live:true, _liveSegmentSeq:2 },
+  ]
+);
+console.log(JSON.stringify(result));
+assert.deepStrictEqual(result.rows, __EXPECTED__);
+"""
+    expected = ["user:go", "assistant:seg one", "assistant:seg two"]
+    payload = _run_payload(body.replace("__EXPECTED__", json.dumps(expected)))
+    assert payload["rows"] == expected, payload["rows"]
+    assert payload["assistants"] == 2, payload["rows"]
+    assert _prompt_count(payload["rows"]) == 1, payload["rows"]
+
+
+def test_marked_no_timestamp_user_distinct_turn_control():
+    """Control: the marked row's TEXT differs from the pending prompt, so the
+    turn is not provably the pending one — the saved answer and the live row
+    must both survive instead of the recovery suppressing anything."""
+    body = """
+const result = _driveCase(
+  'r14_marked_distinct_turn',
+  { session_id: 'sid-r14d', active_stream_id: 's1',
+    pending_started_at: 200, pending_user_message: 'go', messages: [] },
+  [ { role:'user', content:'export', _active_turn_user:true },
+    { role:'assistant', content:'Preparing export' } ],
+  [ { role:'assistant', content:'Preparing export\\n\\nExport is ready', _live:true } ]
+);
+console.log(JSON.stringify(result));
+assert.deepStrictEqual(result.rows, __EXPECTED__);
+"""
+    expected = [
+        "user:export",
+        "assistant:Preparing export",
+        "user:go",
+        "assistant:Preparing export\n\nExport is ready",
+    ]
+    payload = _run_payload(body.replace("__EXPECTED__", json.dumps(expected)))
+    assert payload["rows"] == expected, payload["rows"]
+    # Each prompt appears exactly once: the earlier marked turn keeps its own
+    # prompt and the pending prompt is materialized once.
+    assert _prompt_count(payload["rows"], "user:export") == 1, payload["rows"]
+    assert _prompt_count(payload["rows"], "user:go") == 1, payload["rows"]
+
+
+def test_marked_no_timestamp_user_previous_answer_control():
+    """Control: an earlier settled turn repeating the same words keeps its own
+    prompt and answer; the current turn keeps its reconciled segments."""
+    body = """
+const result = _driveCase(
+  'r14_marked_previous_answer',
+  { session_id: 'sid-r14e', active_stream_id: 's1',
+    pending_started_at: 200, pending_user_message: 'go', messages: [] },
+  [ { role:'user', content:'go', timestamp:50 },
+    { role:'assistant', content:'ok', timestamp:51 },
+    { role:'user', content:'go', _active_turn_user:true },
+    { role:'assistant', content:'Preparing export' } ],
+  [
+    { role:'assistant', content:'Preparing export\\n\\nExport is ready',
+      _live:true, _liveSegmentSeq:1 },
+    { role:'assistant', content:'Tail note', _live:true, _liveSegmentSeq:2 },
+  ]
+);
+console.log(JSON.stringify(result));
+assert.deepStrictEqual(result.rows, __EXPECTED__);
+"""
+    expected = [
+        "user:go",
+        "assistant:ok",
+        "user:go",
+        "assistant:Preparing export\n\nExport is ready",
+        "assistant:Tail note",
+    ]
+    payload = _run_payload(body.replace("__EXPECTED__", json.dumps(expected)))
+    assert payload["rows"] == expected, payload["rows"]
+    assert _prompt_count(payload["rows"]) == 2, payload["rows"]
+
+
+def test_marked_no_timestamp_user_repeated_recovery_control():
+    """Control: running the same recovery chain twice over the SAME inflight
+    rows must be idempotent — a second pass may not drop the answer or add a
+    copy of any segment."""
+    body = """
+const BASE = __BASE__;
+const INFLIGHT_ROWS = [
+  { role:'assistant', content:'Preparing export\\n\\nExport is ready',
+    _live:true, _liveSegmentSeq:1 },
+  { role:'assistant', content:'Tail note', _live:true, _liveSegmentSeq:2 },
+];
+function drivePass() {
+  const session = { session_id: 'sid-r14f', active_stream_id: 's1',
+    pending_started_at: 200, pending_user_message: 'go', messages: [] };
+  INFLIGHT[session.session_id] = { streamId: session.active_stream_id };
+  let messages = BASE.map(m => ({ ...m }));
+  const prepared = _prepareRunningLiveTail(messages, INFLIGHT_ROWS, session);
+  if (prepared) messages = _dropCurrentTurnAssistantMessages(messages);
+  messages = _mergeInflightTailMessages(messages, INFLIGHT_ROWS);
+  return { prepared: prepared,
+    rows: messages.map(m => String(m.role) + ':' + String(m.content)) };
+}
+const first = drivePass();
+const second = drivePass();
+console.log(JSON.stringify({ first, second }));
+assert.deepStrictEqual(second.rows, first.rows);
+assert.deepStrictEqual(first.rows, __EXPECTED__);
+"""
+    expected = [
+        "user:go",
+        "assistant:Preparing export\n\nExport is ready",
+        "assistant:Tail note",
+    ]
+    payload = _run_payload(
+        body.replace("__BASE__", _MARKED_NO_TS_BASE)
+            .replace("__EXPECTED__", json.dumps(expected))
+    )
+    assert payload["first"]["rows"] == expected, payload["first"]
+    assert payload["second"]["rows"] == expected, payload["second"]
+    assert _prompt_count(payload["second"]["rows"]) == 1, payload["second"]
