@@ -288,8 +288,10 @@ implements the requirements above for session switch, refresh, and reconnect:
   epsilon (`_PENDING_ACTIVE_TURN_TS_EPSILON`, 1e-6) that absorbs state.db
   sub-µs round-trip drift but never a whole-second (or sub-second) difference
   — a rapid repeated prompt is a genuinely different turn. A recovery row
-  still carrying a stale client stamp is re-stamped with the server stamp
-  (`_adoptServerStartStampForRecoveryUser`) so the same turn precision-matches.
+  still carrying a stale client display stamp is not rewritten for display:
+  `_adoptServerStartStampForRecoveryUser` records the server start separately
+  as `_server_start_ts`, and the duplicate comparison prefers that identity so
+  the same turn precision-matches while `_ts` keeps the client clock.
 
 - **Two anti-duplicate layers.** The pending resolver first tries a strict
   tail lookup (`_pendingCurrentTailUserMessage`), which stops at a completed
