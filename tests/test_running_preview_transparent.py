@@ -1,14 +1,13 @@
 """Behavioral regression for transparent live tool-preview redraws.
 
-Run against the isolated loopback WebUI on 127.0.0.1:8786. The probe uses
+Run against the isolated test server configured by tests.conftest. The probe uses
 synthetic sessions and the real anchor-scene renderer.
 """
-import os
 import time
 
-from playwright.sync_api import sync_playwright
+import pytest
 
-BASE = os.environ.get("WEBUI_TEST_URL", "http://127.0.0.1:8786/")
+from tests._pytest_port import BASE
 
 PROBE = r'''(async(mutateFallback)=>{
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -63,26 +62,32 @@ PROBE = r'''(async(mutateFallback)=>{
 
 
 def run_probe(mutate_fallback):
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+    pw = pytest.importorskip("playwright.sync_api")
+    with pw.sync_playwright() as playwright:
+        try:
+            browser = playwright.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+        except Exception as exc:
+            pytest.skip(f"chromium unavailable: {exc}")
         context = browser.new_context(viewport={"width": 780, "height": 380})
-        page = context.new_page()
-        errors = []
-        page.on("pageerror", lambda e: errors.append(str(e)))
-        page.goto(BASE, wait_until="load")
-        end = time.monotonic() + 30
-        while not page.evaluate("typeof loadSession==='function' && S._bootReady===true"):
-            if time.monotonic() >= end:
-                raise RuntimeError(errors)
-            page.wait_for_timeout(50)
-        result = page.evaluate(PROBE, mutate_fallback)
-        result["pageErrors"] = errors
-        context.close()
-        browser.close()
-        return result
+        try:
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.goto(BASE, wait_until="load")
+            end = time.monotonic() + 30
+            while not page.evaluate("typeof loadSession==='function' && S._bootReady===true"):
+                if time.monotonic() >= end:
+                    raise RuntimeError(errors)
+                page.wait_for_timeout(50)
+            result = page.evaluate(PROBE, mutate_fallback)
+            result["pageErrors"] = errors
+            return result
+        finally:
+            context.close()
+            browser.close()
 
 
-def test_transparent_running_preview_updates_preserve_card_and_header():
+def test_transparent_running_preview_updates_preserve_card_and_header(test_server):
     normal = run_probe(False)
     assert not normal.get("missingRow"), normal
     for update in normal["updates"]:
