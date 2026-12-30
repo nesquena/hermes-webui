@@ -11545,6 +11545,10 @@ function appendScrollContent(target, node, opts){
     if(!rowRect||!viewRect||!(viewRect.bottom>viewRect.top))return;
     const visible=Math.min(rowRect.bottom,viewRect.bottom)-Math.max(rowRect.top,viewRect.top);
     if(!(visible>0))return;
+    // A row taller than the viewport cannot be made fully visible. Aligning its
+    // far edge would scroll past its start and discard the reader's position,
+    // so leave tall rows untouched rather than attempting an impossible reveal.
+    if(rowRect.bottom-rowRect.top>viewRect.bottom-viewRect.top)return;
     let targetTop=null;
     if(rowRect.top>=viewRect.top&&rowRect.bottom>viewRect.bottom){
       targetTop=messages.scrollTop+(rowRect.bottom-viewRect.bottom);
