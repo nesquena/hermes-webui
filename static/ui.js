@@ -9031,6 +9031,9 @@ let _messageExplicitDetach=false;
 // A monotonic ownership token lets delayed restores distinguish reader input
 // that happened after a snapshot from input that merely happened recently.
 let _messageScrollInputGeneration=0;
+// Deliberate content-edge corrections also need snapshot ownership, but must not
+// be treated as reader input or change the reader's pin state.
+let _messageScrollContentGeneration=0;
 // Capture the tail geometry at the reader input itself, before the browser
 // applies that wheel/touch/key/drag. A later scroll callback may observe a
 // taller streaming transcript, so event-to-event scrollHeight is not authority
@@ -11512,6 +11515,11 @@ function appendScrollContent(target, node, opts){
   const messages=document.getElementById('messages');
   if(!messages)return null;
   if(typeof messages.contains==='function'&&!messages.contains(target))return null;
+  const recentIntent=()=>(typeof _recentNonMessageScrollIntent==='function'&&_recentNonMessageScrollIntent())||
+    (typeof _recentMessageScrollIntent==='function'&&_recentMessageScrollIntent())||
+    (typeof _recentMessageTouchScrollIntent==='function'&&_recentMessageTouchScrollIntent())||
+    (typeof _recentMessageWheelIntent==='function'&&_recentMessageWheelIntent())||
+    (typeof _recentMessageKeyScrollIntent==='function'&&_recentMessageKeyScrollIntent());
   const canFollow=()=>{
     const el=document.getElementById('messages');
     if(!el||opts.follow===false) return null;
@@ -11520,12 +11528,38 @@ function appendScrollContent(target, node, opts){
     if(typeof window!=='undefined'&&window._autoScrollFollow===false) return null;
     if(typeof _scrollPinned==='undefined'||!_scrollPinned) return null;
     if(typeof _messageUserUnpinned!=='undefined'&&_messageUserUnpinned) return null;
-    const recentIntent=(typeof _recentNonMessageScrollIntent==='function'&&_recentNonMessageScrollIntent())||
-      (typeof _recentMessageScrollIntent==='function'&&_recentMessageScrollIntent())||
-      (typeof _recentMessageTouchScrollIntent==='function'&&_recentMessageTouchScrollIntent())||
-      (typeof _recentMessageWheelIntent==='function'&&_recentMessageWheelIntent())||
-      (typeof _recentMessageKeyScrollIntent==='function'&&_recentMessageKeyScrollIntent());
-    return recentIntent?null:el;
+    return recentIntent()?null:el;
+  };
+  const reveal=()=>{
+    // A steer can land while a reader is intentionally away from the tail. If
+    // the new row is only straddling an edge, make the smallest correction that
+    // makes it fully visible; never yank a reader from far away to the tail.
+    if(!opts.reveal||typeof node.getBoundingClientRect!=='function'||
+       typeof messages.getBoundingClientRect!=='function')return;
+    if(typeof window!=='undefined'&&window._autoScrollFollow===false)return;
+    if(recentIntent()|| !_scrollContentOwnerIsCurrent(opts.owner))return;
+    const currentMessages=document.getElementById('messages');
+    if(!currentMessages||currentMessages!==messages)return;
+    const rowRect=node.getBoundingClientRect();
+    const viewRect=messages.getBoundingClientRect();
+    if(!rowRect||!viewRect||!(viewRect.bottom>viewRect.top))return;
+    const visible=Math.min(rowRect.bottom,viewRect.bottom)-Math.max(rowRect.top,viewRect.top);
+    if(!(visible>0))return;
+    let targetTop=null;
+    if(rowRect.top>=viewRect.top&&rowRect.bottom>viewRect.bottom){
+      targetTop=messages.scrollTop+(rowRect.bottom-viewRect.bottom);
+    }else if(rowRect.bottom<=viewRect.bottom&&rowRect.top<viewRect.top){
+      targetTop=messages.scrollTop-(viewRect.top-rowRect.top);
+    }
+    if(targetTop===null||!Number.isFinite(targetTop))return;
+    // Unpinned readers cannot use the normal tail chase. This is deliberately a
+    // one-step, fixed-target correction with pin:false, so reader intent stays
+    // untouched and no deferred tail movement is scheduled.
+    const previousTop=messages.scrollTop;
+    _moveMessages(targetTop,{asBottom:false,chase:false,instant:true,pin:false,owner:opts.owner});
+    if(messages.scrollTop!==previousTop&&typeof _messageScrollContentGeneration==='number'){
+      _messageScrollContentGeneration++;
+    }
   };
   target.appendChild(node);
   // Re-read state after the append; never reuse a pre-append snapshot.
@@ -11533,6 +11567,8 @@ function appendScrollContent(target, node, opts){
   if(el){
     const instant=!!opts.instant;
     _moveMessages(el.scrollHeight-el.clientHeight,{asBottom:true,chase:!instant,instant,pin:false,owner:opts.owner});
+  }else{
+    reveal();
   }
   return node;
 }
@@ -23256,6 +23292,7 @@ function _captureMessageScrollSnapshot(){
     bottom,
     scrollHeight:el.scrollHeight,
     inputGeneration:typeof _messageScrollInputGeneration==='number' ? _messageScrollInputGeneration : 0,
+    contentGeneration:typeof _messageScrollContentGeneration==='number' ? _messageScrollContentGeneration : 0,
     // A reader who explicitly scrolled away (_messageUserUnpinned) or was unpinned
     // (_scrollPinned===false) is NOT a tail-follower, even when still within 250px of
     // the bottom mid-stream. Classifying them as pinned:true made every live-turn
@@ -23272,6 +23309,12 @@ function _messageScrollSnapshotInputChanged(snapshot){
   if(!snapshot) return false;
   const captured=Number(snapshot.inputGeneration);
   const current=typeof _messageScrollInputGeneration==='number' ? _messageScrollInputGeneration : captured;
+  return Number.isFinite(captured)&&Number.isFinite(current)&&current!==captured;
+}
+function _messageScrollContentGenerationChanged(snapshot){
+  if(!snapshot) return false;
+  const captured=Number(snapshot.contentGeneration);
+  const current=typeof _messageScrollContentGeneration==='number' ? _messageScrollContentGeneration : captured;
   return Number.isFinite(captured)&&Number.isFinite(current)&&current!==captured;
 }
 function _abandonMessageScrollSnapshot(){
@@ -23705,6 +23748,10 @@ function _desktopAnchorRealignDelta(container, anchor){
 function _restoreMessageScrollSnapshotSameFrame(snapshot){
   const el=$('messages');
   if(!el||!snapshot) return;
+  // A deliberate edge reveal is newer than this snapshot. Keep the live viewport
+  // and reader state instead of replaying the old anchor or absolute position.
+  if(typeof _messageScrollContentGenerationChanged==='function'&&
+     _messageScrollContentGenerationChanged(snapshot))return;
   // Same-frame live DOM updates (tool/worklog/activity rows) are the hot path for
   // streaming. Pinned followers must stay tail-relative here too; restoring the
   // semantic viewport anchor is only safe for explicitly unpinned readers.

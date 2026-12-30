@@ -6913,6 +6913,8 @@ function _scheduleRender(parsed){
 
 function _snapToTailIfPinned(snapshot){
   try{
+    if(typeof _messageScrollContentGenerationChanged==='function'&&
+       _messageScrollContentGenerationChanged(snapshot))return;
     // Snapshot is captured BEFORE the render — the live flags can be
     // reset by the restore itself, so the pre-render pinned state is
     // the truth. Only a manual scroll breaks the pin.
@@ -8279,7 +8281,7 @@ function _wireSSE(source){
               _box.appendChild(_badge);
               _box.appendChild(_body);
               if(typeof appendScrollContent==='function'){
-                appendScrollContent(_blocks,_box,{follow:_nearBottomNow(),owner:_scrollOwner});
+                appendScrollContent(_blocks,_box,{follow:_nearBottomNow(),reveal:true,owner:_scrollOwner});
               }
               // Issue #9520: the steer is a display boundary. Reset at the
               // current assistantText length, then eagerly create the fresh
