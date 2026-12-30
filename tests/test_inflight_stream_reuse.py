@@ -131,6 +131,7 @@ const SEND_SRC = __SEND_SRC__;
 const HELPERS = __HELPERS__;
 const START_RESPONSE = __START_RESPONSE__;
 const THROW_LOCAL_STORAGE = __THROW_LOCAL_STORAGE__;
+const SWITCH_SESSION_BEFORE_START_RESPONSE = __SWITCH_SESSION_BEFORE_START_RESPONSE__;
 const WARNS = [];
 
 const el = () => ({ value:'', style:{}, dataset:{}, classList:{add(){},remove(){},toggle(){},contains(){return false;}},
@@ -152,7 +153,13 @@ const target = {
   _sendInProgress:false, _sendInProgressSid:null,
   _drainingGoalContinuationId:'', _pendingMoaConfig:null, _pendingSelections:[], _pendingPickMatch:null,
   api: async (url) => {
-    if (url === '/api/chat/start') return JSON.parse(JSON.stringify(START_RESPONSE));
+    if (url === '/api/chat/start') {
+      ORIGINAL_SESSION_PRE_RESPONSE_STAMP = ORIGINAL_SESSION.pending_started_at;
+      if (SWITCH_SESSION_BEFORE_START_RESPONSE) {
+        target.S.session = {session_id:SWITCH_SESSION_BEFORE_START_RESPONSE, model:'other', model_provider:'p', workspace:null, profile:null, title:'Other chat'};
+      }
+      return JSON.parse(JSON.stringify(START_RESPONSE));
+    }
     return {};
   },
   uploadPendingFiles: async () => [],
@@ -176,6 +183,8 @@ for (const k of ['Array','String','Object','Number','Boolean','JSON','Math','Dat
   if (k in globalThis) target[k] = globalThis[k];
 }
 target.$ = (id) => (id === 'msg' ? target.__msg : el());
+const ORIGINAL_SESSION = target.S.session;
+let ORIGINAL_SESSION_PRE_RESPONSE_STAMP;
 target.window = target; target.globalThis = target;
 
 const ctx = new Proxy(target, {
@@ -192,13 +201,20 @@ vm.runInContext(SEND_SRC, ctx);
   const users = target.S.messages.filter(m => m && m.role === 'user')
     .map(m => ({ content: m.content, _ts: m._ts === undefined ? null : m._ts }));
   console.log('USERS=' + JSON.stringify(users));
-  console.log('SESSION_STAMP=' + JSON.stringify(target.S.session.pending_started_at));
+  console.log('SESSION_STAMP=' + JSON.stringify(target.S.session.pending_started_at ?? null));
+  console.log('ORIGINAL_SESSION_ID=' + JSON.stringify(ORIGINAL_SESSION.session_id ?? null));
+  console.log('ORIGINAL_SESSION_STAMP=' + JSON.stringify(ORIGINAL_SESSION.pending_started_at ?? null));
+  console.log('ORIGINAL_SESSION_INITIAL_STAMP=' + JSON.stringify(ORIGINAL_SESSION_PRE_RESPONSE_STAMP ?? null));
   console.log('WARNS=' + JSON.stringify(WARNS));
 })().catch(e => console.log('HARNESS_ERR ' + (e && e.stack || e)));
 """
 
 
-def _run_send_in_vm(start_response: dict, throw_local_storage: bool = False) -> dict:
+def _run_send_in_vm(
+    start_response: dict,
+    throw_local_storage: bool = False,
+    switch_session_before_start_response: str | None = None,
+) -> dict:
     """Run the real send() against a stubbed /api/chat/start response.
 
     Returns the observable user rows in S.messages, the session stamp and the
@@ -213,18 +229,32 @@ def _run_send_in_vm(start_response: dict, throw_local_storage: bool = False) -> 
         .replace("__HELPERS__", json.dumps(helpers))
         .replace("__START_RESPONSE__", json.dumps(start_response))
         .replace("__THROW_LOCAL_STORAGE__", "true" if throw_local_storage else "false")
+        .replace(
+            "__SWITCH_SESSION_BEFORE_START_RESPONSE__",
+            json.dumps(switch_session_before_start_response),
+        )
     )
     result = _run_node_stdin(script)
     assert result.returncode == 0, result.stderr or result.stdout
     fields = {}
     for line in result.stdout.splitlines():
         key, sep, value = line.partition("=")
-        if sep and key in ("USERS", "SESSION_STAMP", "WARNS"):
+        if sep and key in (
+            "USERS",
+            "SESSION_STAMP",
+            "ORIGINAL_SESSION_ID",
+            "ORIGINAL_SESSION_STAMP",
+            "ORIGINAL_SESSION_INITIAL_STAMP",
+            "WARNS",
+        ):
             fields[key] = json.loads(value)
     assert "USERS" in fields, result.stdout + result.stderr
     return {
         "users": fields["USERS"],
         "session_stamp": fields.get("SESSION_STAMP"),
+        "original_session_id": fields.get("ORIGINAL_SESSION_ID"),
+        "original_session_stamp": fields.get("ORIGINAL_SESSION_STAMP"),
+        "original_session_initial_stamp": fields.get("ORIGINAL_SESSION_INITIAL_STAMP"),
         "warns": fields.get("WARNS", []),
     }
 
@@ -2570,35 +2600,27 @@ def test_message_js_ts_sync_moved_before_throwing_post_start_ui():
 
 
 def test_post_start_ts_write_is_scoped_to_active_session():
-    """Greptile P1 (2026-09-20): the post-start S.session.pending_started_at
-    write must be guarded by S.session.session_id===activeSid, the same
-    guard the adjacent post-start updates use. A late /api/chat/start
-    response must not stamp the WRONG session after the user has switched.
+    """Real send(): a late start response must not stamp the newly viewed session.
 
-    Regression: without the guard, a late start response for the original
-    turn can overwrite the newly selected session's in-memory
-    pending_started_at while the originating session stays unstamped.
+    The stubbed /api/chat/start switches S.session from the originating
+    session to another chat immediately before resolving. The observable
+    assertion is that the newly current session has no pending_started_at;
+    the originating session remains unchanged as well. The user row owned by
+    the send() closure still adopts the server stamp.
     """
-    src = MESSAGES_JS
-    # The assignment must exist
-    assert "S.session.pending_started_at=startData.pending_started_at" in src, (
-        "S.session.pending_started_at sync assignment is missing"
+    server_stamp = 1000.25
+    result = _run_send_in_vm(
+        {"stream_id": "st-1", "session_id": "sid-1", "pending_started_at": server_stamp},
+        switch_session_before_start_response="sid-2",
     )
-    # Locate the assignment and the surrounding if(startData && ...) block
-    sync_marker = "if(startData && typeof startData.pending_started_at==='number'){"
-    assert sync_marker in src
-    sync_pos = src.find(sync_marker)
-    # Read the whole if-block (until matching close brace at column 0)
-    block_end = src.find("\n  }", sync_pos)
-    assert block_end != -1
-    block = src[sync_pos:block_end + 4]
-    # The S.session.pending_started_at line must include the activeSid guard
-    assert "S.session.session_id===activeSid" in block, (
-        "S.session.pending_started_at write lacks S.session.session_id===activeSid guard "
-        "— a late /api/chat/start response can stamp the wrong session"
+    assert result["original_session_id"] == "sid-1", result
+    assert result["original_session_stamp"] == result["original_session_initial_stamp"], result
+    assert result["session_stamp"] is None, (
+        "late /api/chat/start stamped the newly selected session: "
+        f"{result!r}"
     )
-    # The userMsg._ts line is a local variable write and does NOT need the guard
-    # (userMsg is captured by the send() closure for the originating turn).
+    assert len(result["users"]) == 1, result
+    assert result["users"][0]["_ts"] == server_stamp, result
 
 
 def test_prepare_running_live_tail_returns_false_when_live_text_diverges():
