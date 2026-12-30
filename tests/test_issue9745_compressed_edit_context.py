@@ -217,4 +217,3 @@ def test_edit_repeated_reply_with_mixed_metadata_keeps_only_first_turn():
     assert len(session.context_messages) == 2
     assert [row["content"] for row in session.context_messages] == ["prompt-1", "same reply"]
     assert session.context_messages[1]["id"] == "a1"
-
