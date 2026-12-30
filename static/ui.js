@@ -27146,7 +27146,10 @@ function _refreshToolCardRowInPlace(existing,replacement){
       if(ac.size!==bc.size||!Array.from(ac).every(name=>bc.has(name))) return false;
     }
     let ac=children(a),bc=children(b);
-    const optionalName=a===oldCard?'tool-card-detail':a===oldHeader?'tool-card-toggle':null;
+    let optionalName=null;
+    if(a===oldCard) optionalName='tool-card-detail';
+    else if(a===oldHeader) optionalName='tool-card-toggle';
+    else if(a.classList&&a.classList.contains('tool-card-detail')) optionalName='tool-card-result';
     if(optionalName){
       const hasOptional=nodes=>nodes.some(child=>child.nodeType===1&&child.classList&&child.classList.contains(optionalName));
       if(hasOptional(ac)!==hasOptional(bc)){
@@ -27232,7 +27235,8 @@ function _refreshToolCardRowInPlace(existing,replacement){
   };
   if(cardCompatible){
     if(!reconcileOptional(oldCard,newCard,'tool-card-detail')||
-       !reconcileOptional(oldHeader,newHeader,'tool-card-toggle')) return false;
+       !reconcileOptional(oldHeader,newHeader,'tool-card-toggle')||
+       (oldDetail&&newDetail&&!reconcileOptional(oldDetail,newDetail,'tool-card-result'))) return false;
     sync(oldCard,newCard);
   }else{
     // The shell and header are compatible; only the detail structure changed.
