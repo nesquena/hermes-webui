@@ -38,6 +38,7 @@ from api.config import (
     release_stream_owned_registries,
     LOCK, SESSIONS, SESSIONS_MAX, SESSION_DIR,
     _get_session_agent_lock, _alias_session_agent_lock,
+    _cancel_agent_prompt_cache_warming,
     _set_thread_env, _clear_thread_env,
     register_active_run, update_active_run, unregister_active_run,
     unregister_stream_owner,
@@ -14455,6 +14456,8 @@ def _close_evicted_agent_at_session_boundary(session_id: str, agent) -> bool:
     try:
         session_db = getattr(agent, '_session_db', None)
         if session_db is not None:
+            # #9706: stop the warmer's timer before its next tick reads a closed handle.
+            _cancel_agent_prompt_cache_warming(agent, "webui_eviction")
             session_db.close()
     except Exception:
         logger.debug("Failed to close evicted agent session DB for session %s", session_id, exc_info=True)
