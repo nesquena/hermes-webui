@@ -483,6 +483,19 @@
     if(_isImeEnter(e)) return;
     const msg=document.getElementById('msg');
     if(!msg||msg.value.trim()) return;
+    // A draft is more than typed text: attachments in the tray and staged
+    // context blocks count too (ui.js _composerHasContent). Plain Ctrl/Cmd+Enter
+    // sends such a draft; the shortcut must not swallow the key and send a
+    // suggestion label instead (Greptile P1, discussion_r5094386818).
+    if(typeof _composerHasContent==='function'){
+      if(_composerHasContent()) return;
+    }else{
+      // Fallback for pages without ui.js's helper: same three sources.
+      try{ if(typeof S!=='undefined'&&S&&Array.isArray(S.pendingFiles)&&S.pendingFiles.length) return; }catch(_){}
+      if(typeof window._hasPendingSelections==='function'){
+        try{ if(window._hasPendingSelections()) return; }catch(_){}
+      }
+    }
     const group=_liveGroup();
     if(!group) return;
     const primary=group.querySelector('.inline-suggestion-btn.primary');

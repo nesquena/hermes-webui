@@ -1484,6 +1484,71 @@ def _review_checks(page, check):
       document.getElementById('msg').value = '';
     }""")
 
+    # ── Check 35: an attachment-only draft is not hijacked by the shortcut ──
+    # Greptile P1 (discussion_r5094386818): _composerHasContent() counts pending
+    # files and staged context blocks as sendable content. With an empty text
+    # field but a draft attachment/context, plain Ctrl/Cmd+Enter sends that draft;
+    # the shortcut must stay out of the way instead of blocking boot.js's send
+    # handler and sending the assistant's primary label.
+    page.evaluate(SETUP_JS)  # restore the recording send() after check 34 replaced it
+    page.evaluate(INJECT_ROW_JS, ["row35", _json(["Label statt Anhang"]), True])
+    _wait(page, "() => { const r = document.querySelector('[data-test-row=\\\"row35\\\"]'); "
+                "return r && r.querySelectorAll('.inline-suggestion-btn').length === 1; }")
+    page.evaluate("""() => {
+      window.__sendCalls.length = 0;
+      window.__sendFiles.length = 0;
+      document.getElementById('msg').value = '';
+      S.pendingFiles = [new File(['x'], 'nur-anhang.pdf')];
+      renderTray();
+    }""")
+    page.evaluate(FOCUS_MSG_JS)
+    chord35 = "Meta+Enter" if sys.platform == "darwin" else "Control+Enter"
+    page.keyboard.press(chord35)
+    page.wait_for_timeout(300)
+    sends35 = page.evaluate(SEND_CALLS_JS)
+    files35 = page.evaluate("() => window.__sendFiles.slice()")
+    state35 = page.evaluate(GROUP_STATE_JS, "row35")
+    check("Label statt Anhang" not in sends35,
+          f"check35: {chord35} with an attachment-only draft never sends the suggestion label (got {sends35!r})")
+    check(["nur-anhang.pdf"] in files35,
+          f"check35: {chord35} hands the attachment draft to the normal send path (got {files35!r})")
+    check(not any(state35["disabledStates"]),
+          f"check35: the group stays live after an attachment-only chord (got {state35['disabledStates']!r})")
+    page.evaluate("""() => {
+      if (S.pendingFiles) S.pendingFiles = [];
+      renderTray();
+      document.getElementById('msg').value = '';
+      if (typeof window._clearPendingSelections === 'function') window._clearPendingSelections();
+    }""")
+
+    # Same guard for a draft that only carries a staged context block.
+    page.evaluate(INJECT_ROW_JS, ["row35b", _json(["Label statt Kontext"]), True])
+    _wait(page, "() => { const r = document.querySelector('[data-test-row=\\\"row35b\\\"]'); "
+                "return r && r.querySelectorAll('.inline-suggestion-btn').length === 1; }")
+    page.evaluate("""() => {
+      window.__sendCalls.length = 0;
+      window.__sendFiles.length = 0;
+      document.getElementById('msg').value = '';
+      S.pendingFiles = [];
+      renderTray();
+      _addNamedContextBlock('Nur Kontext');
+    }""")
+    page.evaluate(FOCUS_MSG_JS)
+    page.keyboard.press(chord35)
+    page.wait_for_timeout(300)
+    sends35b = page.evaluate(SEND_CALLS_JS)
+    state35b = page.evaluate(GROUP_STATE_JS, "row35b")
+    check("Label statt Kontext" not in sends35b,
+          f"check35: {chord35} with a context-only draft never sends the suggestion label (got {sends35b!r})")
+    check(not any(state35b["disabledStates"]),
+          f"check35: the group stays live after a context-only chord (got {state35b['disabledStates']!r})")
+    page.evaluate("""() => {
+      if (typeof window._clearPendingSelections === 'function') window._clearPendingSelections();
+      S.pendingFiles = [];
+      renderTray();
+      document.getElementById('msg').value = '';
+    }""")
+
 
 def _narrow_checks(browser, base, check):
     """Narrow-viewport gate: AGENTS.md asks for desktop *and* narrow evidence and
