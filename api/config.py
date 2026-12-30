@@ -6812,6 +6812,14 @@ def _configured_reasoning_effort_lists(provider_entry, model_id: str) -> list:
     return configured_lists
 
 
+def _agent_knows_persistent() -> bool:
+    try:
+        importlib.import_module("hermes_cli.reasoning_persistent")
+    except ImportError:
+        return False
+    return True
+
+
 def _persistent_reasoning_offered(model, provider, base_url) -> bool:
     """Whether the Agent's route/account rule offers ``persistent`` for *model*.
 
@@ -7011,8 +7019,6 @@ def coerce_reasoning_effort_for_model(
         return ""
     if raw == "none":
         return "none"
-    if raw == PERSISTENT_REASONING_EFFORT:
-        raw = "max"  # The Agent clamps a stored Persistent the same way.
     if raw not in VALID_REASONING_EFFORTS:
         return ""
     supported = resolve_model_reasoning_efforts(
@@ -7124,17 +7130,9 @@ def resolve_session_reasoning_effort(
     if effort_raw is None:
         effort_raw = _config_reasoning_effort(config_data)
     if str(effort_raw or "").strip().lower() == PERSISTENT_REASONING_EFFORT:
-        # An Agent with this module lowers the mode itself, from the turn's real
-        # route, so the configured route must not decide for Astra here.
-        try:
-            importlib.import_module("hermes_cli.reasoning_persistent")
-            from agent.reasoning_effort import is_gpt63_astra_model
-
-            model = _strip_provider_hint_for_reasoning(str(model_id or ""), provider_id)
-            if is_gpt63_astra_model(model):
-                return PERSISTENT_REASONING_EFFORT
-        except ImportError:
-            pass
+        # Where the mode can't run, the Agent uses the profile's own effort.
+        if _agent_knows_persistent():
+            return PERSISTENT_REASONING_EFFORT
     return coerce_reasoning_effort_for_model(
         effort_raw,
         model_id,
@@ -7212,6 +7210,13 @@ def get_reasoning_status(
     persistent = _persistent_reasoning_offered(resolve_model, resolve_provider, base_url)
     if persistent:
         supported_efforts = [*supported_efforts, PERSISTENT_REASONING_EFFORT]
+    elif (
+        str(effort_raw or "").strip().lower() == PERSISTENT_REASONING_EFFORT
+        and _agent_knows_persistent()
+    ):
+        from api.profiles import get_active_hermes_home
+
+        effort_raw = effective_session_reasoning_effort(None, get_active_hermes_home())
     # supports_thinking_toggle: can the user turn thinking on/off at all? An
     # effort-capable model obviously can. The ZAI gate separately exposes the
     # toggle for GLM-4.5–5.1 (which accept `thinking: {"type": ...}` but NOT the

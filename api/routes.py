@@ -21089,11 +21089,13 @@ def handle_post(handler, parsed) -> bool:
                         reasoning_session = None
                 # A typed Persistent the route can't run is refused, not clamped.
                 if normalized_effort == "persistent":
-                    if not model_id and reasoning_session is not None:
-                        # Check, and report below, the chat's own route.
-                        model_id = getattr(reasoning_session, "model", None)
-                        provider_id = getattr(reasoning_session, "model_provider", None)
+                    if reasoning_session is not None:
+                        # The chat's configured route decides, not the request's URL.
                         base_url = None
+                        if not model_id:
+                            # Check, and report below, the chat's own route.
+                            model_id = getattr(reasoning_session, "model", None)
+                            provider_id = getattr(reasoning_session, "model_provider", None)
                     if get_reasoning_status(
                         model_id=model_id,
                         provider_id=provider_id,

@@ -26,6 +26,7 @@ from tests import test_session_reasoning_effort as effort_tests
 _DummyHandler = effort_tests._DummyHandler
 _run_gateway_turn = effort_tests._run_gateway_turn
 isolated_reasoning_profiles = effort_tests.isolated_reasoning_profiles
+external_root_with_named_active = effort_tests.external_root_with_named_active
 
 REPO = Path(__file__).resolve().parents[1]
 NODE = shutil.which("node")
@@ -125,7 +126,7 @@ def test_persistent_follows_the_configured_route(
         model_id="gpt-6.3-astra", provider_id=provider, effort_override="persistent"
     )
 
-    assert status["reasoning_effort"] == ("persistent" if offered else "max")
+    assert status["reasoning_effort"] == ("persistent" if offered else "")
     assert ("persistent" in status["supported_efforts"]) is offered
 
 
@@ -163,24 +164,32 @@ def test_run_keeps_persistent_when_the_configured_route_differs(isolated_reasoni
 
 
 @pytest.mark.parametrize(
-    "model, agent_has_rule, expected",
+    "model, agent_has_rule, profile_effort, turn, shown",
     [
-        ("gpt-6.2-astra", True, "max"),
-        ("gpt-5.5", True, "xhigh"),
-        ("gpt-6.3-astra", False, "max"),
+        ("gpt-6.2-astra", True, "high", "persistent", "high"),
+        ("gpt-6.2-astra", True, "", "persistent", ""),
+        ("gpt-6.2-astra", True, "persistent", "persistent", ""),
+        ("gpt-5.5", True, "max", "persistent", "xhigh"),
+        ("gpt-6.3-astra", False, "high", "", ""),
     ],
 )
-def test_saved_persistent_runs_at_the_highest_level_elsewhere(
-    monkeypatch, model, agent_has_rule, expected
+def test_saved_persistent_on_a_route_that_cannot_run_it(
+    isolated_reasoning_profiles, monkeypatch, model, agent_has_rule, profile_effort, turn, shown
 ):
+    root, _work = isolated_reasoning_profiles
     if not agent_has_rule:
         monkeypatch.setitem(sys.modules, "hermes_cli.reasoning_persistent", None)
+    cfg = {"agent": {"reasoning_effort": profile_effort}} if profile_effort else {}
+    (root / "config.yaml").write_text(yaml.safe_dump(cfg))
+    config.reload_config()
     assert config.resolve_session_reasoning_effort(
-        {}, session_effort="persistent", model_id=model, provider_id="openai-codex"
-    ) == expected
-    assert "persistent" not in config.get_reasoning_status(
-        model_id=model, provider_id="openai-codex"
-    )["supported_efforts"]
+        cfg, session_effort="persistent", model_id=model, provider_id="openai-codex"
+    ) == turn
+    status = config.get_reasoning_status(
+        model_id=model, provider_id="openai-codex", effort_override="persistent"
+    )
+    assert status["reasoning_effort"] == shown
+    assert "persistent" not in status["supported_efforts"]
 
 
 @pytest.mark.parametrize(
@@ -258,8 +267,13 @@ def test_picking_persistent_saves_only_on_a_supporting_route(
         assert (root / "config.yaml").read_text() == before
 
 
+@pytest.mark.parametrize(
+    "named",
+    [{}, {"model": "gpt-6.3-astra", "provider": "openai"}],
+    ids=["session-model", "model-in-body"],
+)
 def test_session_route_pick_ignores_the_request_base_url(
-    isolated_reasoning_profiles, tmp_path
+    isolated_reasoning_profiles, tmp_path, named
 ):
     root, _work = isolated_reasoning_profiles
     (root / "config.yaml").write_text(
@@ -276,7 +290,7 @@ def test_session_route_pick_ignores_the_request_base_url(
     before = (root / "config.yaml").read_text()
     handler = _DummyHandler(
         {"effort": "persistent", "session_id": session.session_id,
-         "base_url": "https://api.openai.com/v1"},
+         "base_url": "https://api.openai.com/v1", **named},
         command="POST",
     )
     with patch("api.routes._session_id_visible_to_request_profile", return_value=True):
@@ -306,6 +320,12 @@ def test_gateway_turn_keeps_persistent_with_a_profile_env_endpoint(
     assert captured[0][3]["model_options"]["reasoning"] == {"enabled": True, "effort": "persistent"}
 
 
+def test_persistent_status_uses_the_active_profile_effort(external_root_with_named_active):
+    assert config.get_reasoning_status(
+        model_id="gpt-6.2-astra", provider_id="openai-codex", effort_override="persistent"
+    )["reasoning_effort"] == "high"
+
+
 @pytest.mark.parametrize("model", ["gpt-6.3-astra", None], ids=["named-model", "default-model"])
 @pytest.mark.parametrize("endpoint, offered", [(_OFFICIAL, True), (_RELAY, False)])
 def test_status_read_expands_the_endpoint_from_the_active_profile_env(
@@ -324,10 +344,12 @@ def test_status_read_expands_the_endpoint_from_the_active_profile_env(
         model_id=model, provider_id=model and "openai", effort_override="persistent"
     )
 
-    assert status["reasoning_effort"] == ("persistent" if offered else "max")
+    assert status["reasoning_effort"] == ("persistent" if offered else "")
 
 
-def test_persistent_is_not_offered_when_the_profile_home_cannot_be_set(monkeypatch):
+def test_persistent_is_not_offered_when_the_profile_home_cannot_be_set(
+    isolated_reasoning_profiles, monkeypatch
+):
     def refuse(_home):
         raise RuntimeError("profile switch refused")
 
@@ -336,7 +358,7 @@ def test_persistent_is_not_offered_when_the_profile_home_cannot_be_set(monkeypat
         model_id="gpt-6.3-astra", provider_id="openai-codex", effort_override="persistent"
     )
     assert "persistent" not in status["supported_efforts"]
-    assert status["reasoning_effort"] == "max"
+    assert status["reasoning_effort"] == "low"
 
 
 def test_status_read_checks_the_route_under_the_active_profile(
