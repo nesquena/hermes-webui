@@ -349,3 +349,33 @@ def test_upgrade_retries_unverified_cached_owner(tmp_path, monkeypatch, missing)
     [restored] = models.all_sessions(include_lineage_metadata=False)
     assert restored["profile"] == "work"
     assert json.loads(index_file.read_bytes())[0]["profile"] == "work"
+
+
+@pytest.mark.parametrize("owner", ["work", 42])
+def test_recovery_verifies_late_owner_after_index_upgrade(tmp_path, monkeypatch, owner):
+    index = tmp_path / "_index.json"
+    monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", index)
+    monkeypatch.setattr(models, "SESSIONS", {})
+
+    row = dict(session_id="anchor", title="Anchor", created_at=1.0, updated_at=2.0,
+               message_count=1, last_message_at=2.0, profile="default")
+    index.write_text(json.dumps([row]), encoding="utf-8")
+    index.with_suffix(".format").write_bytes(b"2")
+    messages = [{"role": "user", "content": "hi", "timestamp": 2.0}]
+    (tmp_path / "anchor.json").write_bytes(json.dumps(dict(row, messages=messages)).encode())
+    # External writers can store the owner beyond the metadata prefix.
+    recovered = dict(session_id="late", title="Late", created_at=1.0, updated_at=2.0,
+                     message_count=1, last_message_at=2.0, messages=messages, profile=owner)
+    path = tmp_path / "late.json"
+    original = json.dumps(recovered).encode()
+    path.write_bytes(original)
+
+    expected = {"anchor": "default"}
+    if owner == "work":
+        expected["late"] = "work"
+    for _ in range(2):
+        listed = models.all_sessions(include_lineage_metadata=False)
+        assert {r["session_id"]: r["profile"] for r in listed} == expected
+        assert {r["session_id"]: r["profile"] for r in json.loads(index.read_bytes())} == expected
+        assert path.read_bytes() == original

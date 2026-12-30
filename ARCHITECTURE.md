@@ -2180,6 +2180,8 @@ the root profile. Legacy facts include the owner. When the prefix omits
 fields after `messages`. If that lookup fails, the current listing omits
 the row and leaves the index intact for a later retry. The bounded listing
 cache keys owners by file signature so edits invalidate the result.
+Missing-row recovery also checks owners beyond the prefix before adding
+a row to the listing or index, even when the format marker is current.
 
 #### New Workspace Infrastructure
 

@@ -10149,6 +10149,13 @@ def all_sessions(
                         sidecar = None
                     if not sidecar:
                         continue
+                    # A current format marker skips the upgrade pass. Verify
+                    # owners beyond the metadata prefix before indexing them.
+                    if not getattr(sidecar, '_metadata_profile_present', True):
+                        try:
+                            sidecar.profile = _listing_profile(sid)
+                        except (KeyError, ValueError, OSError):
+                            continue
                     index_map[sidecar.session_id] = sidecar.compact(
                         include_runtime=True,
                         active_stream_ids=active_stream_ids,
