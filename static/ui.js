@@ -19663,7 +19663,11 @@ function _anchorSceneToolRenderSignature(row, opts){
 function _anchorSceneDataRowKey(row, streamId){
   const id=String(row.row_id||row.local_id||'').trim();
   if(!id) return '';
-  return `${String(streamId||'').trim()}\u0000${id}\u0000${String(row.role||'activity').trim()}\u0000${String(row.source_event_type||'').trim()}`;
+  const role=String(row.role||'activity').trim();
+  // A tool's source event changes from tool to tool_complete on settlement,
+  // while row_id remains the stable identity of the merged logical row.
+  const source=role==='tool'?'':String(row.source_event_type||'').trim();
+  return `${String(streamId||'').trim()}\u0000${id}\u0000${role}\u0000${source}`;
 }
 function _anchorScenePlaceChildren(parent, nodes, preserveInlineSteer=false){
   let next=null;
@@ -20568,16 +20572,21 @@ function _transparentLiveRowKey(node, streamId){
   if(!rowId) return '';
   const rowStreamId = String(streamId || node.getAttribute('data-anchor-stream-id') || '').trim();
   const rowRole = String(node.getAttribute('data-anchor-row-role') || 'activity').trim();
-  const rowSource = String(node.getAttribute('data-anchor-source-event-type') || '').trim();
+  const rowSource = rowRole==='tool'?'':String(node.getAttribute('data-anchor-source-event-type') || '').trim();
   return `${rowStreamId}\u0000${rowId}\u0000${rowRole}\u0000${rowSource}`;
 }
 
 function _transparentLiveRowsCompatible(existing, candidate){
   if(!existing || !candidate) return false;
+  const existingRole = String(existing.getAttribute('data-anchor-row-role') || 'activity');
+  const candidateRole = String(candidate.getAttribute('data-anchor-row-role') || 'activity');
+  const sameSource = existingRole==='tool'&&candidateRole==='tool'
+    ? true
+    : existing.getAttribute('data-anchor-source-event-type') === candidate.getAttribute('data-anchor-source-event-type');
   return !!(
     existing.getAttribute('data-anchor-row-id') === candidate.getAttribute('data-anchor-row-id') &&
-    existing.getAttribute('data-anchor-row-role') === candidate.getAttribute('data-anchor-row-role') &&
-    existing.getAttribute('data-anchor-source-event-type') === candidate.getAttribute('data-anchor-source-event-type')
+    existingRole === candidateRole &&
+    sameSource
   );
 }
 
