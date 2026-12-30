@@ -346,6 +346,10 @@ non-live expansion retains the bottom-relative tail correction. Regressions:
 `tests/test_pinned_restore_stale_bottom_gap.py::test_large_live_append_preserves_position_instead_of_expansion_snap` and
 `test_nonlive_expansion_keeps_tail_relative_correction`.
 
+### Opt-in edge reveal for inline steers
+
+`appendScrollContent` normally leaves an unpinned reader in place. The steer path's explicit `reveal:true` is the documented exception: after appending, it re-reads the current owner, element, reader intent, and geometry. Only a newly appended row that is partially visible at an edge and fits within the viewport receives the smallest same-frame edge correction, with `pin:false`. Tall rows, fully offscreen rows, Auto-follow off, and recent reader intent do not move. A content generation invalidates pre-reveal snapshot restores in both same-frame and tail-snap paths without changing reader pin state. Regressions: `tests/test_scroll_content_api.py::test_append_scroll_content_reveal_leaves_tall_row_position_unchanged`, `test_reveal_generation_and_restore_use_real_ownership`, and `test_snap_to_tail_skips_pre_reveal_snapshot_with_real_guard`.
+
 ### Pinned idle-render late layout
 
 After a pinned, no-active-stream rebuild, `_scrollAfterMessageRender` arms the
