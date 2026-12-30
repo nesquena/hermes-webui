@@ -18,7 +18,7 @@ def test_message_virtualization_switches_render_messages_to_scroll_driven_window
 
 
 def test_load_earlier_only_pages_server_history_and_preserves_scroll():
-    assert "function _wireMessageWindowLoadEarlierButton()" in UI_JS
+    assert "function _wireMessageWindowLoadEarlierButton(root)" in UI_JS
     assert "if(typeof _loadOlderMessages==='function') _loadOlderMessages();" in UI_JS
     assert "if(hasServerOlder){" in UI_JS
     assert "if(virtualWindow.virtualized&&virtualWindow.topPad>0)" in UI_JS
@@ -40,9 +40,9 @@ def test_window_state_participates_in_cache_and_cached_button_is_rewired():
     assert "cached.signature===renderSignature" in UI_JS
     assert "_sessionHtmlCache.set(sid,{html:_html,msgCount,renderWindowKey,signature:renderSignature})" in UI_JS
     assert "_messageVirtualWindowKey=renderWindowKey" in UI_JS
-    assert "function _wireMessageWindowLoadEarlierButton()" in UI_JS
-    assert "_wireMessageWindowLoadEarlierButton();" in UI_JS
-    assert UI_JS.count("_wireMessageWindowLoadEarlierButton();") >= 2
+    assert "function _wireMessageWindowLoadEarlierButton(root)" in UI_JS
+    assert "_wireMessageWindowLoadEarlierButton(inner);" in UI_JS
+    assert UI_JS.count("_wireMessageWindowLoadEarlierButton(inner);") >= 2
 
 
 def test_virtualization_affordances_have_styling_hooks():
