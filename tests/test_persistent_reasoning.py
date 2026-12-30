@@ -70,8 +70,8 @@ def agent_stubs(monkeypatch):
     monkeypatch.setitem(sys.modules, "agent", agent)
     monkeypatch.setitem(sys.modules, "agent.models_dev", models_dev)
     try:
-        importlib.import_module("hermes_constants")
-    except ImportError:  # No Agent installed, as in CI.
+        from hermes_constants import set_hermes_home_override  # noqa: F401
+    except ImportError:  # No Agent installed (as in CI), or one too old to have it.
         homes = [str(profiles.get_active_hermes_home())]
         constants = types.ModuleType("hermes_constants")
         constants.get_hermes_home = lambda: Path(homes[-1])
