@@ -10791,7 +10791,13 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge, owner, validateOwn
     // remembered size) keeps the floor: the spacer below holds the height and
     // the clamp-recovery snap restores the reader in one frame.
     const _spacerHNow=(typeof el.__tailFloorSpacerH==='number')?el.__tailFloorSpacerH:0;
-    const _realTail=(el.scrollHeight-_spacerHNow)-el.clientHeight;
+    const _spacerHost=(typeof el.querySelector==='function')?el.querySelector('.messages-inner'):null;
+    const _host=_spacerHost||el;
+    const _spacerAttached=!!(el.__tailFloorSpacer&&el.__tailFloorSpacer.parentNode===_host);
+    // A render wipe can detach the spacer while __tailFloorSpacerH remains
+    // recorded. Only an attached spacer is part of scrollHeight; subtracting
+    // a detached one makes real content look collapsed and resets the floor.
+    const _realTail=(el.scrollHeight-(_spacerAttached?_spacerHNow:0))-el.clientHeight;
     if(_tailFloor>0 && _isLiveTail && _realTail<_tailFloor-GLIDE_FLOOR_RESET_PX){
       el.__smoothTailFloor=_realTail; el.__smoothTailFloorSid=_floorSid; _tailFloor=_realTail;
     }
@@ -10809,13 +10815,10 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge, owner, validateOwn
     // floor at real content, so the spacer never grows into a blank region below
     // the real tail (the screen-blanking rollback).
     if(_tailFloor>0 && _isLiveTail){
-      const _spacerHost=(typeof el.querySelector==='function')?el.querySelector('.messages-inner'):null;
-      const _host=_spacerHost||el;
       // Greptile P1: renderMessages() clears msgInner, removing the spacer
       // while __tailFloorSpacerH stays recorded — subtracting a detached
       // spacer's height undercounts real content and grows blank space.
       // Only subtract when the spacer is still attached to its host.
-      const _spacerAttached=(typeof el.__tailFloorSpacer==='object'&&el.__tailFloorSpacer&&el.__tailFloorSpacer.parentNode===_host);
       const _spacerHNow2=_spacerAttached?_spacerHNow:0;
       const _realH=el.scrollHeight-_spacerHNow2;
       const _need=Math.max(0,_tailFloor+el.clientHeight-_realH);
@@ -24088,6 +24091,21 @@ function _scrollAfterMessageRender(preserveScroll, scrollSnapshot){
     _maybeShowNewMessageScrollCue(scrollSnapshot);
     return;
   }
+  const promptStartHandoff=!S.activeStreamId&&(
+    (typeof S!=='undefined'&&S&&S.busy) ||
+    (typeof document!=='undefined'&&typeof document.getElementById==='function'&&document.getElementById('liveAssistantTurn'))
+  );
+  if(promptStartHandoff){
+    // The optimistic send sets busy before activeStreamId exists. Keep the
+    // same unpinned restore and pinned follow behavior as a live stream.
+    if(_messageUserUnpinned&&scrollSnapshot){
+      _restoreMessageScrollSnapshot(scrollSnapshot);
+      _maybeShowNewMessageScrollCue(scrollSnapshot);
+    }else{
+      scrollIfPinned();
+    }
+    return;
+  }
   if(S.activeStreamId){
     // Mid-stream re-render (tool completion, activity-scene refresh, clarify echo).
     // renderMessages() wipes #msgInner (inner.innerHTML='') then rebuilds; that wipe
@@ -24401,6 +24419,28 @@ function renderMessages(options){
   // renderMessages() in this window. Keep the existing loading placeholder.
   if(_loadingSessionId===sid&&msgCount===0&&inner) return;
   if(sid!==_messageRenderWindowSid) _resetMessageRenderWindow(sid);
+  // A pinned streaming render can transiently collapse while #msgInner is
+  // wiped and rebuilt. Hold the old content height through that synchronous
+  // stack so the browser cannot clamp scrollTop upward; release at the next
+  // frame boundary, after the caller has had a chance to attach live rows.
+  const _fullRenderStreamingActive=(
+    (typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy)) ||
+    (typeof document!=='undefined'&&typeof document.getElementById==='function'&&document.getElementById('liveAssistantTurn'))
+  );
+  const _fullRenderScrollSnapshot=scrollSnapshot||(
+    _fullRenderStreamingActive&&typeof _captureMessageScrollSnapshot==='function'?
+      _captureMessageScrollSnapshot():null
+  );
+  const _fullRenderScrollGuard=(
+    _fullRenderScrollSnapshot&&_fullRenderScrollSnapshot.pinned===true&&
+    _fullRenderScrollSnapshot.userUnpinned!==true&&_fullRenderStreamingActive&&
+    typeof _prepareLiveAnchorScrollRebuildGuard==='function'&&
+    typeof requestAnimationFrame==='function'
+  )?_prepareLiveAnchorScrollRebuildGuard(_fullRenderScrollSnapshot):null;
+  const _releaseFullRenderScrollGuard=()=>{
+    if(_fullRenderScrollGuard&&_fullRenderScrollGuard.release) _fullRenderScrollGuard.release();
+  };
+  if(_fullRenderScrollGuard&&_fullRenderScrollGuard.release) requestAnimationFrame(_releaseFullRenderScrollGuard);
   let cachedRenderSignature=null;
   const hasTransientTranscriptUi=!!(
     (window._compressionUi&&(!window._compressionUi.sessionId||window._compressionUi.sessionId===sid)) ||
@@ -27107,7 +27147,13 @@ function _refreshToolCardRowInPlace(existing,replacement){
     if(aElements.length===0&&bElements.length===0) return true;
     return ac.length===bc.length&&ac.every((child,i)=>compatible(child,bc[i]));
   };
-  if(!compatible(oldCard,newCard)) return false;
+  const cardCompatible=compatible(oldCard,newCard);
+  const oldDetail=oldCard.querySelector('.tool-card-detail');
+  const newDetail=newCard.querySelector('.tool-card-detail');
+  // Running -> Ran can add a result/detail subtree. Keep the compatible card
+  // and header shell attached and refresh only that subtree instead of falling
+  // back to a whole-row innerHTML replacement.
+  if(!cardCompatible&&(!oldDetail||!newDetail||!compatible(oldHeader,newHeader))) return false;
   if(oldDot&&!newDot&&typeof oldDot.remove!=='function') return false;
   if(!oldDot&&newDot&&(typeof newDot.cloneNode!=='function'||typeof oldHeader.insertBefore!=='function')) return false;
   const wasOpen=oldCard.classList.contains('open');
@@ -27115,9 +27161,7 @@ function _refreshToolCardRowInPlace(existing,replacement){
   else if(!oldDot&&newDot) oldHeader.insertBefore(newDot.cloneNode(true),oldHeader.querySelector('.tool-card-icon')||null);
   const preserveAttribute=name=>String(name).startsWith('data-transparent-')||
     String(name).startsWith('data-live-')||String(name).startsWith('data-anchor-');
-  const sync=(a,b)=>{
-    if(a.nodeType===3){ if(a.nodeValue!==b.nodeValue) a.nodeValue=b.nodeValue; return; }
-    if(a.nodeType!==1) return;
+  const syncState=(a,b)=>{
     for(const attr of Array.from(b.attributes||[])){
       if(attr.name!=='class') a.setAttribute(attr.name,attr.value);
     }
@@ -27132,6 +27176,11 @@ function _refreshToolCardRowInPlace(existing,replacement){
       }
       if(wasOpen) a.classList.add('open');
     }
+  };
+  const sync=(a,b)=>{
+    if(a.nodeType===3){ if(a.nodeValue!==b.nodeValue) a.nodeValue=b.nodeValue; return; }
+    if(a.nodeType!==1) return;
+    syncState(a,b);
     const ac=children(a),bc=children(b);
     const aElements=ac.filter(child=>child.nodeType===1),bElements=bc.filter(child=>child.nodeType===1);
     if(aElements.length===0&&bElements.length===0){
@@ -27141,7 +27190,16 @@ function _refreshToolCardRowInPlace(existing,replacement){
     }
     for(let i=0;i<ac.length;i++) sync(ac[i],bc[i]);
   };
-  sync(oldCard,newCard);
+  if(cardCompatible){
+    sync(oldCard,newCard);
+  }else{
+    // The shell and header are compatible; only the detail structure changed.
+    // Preserve those attached nodes and replace just the detail contents.
+    syncState(oldCard,newCard);
+    sync(oldHeader,newHeader);
+    syncState(oldDetail,newDetail);
+    oldDetail.innerHTML=newDetail.innerHTML;
+  }
   return true;
 }
 

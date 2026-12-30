@@ -2373,7 +2373,9 @@ async function send(){
       renderMessages();
       _stripProvisionalUserRows();
       if(_stillPinned && typeof _setMessageScrollToBottom==='function'){
-        try{ _setMessageScrollToBottom(true); }catch(_e){}
+        // The rebuild can transiently collapse the rendered tail. Glide to the
+        // current tail instead of instantly snapping to a stale maxTop.
+        try{ _setMessageScrollToBottom(false); }catch(_e){}
       }
     }
     // The prompt is now drawn in the stream — only now is it safe to clear the
