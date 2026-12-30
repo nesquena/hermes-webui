@@ -4074,8 +4074,12 @@ def _get_cached_session_list_payload(
         timeout = _SESSIONS_CACHE_WAIT_SECONDS
     event.wait(timeout)
 
-    latest, is_fresh = _session_list_cache_get(key, allow_stale=False)
-    if latest is not None:
+    # Re-probe without evicting. A strict probe pops a source-stale entry, and
+    # under state.db churn that entry is what every later request during this
+    # rebuild would reuse; popping it sent each of them to the fallback build
+    # below, beside the live owner (#9474).
+    latest, latest_status = _session_list_cache_probe(key, allow_stale=True)
+    if latest_status == _SESSION_LIST_CACHE_FRESH:
         if diag is not None:
             try:
                 diag.stage("session_list_cache_wait_hit")
