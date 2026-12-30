@@ -9571,6 +9571,19 @@ _SIDEBAR_RECONCILE_PROVED: "collections.OrderedDict[tuple[str, str], tuple[tuple
 )
 _SIDEBAR_RECONCILE_PROVED_MAX = _SIDEBAR_RECONCILE_DEFERRED_MAX
 
+# #9497 r9: a stored proof is re-applied to a revision outside the count-metadata
+# window only after the row's active count is revalidated against the store.
+# A row outside that window carries the stored ``sessions.message_count``
+# counter only, and that counter is not an active-count guarantee: the native
+# deactivation verb (``UPDATE messages SET active = 0``) deliberately leaves it
+# unchanged, so the counter alone can never certify that the active/display set
+# did not shrink.  Revalidation is bounded per build and visits the proofs whose
+# turn came longest ago first, so no proof can starve behind continuously
+# arriving work.
+_SIDEBAR_RECONCILE_REVALIDATE_MAX = 32
+_SIDEBAR_RECONCILE_REVALIDATE_ABSENT = object()
+_SIDEBAR_RECONCILE_REVALIDATE_TICK = 0
+
 
 def _sidebar_reconcile_store_scope() -> str:
     """Return a stable store key for the active profile's state.db."""
@@ -9661,7 +9674,7 @@ def _lookup_proved_sidebar_reconcile(
         entry = _SIDEBAR_RECONCILE_PROVED.get(key)
         if entry is None:
             return None
-        proved_revision, proved_total = entry
+        proved_revision, proved_total = entry[0], entry[1]
         if proved_revision != revision:
             return None
         return proved_total
@@ -9774,18 +9787,206 @@ def _sidebar_reconcile_revision_is_growth(
     return _classify_sidebar_reconcile_revision(older, newer) == "growth"
 
 
+def _revision_carries_active_count(revision: object) -> bool:
+    """True when *revision* carries a parsed active-row count fact.
+
+    The second field of a reconcile revision is the active-domain count the
+    count-metadata aggregate produced, or ``None`` when the row was outside the
+    count-metadata window (#5132 cap) and only the stored counter arrived.
+    """
+    if not isinstance(revision, tuple) or len(revision) != 6:
+        return False
+    ok, active = _parse_reconcile_int(revision[1])
+    return ok and active is not None
+
+
+def _state_db_active_message_counts(
+    store_scope: str,
+    session_ids: list[str],
+) -> dict[str, int | None]:
+    """Count the active rows of *session_ids* in the reconcile store (one read).
+
+    ``None`` for a session whose count could not be read at all (missing store,
+    unreadable table, read error): unknown, never zero.
+    """
+    out: dict[str, int | None] = {str(sid): None for sid in session_ids}
+    if not session_ids:
+        return out
+    if store_scope == _SIDEBAR_RECONCILE_DEFERRED_FALLBACK_SCOPE:
+        try:
+            path = _active_state_db_path()
+        except Exception:
+            return out
+    else:
+        path = Path(store_scope)
+    if path is None:
+        return out
+    try:
+        if not path.exists():
+            return out
+    except OSError:
+        return out
+    try:
+        seen: set[str] = set()
+        with closing(open_state_db_readonly(path)) as conn:
+            cur = conn.cursor()
+            cur.execute("PRAGMA table_info(messages)")
+            message_cols = {str(row[1]) for row in cur.fetchall()}
+            if "session_id" not in message_cols:
+                return out
+            if "active" in message_cols:
+                active_expr = (
+                    "SUM(CASE WHEN active IS NULL OR active != 0 THEN 1 ELSE 0 END)"
+                )
+            else:
+                active_expr = "COUNT(*)"
+            chunk_size = 500
+            for i in range(0, len(session_ids), chunk_size):
+                chunk = [str(sid) for sid in session_ids[i:i + chunk_size]]
+                placeholders = ",".join("?" * len(chunk))
+                cur.execute(
+                    "SELECT session_id, " + active_expr + " AS active_count "
+                    "FROM messages WHERE session_id IN (" + placeholders + ") "
+                    "GROUP BY session_id",
+                    chunk,
+                )
+                for row in cur.fetchall():
+                    sid = str(row[0])
+                    if sid not in out:
+                        continue
+                    seen.add(sid)
+                    try:
+                        out[sid] = max(0, int(row[1] or 0))
+                    except (TypeError, ValueError):
+                        out[sid] = None
+        # A session with no messages rows at all has zero active rows: that is
+        # a measured zero, not an unknown.
+        for sid in out:
+            if sid not in seen and out[sid] is None:
+                out[sid] = 0
+        return out
+    except Exception:
+        return out
+
+
+def _revalidated_capped_sidebar_proofs(
+    metadata: dict[str, dict],
+    store_scope: str,
+) -> dict[str, int | None]:
+    """Revalidate the capped-row proofs this build has a turn for.
+
+    Only rows whose metadata carries the stored counter and NO active-count
+    fact (outside the count-metadata window) with a stored proof are
+    candidates.  At most ``_SIDEBAR_RECONCILE_REVALIDATE_MAX`` of them are
+    revalidated per build, oldest visit first; each visit bumps the entry's
+    stamp, so every proof gets a turn within a bounded number of builds
+    whatever else keeps arriving.
+    """
+    global _SIDEBAR_RECONCILE_REVALIDATE_TICK
+    if not store_scope:
+        return {}
+    with _SIDEBAR_RECONCILE_PROVED_LOCK:
+        candidates: list[tuple[int, str]] = []
+        for sid, entry in metadata.items():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("_state_db_source") not in ("webui", "subagent"):
+                continue
+            if entry.get("_state_db_message_count") is None:
+                continue
+            if entry.get("_state_db_active_message_count") is not None:
+                continue
+            proved = _SIDEBAR_RECONCILE_PROVED.get((store_scope, str(sid)))
+            if proved is None:
+                continue
+            candidates.append((int(proved[2]) if len(proved) > 2 else 0, str(sid)))
+        if not candidates:
+            return {}
+        _SIDEBAR_RECONCILE_REVALIDATE_TICK += 1
+        tick = _SIDEBAR_RECONCILE_REVALIDATE_TICK
+    candidates.sort()
+    selected = [sid for _stamp, sid in candidates[:_SIDEBAR_RECONCILE_REVALIDATE_MAX]]
+    observed = _state_db_active_message_counts(store_scope, selected)
+    with _SIDEBAR_RECONCILE_PROVED_LOCK:
+        for sid in selected:
+            proved = _SIDEBAR_RECONCILE_PROVED.get((store_scope, sid))
+            if proved is not None:
+                _SIDEBAR_RECONCILE_PROVED[(store_scope, sid)] = (
+                    proved[0],
+                    proved[1],
+                    tick,
+                ) + tuple(proved[3:])
+    return observed
+
+
 def _proved_sidebar_reconcile_floor(
     session_id: str,
     store_scope: str,
     revision: tuple[object, ...],
+    *,
+    revalidated_active_count: object = _SIDEBAR_RECONCILE_REVALIDATE_ABSENT,
 ) -> int | None:
-    """Return the proved visible total when *revision* matches or is an append-only growth."""
+    """Return the proved visible total for *revision*, or ``None``.
+
+    A revision that carries an active-row count fact (inside the count-metadata
+    window) re-applies the stored total on an exact match or an append-only
+    growth, as before.  A revision that carries only the stored counter
+    (outside the window) does NOT certify that the active/display set did not
+    shrink -- the native deactivation verb leaves that counter unchanged -- so
+    the floor is re-applied only when *revalidated_active_count*, measured
+    against the store this build (see ``_revalidated_capped_sidebar_proofs``),
+    agrees with the proof:
+
+    * active count at or above the proved active count and the proved total:
+      the proof holds and is returned (the record stays for later builds);
+    * active count below either bound: the proof is dropped and the revalidated
+      bound is returned for THIS build only -- the proved total minus the
+      active rows the store lost, floored at zero -- so the row keeps the part
+      the shrink cannot have removed and the next build's bounded walk
+      re-proves the row exactly;
+    * unknown (no revalidation turn this build, unreadable store): the record
+      stays and nothing is applied.
+    """
     key = (store_scope, session_id)
     with _SIDEBAR_RECONCILE_PROVED_LOCK:
         entry = _SIDEBAR_RECONCILE_PROVED.get(key)
         if entry is None:
             return None
-        proved_revision, proved_total = entry
+        proved_revision, proved_total = entry[0], entry[1]
+        if not _revision_carries_active_count(revision):
+            status = _classify_sidebar_reconcile_revision(proved_revision, revision)
+            if status == "shrink":
+                del _SIDEBAR_RECONCILE_PROVED[key]
+                return None
+            if status != "growth":
+                return None
+            observed = revalidated_active_count
+            if observed is _SIDEBAR_RECONCILE_REVALIDATE_ABSENT or observed is None:
+                return None
+            try:
+                observed_active = int(observed)
+            except (TypeError, ValueError):
+                return None
+            proved_active_ok, proved_active = _parse_reconcile_int(proved_revision[1])
+            if not proved_active_ok:
+                proved_active = None
+            if proved_active is None and len(entry) > 3:
+                recorded_active = entry[3]
+                if recorded_active is not None:
+                    try:
+                        proved_active = int(recorded_active)
+                    except (TypeError, ValueError):
+                        proved_active = None
+            if observed_active >= proved_total and (
+                proved_active is None or observed_active >= proved_active
+            ):
+                return proved_total
+            del _SIDEBAR_RECONCILE_PROVED[key]
+            if proved_active is None:
+                return None
+            lost = proved_active - observed_active
+            reduced = proved_total - lost if lost > 0 else proved_total
+            return max(0, min(proved_total, reduced))
         if proved_revision == revision:
             return proved_total
         status = _classify_sidebar_reconcile_revision(proved_revision, revision)
@@ -9802,10 +10003,26 @@ def _record_proved_sidebar_reconcile(
     revision: tuple[object, ...],
     visible_total: int,
 ) -> None:
-    """Record a completed reconciliation visible total for (*store_scope*, *session_id*) and *revision*."""
+    """Record a completed reconciliation visible total for (*store_scope*, *session_id*) and *revision*.
+
+    A proof recorded against a revision that carries no active-count fact (a
+    row outside the count-metadata window) also records the active-row count
+    measured in the store at that moment, so a later revalidation (#9497 r9)
+    can bound how many visible rows a shrink may have removed.
+    """
+    recorded_active: int | None = None
+    if store_scope and not _revision_carries_active_count(revision):
+        recorded_active = _state_db_active_message_counts(
+            store_scope, [session_id]
+        ).get(session_id)
     key = (store_scope, session_id)
     with _SIDEBAR_RECONCILE_PROVED_LOCK:
-        _SIDEBAR_RECONCILE_PROVED[key] = (revision, visible_total)
+        _SIDEBAR_RECONCILE_PROVED[key] = (
+            revision,
+            visible_total,
+            _SIDEBAR_RECONCILE_REVALIDATE_TICK,
+            recorded_active,
+        )
         _SIDEBAR_RECONCILE_PROVED.move_to_end(key)
         while len(_SIDEBAR_RECONCILE_PROVED) > _SIDEBAR_RECONCILE_PROVED_MAX:
             _SIDEBAR_RECONCILE_PROVED.popitem(last=False)
@@ -9880,8 +10097,10 @@ def _apply_sidebar_state_db_override_rows(
             store_scope,
             prune_absent=store_census,
         )
+        revalidated_active = _revalidated_capped_sidebar_proofs(metadata, store_scope)
     else:
         claimed_deferred = []
+        revalidated_active = {}
     if claimed_deferred:
         deferred_rank = {sid: idx for idx, sid in enumerate(claimed_deferred)}
         deferred_sessions: list[dict] = []
@@ -10189,6 +10408,9 @@ def _apply_sidebar_state_db_override_rows(
                                 str(sid),
                                 store_scope,
                                 reconcile_revision,
+                                revalidated_active_count=revalidated_active.get(
+                                    str(sid), _SIDEBAR_RECONCILE_REVALIDATE_ABSENT
+                                ),
                             )
                             if sid
                             else None

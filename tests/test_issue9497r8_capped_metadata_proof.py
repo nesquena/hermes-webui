@@ -329,9 +329,26 @@ def _capped_meta(*, raw):
 # one-row metadata window) must not by itself undo the proved count.
 
 
-def test_a_missing_active_fact_does_not_drop_the_proved_count(monkeypatch):
+def test_a_missing_active_fact_does_not_drop_the_proved_count(monkeypatch, tmp_path):
+    # #9497 r9: the row outside the count-metadata window is revalidated against
+    # the store before its proved floor is re-applied, so the store must be
+    # readable and must agree with the proof (3 active rows, 6 stored rows).
+    store_path = tmp_path / "state.db"
+    conn = sqlite3.connect(str(store_path))
+    conn.execute(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, "
+        "role TEXT, content TEXT, timestamp REAL, active INTEGER)"
+    )
+    for i in range(6):
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp, active) "
+            "VALUES ('proved-capped', 'user', ?, ?, ?)",
+            (f"m{i}", 100.0 + i, 1 if i < 3 else 0),
+        )
+    conn.commit()
+    conn.close()
     monkeypatch.setattr(
-        models, "_active_state_db_path", lambda: "store-capped/state.db", raising=False,
+        models, "_active_state_db_path", lambda: store_path, raising=False,
     )
     monkeypatch.setattr(
         models, "_reconciled_visible_count_for_sidebar", lambda *_a, **_k: 3,
