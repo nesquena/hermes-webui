@@ -646,8 +646,11 @@ def test_inline_box_lookup_uses_stream_scoped_key():
     stream-scoped data-steer-inline key, or the S.messages copy is
     drawn alongside the inline box (steer appears twice)."""
     ui = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
-    assert "_key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'" in ui, (
+    assert "const _key=_streamId+'|'" in ui, (
         "renderMessages inline-box lookup must use the stream-scoped key"
+    )
+    assert "_preservedLiveTurn&&sid&&INFLIGHT[sid]?INFLIGHT[sid].streamId:''" in ui, (
+        "busy-to-idle handoff must retain the preserved live stream's key"
     )
     cmds = (REPO / "static" / "commands.js").read_text(encoding="utf-8")
     assert "const key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'" in cmds, (

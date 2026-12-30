@@ -308,6 +308,15 @@ def test_idle_handoff_render_keeps_steer_box_visible(steer_page):
     assert "BEFORE" in state["text"] and "POST-STEER" in state["text"], state
 
 
+def test_idle_handoff_hides_saved_steer_row_when_inline_box_owns_it(steer_page):
+    _expanded_steer_sequence(steer_page)
+    steer_page.evaluate("()=>{S.busy=false;S.activeStreamId=null;renderMessages({preserveScroll:true});}")
+    state = steer_page.evaluate(_INSPECT)
+    assert state["savedDisplay"] == "none", state
+    assert len(state["visible"]) == 1, state
+    assert state["visible"][0]["inline"] is True, state
+
+
 def test_transparent_stream_response_follows_steer_box(steer_page):
     _expanded_steer_sequence(steer_page, "transparent")
     state = steer_page.evaluate("""() => {

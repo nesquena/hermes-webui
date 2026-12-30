@@ -25278,7 +25278,10 @@ function renderMessages(options){
         // inline box is later restored, producing the visible jump.
         if(!isPending&&_isSteerRow(m)){
           const _normalized=contentText.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
-          const _key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'+(m.steer_id?'id:'+String(m.steer_id).replace(/[^a-z0-9]/gi,''):_normalized);
+          const _streamId=((typeof S!=='undefined'&&S.activeStreamId)||(
+            _preservedLiveTurn&&sid&&INFLIGHT[sid]?INFLIGHT[sid].streamId:''
+          )||'');
+          const _key=_streamId+'|'+(m.steer_id?'id:'+String(m.steer_id).replace(/[^a-z0-9]/gi,''):_normalized);
           const _liveTurns=[document.getElementById('liveAssistantTurn'),_preservedLiveTurn].filter(Boolean);
           const _hasInlineBox=_liveTurns.some(_lt=>{
             const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
