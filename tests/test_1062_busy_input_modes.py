@@ -340,8 +340,9 @@ class TestSendBusyBranchDispatch:
         # round-trip (immediate composer feedback), then returns. _trySteer owns
         # failure recovery — draft restore and staged-file restore on failure —
         # and clears staged files only after /api/chat/steer accepts.
-        assert "_trySteer(text, /*explicitSteer=*/false)" in branch
-        assert "await _trySteer(text, /*explicitSteer=*/false)" not in branch, (
+        steer_call = "_trySteer(text, /*explicitSteer=*/false, _steerAttempt?_steerAttempt.id:null)"
+        assert steer_call in branch
+        assert f"await {steer_call}" not in branch, (
             "busy-steer dispatch must stay fire-and-forget: awaiting the upload "
             "round-trip blocks the composer for the duration of the steer send"
         )
