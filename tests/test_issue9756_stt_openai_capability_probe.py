@@ -56,6 +56,12 @@ def _stt_module(
     return mod
 
 
+def _set_raw_stt_selection(monkeypatch, value):
+    fake_helpers = types.ModuleType("tools.tool_backend_helpers")
+    fake_helpers.__dict__["read_selection"] = lambda section: value if section == "stt" else None
+    monkeypatch.setitem(sys.modules, "tools.tool_backend_helpers", fake_helpers)
+
+
 class _FakeHandler:
     def __init__(self):
         self.rfile = io.BytesIO(b"")
@@ -122,7 +128,8 @@ def test_agent_v104_autodetect_does_not_select_other_cloud_keys_when_unset():
 # --- Intended-repair tests: FAIL on frozen master, PASS after fix ---
 
 
-def test_agent_v104_explicit_openai_unavailable_reason_none_reports_available():
+def test_agent_v104_explicit_openai_unavailable_reason_none_reports_available(monkeypatch):
+    _set_raw_stt_selection(monkeypatch, "openai")
     stt = _stt_module(
         config={"provider": "openai"},
         unavailable_reason=lambda: None,
@@ -235,7 +242,8 @@ def test_agent_v104_autodetect_falls_back_to_local_when_nous_not_ready():
     assert _stt_provider_capability_from_module(stt_local) == (True, "local")
 
 
-def test_agent_v104_explicit_openai_unavailable_reason_string_reports_unavailable():
+def test_agent_v104_explicit_openai_unavailable_reason_string_reports_unavailable(monkeypatch):
+    _set_raw_stt_selection(monkeypatch, "openai")
     stt = _stt_module(
         config={"provider": "openai"},
         unavailable_reason=lambda: "No OpenAI API key configured",
@@ -243,7 +251,9 @@ def test_agent_v104_explicit_openai_unavailable_reason_string_reports_unavailabl
     assert _stt_provider_capability_from_module(stt) == (False, "openai")
 
 
-def test_agent_v104_unavailable_reason_exception_reports_unavailable():
+def test_agent_v104_unavailable_reason_exception_reports_unavailable(monkeypatch):
+    _set_raw_stt_selection(monkeypatch, "openai")
+
     def boom():
         raise RuntimeError("credential store unavailable")
 
@@ -251,7 +261,8 @@ def test_agent_v104_unavailable_reason_exception_reports_unavailable():
     assert _stt_provider_capability_from_module(stt) == (False, "openai")
 
 
-def test_agent_v104_requires_openai_sdk_and_enabled_flag():
+def test_agent_v104_requires_openai_sdk_and_enabled_flag(monkeypatch):
+    _set_raw_stt_selection(monkeypatch, "openai")
     stt_no_sdk = _stt_module(
         config={"provider": "openai"},
         has_openai_sdk=False,
@@ -297,6 +308,7 @@ def test_missing_both_helpers_does_not_leak_installed_transcriber(monkeypatch):
 
 
 def test_handle_transcribe_capability_endpoint_with_agent_v104(monkeypatch):
+    _set_raw_stt_selection(monkeypatch, "openai")
     fake_mod = _stt_module(
         config={"provider": "openai"},
         unavailable_reason=lambda: None,
