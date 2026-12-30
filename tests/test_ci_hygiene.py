@@ -22,6 +22,23 @@ def test_github_actions_quotes_pyyaml_version_specifier():
     assert "pip install pyyaml>=6.0" not in text
 
 
+def test_test_matrix_provisions_node_for_js_regressions():
+    """The required pytest matrix must not silently skip every Node harness."""
+    workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+    test_job = workflow.split("\n  test:\n", 1)[1]
+    setup = test_job.find("uses: actions/setup-node@v4")
+    run = test_job.find("run: pytest tests/")
+    assert setup != -1, "the test matrix must install Node for Node-backed regressions"
+    assert run != -1
+    assert setup < run, "Node must be available before pytest runs"
+    assert "node-version: '20'" in test_job[setup:run]
+    verify = test_job.find("name: Verify Node-backed regression environment")
+    assert verify != -1 and setup < verify < run, "the fail-closed Node check must precede pytest"
+    assert "node --version" in test_job[verify:run]
+    assert "from tests._jsfn import node_config" in test_job
+    assert "assert available" in test_job, "CI must fail closed if Node is unavailable"
+
+
 def test_pytest_integration_marker_is_registered():
     config = ROOT / "pytest.ini"
     text = config.read_text(encoding="utf-8")
