@@ -2519,16 +2519,30 @@ def test_load_session_keeps_completed_assistant_when_live_tail_not_prepared():
 
 
 def test_gateway_user_msg_timestamp_uses_pending_started_at():
-    """Review finding #2 (gateway timestamp parity): the persisted Gateway/active-turn
-    user row must be stamped with the turn's pending_started_at (via active_turn_identity),
-    not a fresh time.time() — otherwise the optimistic↔persisted timestamp match
-    fails on Gateway sessions.
+    """The Gateway user row must carry the captured turn-start timestamp.
+
+    Drive the real authority capture and materializer. A fresh wall-clock
+    stamp would diverge from the browser's server-issued pending_started_at
+    and break same-turn recovery matching.
     """
-    src = (REPO_ROOT / "api" / "streaming.py").read_text(encoding="utf-8")
-    # The active turn authority takes pending_started_at from session
-    assert "getattr(session, 'pending_started_at', None)" in src
-    # _materialize_active_turn_user sets timestamp from identity
-    assert "message['timestamp'] = identity['timestamp']" in src
+    from types import SimpleNamespace
+
+    from api.streaming import _active_turn_authority, _materialize_active_turn_user
+
+    session = SimpleNamespace(
+        session_id="s1",
+        pending_user_message="hello",
+        pending_started_at=1000.25,
+        pending_user_source="webui",
+        pending_attachments=[],
+        messages=[],
+    )
+    identity = _active_turn_authority(session, "stream-1", "fallback")
+    assert identity["timestamp"] == 1000.25, identity
+    row = _materialize_active_turn_user(identity, "fallback", "webui")
+    assert row["role"] == "user", row
+    assert row["content"] == "hello", row
+    assert row["timestamp"] == 1000.25, row
 
 
 def test_same_transcript_message_requires_text_match_on_equal_timestamp():
