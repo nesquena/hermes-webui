@@ -9977,9 +9977,20 @@ def _proved_sidebar_reconcile_floor(
                         proved_active = int(recorded_active)
                     except (TypeError, ValueError):
                         proved_active = None
-            if observed_active >= proved_total and (
-                proved_active is None or observed_active >= proved_active
-            ):
+            # The active rows the store holds are the only population the
+            # revalidation measures: compare them with the active rows
+            # recorded at proof time.  The proved visible total is clamped by
+            # the store's RAW row count and also covers display rows the
+            # store does not hold (sidecar-only rows), so it is not a bound
+            # on the active set and comparing against it would discard the
+            # proof of a store that never changed (#9497 r10).
+            if proved_active is not None:
+                holds = observed_active >= proved_active
+            else:
+                # No recorded active count for this proof: the proved total
+                # is the only bound left.
+                holds = observed_active >= proved_total
+            if holds:
                 return proved_total
             del _SIDEBAR_RECONCILE_PROVED[key]
             if proved_active is None:
