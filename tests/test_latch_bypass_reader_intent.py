@@ -28,34 +28,12 @@ from pathlib import Path
 
 import pytest
 
-from tests._jsfn import function_body, node_config
+from tests._jsfn import function_body, node_config, registration_body
 
 REPO = Path(__file__).resolve().parents[1]
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
 NODE, _node_available = node_config()
 _node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
-
-
-def _scroll_listener_registration() -> str:
-    """Return the full ``el.addEventListener('scroll',()=>{...});`` block.
-
-    Brace-walk the arrow-function body from its opening ``{`` back to depth 0,
-    then include the closing ``);``. The anchor is unique in ui.js.
-    """
-    anchor = "el.addEventListener('scroll',"
-    start = UI_JS.index(anchor)
-    brace = UI_JS.index("{", start)
-    depth = 0
-    for i in range(brace, len(UI_JS)):
-        ch = UI_JS[i]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                end = UI_JS.index(");", i)
-                return UI_JS[start:end + 2]
-    raise AssertionError("scroll listener registration not found")
 
 
 # Harness scaffold: element stub + every global the listener touches.
@@ -119,7 +97,7 @@ def _run_node(source: str) -> dict:
 def test_reader_wheel_up_through_fresh_latch_unpins():
     """Streaming chase keeps the latch fresh, but a reader's own wheel scroll-up
     must still reach the movedUp/unpin branch — this is the vibration fix."""
-    registration = _scroll_listener_registration()
+    registration = registration_body(UI_JS, "el.addEventListener('scroll',")
     source = f"""
     {_HARNESS_PRELUDE}
     {registration}
@@ -161,7 +139,7 @@ def test_reader_wheel_up_through_fresh_latch_unpins():
 def test_pure_programmatic_write_still_bails_without_reader_intent():
     """Contrast case: a chase/DOM write with NO recent reader intent must still
     short-circuit the listener (#1469/#1360/#1731 latch preservation)."""
-    registration = _scroll_listener_registration()
+    registration = registration_body(UI_JS, "el.addEventListener('scroll',")
     source = f"""
     {_HARNESS_PRELUDE}
     {registration}
@@ -193,7 +171,7 @@ def test_pure_programmatic_write_still_bails_without_reader_intent():
 @_node_tests
 def test_reader_touch_up_also_bypasses_the_latch():
     """Touch scroll-up (trackpad/mobile) carries the same intent bypass."""
-    registration = _scroll_listener_registration()
+    registration = registration_body(UI_JS, "el.addEventListener('scroll',")
     source = f"""
     {_HARNESS_PRELUDE}
     {registration}
@@ -230,7 +208,7 @@ def test_bail_expression_carries_all_three_intent_terms():
 
 def _offscreen_toolcall_chase_source() -> str:
     """Build a real chase + real scroll-listener harness for Joe's toolcall burst."""
-    registration = _scroll_listener_registration()
+    registration = registration_body(UI_JS, "el.addEventListener('scroll',")
     prelude = _HARNESS_PRELUDE.replace(
         "function _freshProgrammaticScrollActive() { return true; }",
         function_body(UI_JS, "_freshProgrammaticScrollActive"),

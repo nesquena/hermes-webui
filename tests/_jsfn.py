@@ -121,34 +121,8 @@ def _skip_template_expression(src: str, index: int) -> int:
     return index
 
 
-def function_body(src: str, name: str) -> str:
-    """Return the full ``function name(...) { ... }`` source text.
-
-    The result starts at the ``function`` keyword and ends at the matching
-    close brace, so callers can assert on either the signature or the body.
-    """
-    match = re.search(
-        rf"(?m)^\s*(?:async\s+)?function\s+{re.escape(name)}\s*\(", src
-    )
-    assert match is not None, f"{name} not found"
-    start = match.start()
-    # Skip the parameter list so a default value like ``options={}`` is not
-    # mistaken for the start of the function body.
-    paren = src.find("(", start)
-    assert paren != -1, f"{name} params not found"
-    pdepth = 0
-    close = -1
-    for idx in range(paren, len(src)):
-        if src[idx] == "(":
-            pdepth += 1
-        elif src[idx] == ")":
-            pdepth -= 1
-            if pdepth == 0:
-                close = idx
-                break
-    assert close != -1, f"{name} params did not close"
-    brace = src.find("{", close)
-    assert brace != -1, f"{name} body not found"
+def _braced_block_end(src: str, brace: int, label: str = "block") -> int:
+    """Return the index immediately after a lexical JavaScript block."""
     depth = 0
     i = brace
     n = len(src)
@@ -177,11 +151,55 @@ def function_body(src: str, name: str) -> str:
         if ch == "}":
             depth -= 1
             if depth == 0:
-                return src[start:i + 1]
+                return i + 1
             i += 1
             continue
         i += 1
-    raise AssertionError(f"{name} body not closed")
+    raise AssertionError(f"{label} not closed")
+
+
+def function_body(src: str, name: str) -> str:
+    """Return the full ``function name(...) { ... }`` source text.
+
+    The result starts at the ``function`` keyword and ends at the matching
+    close brace, so callers can assert on either the signature or the body.
+    """
+    match = re.search(
+        rf"(?m)^\s*(?:async\s+)?function\s+{re.escape(name)}\s*\(", src
+    )
+    assert match is not None, f"{name} not found"
+    start = match.start()
+    # Skip the parameter list so a default value like ``options={}`` is not
+    # mistaken for the start of the function body.
+    paren = src.find("(", start)
+    assert paren != -1, f"{name} params not found"
+    pdepth = 0
+    close = -1
+    for idx in range(paren, len(src)):
+        if src[idx] == "(":
+            pdepth += 1
+        elif src[idx] == ")":
+            pdepth -= 1
+            if pdepth == 0:
+                close = idx
+                break
+    assert close != -1, f"{name} params did not close"
+    brace = src.find("{", close)
+    assert brace != -1, f"{name} body not found"
+    end = _braced_block_end(src, brace, f"{name} body")
+    return src[start:end]
+
+
+def registration_body(src: str, anchor: str) -> str:
+    """Return a complete event-registration block using the shared lexer."""
+    start = src.find(anchor)
+    assert start != -1, f"registration anchor not found: {anchor}"
+    brace = src.find("{", start)
+    assert brace != -1, f"registration body not found: {anchor}"
+    end = _braced_block_end(src, brace, "registration body")
+    close = src.find(");", end)
+    assert close != -1, f"registration close not found: {anchor}"
+    return src[start:close + 2]
 
 
 def node_config():

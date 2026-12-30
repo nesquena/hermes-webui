@@ -7,16 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from tests._jsfn import (
-    _regex_can_start,
-    _skip_block_comment,
-    _skip_line_comment,
-    _skip_regex,
-    _skip_string,
-    _skip_template,
-    function_body,
-    node_config,
-)
+from tests._jsfn import function_body, node_config, registration_body
 
 ROOT = Path(__file__).resolve().parents[1]
 UI_JS = (ROOT / "static" / "ui.js").read_text(encoding="utf-8")
@@ -24,45 +15,9 @@ NODE, _node_available = node_config()
 _node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
 
 
-def _scroll_listener_registration(src: str) -> str:
-    """Extract the real scroll registration with a lexical brace walk."""
-    anchor = "el.addEventListener('scroll',()=>{"
-    start = src.index(anchor)
-    brace = src.index("{", start)
-    depth = 0
-    i = brace
-    while i < len(src):
-        ch = src[i]
-        nxt = src[i + 1] if i + 1 < len(src) else ""
-        if ch in ("'", '"'):
-            i = _skip_string(src, i, ch)
-            continue
-        if ch == "`":
-            i = _skip_template(src, i)
-            continue
-        if ch == "/" and nxt == "/":
-            i = _skip_line_comment(src, i)
-            continue
-        if ch == "/" and nxt == "*":
-            i = _skip_block_comment(src, i)
-            continue
-        if ch == "/" and nxt not in ("/", "*") and _regex_can_start(src, i):
-            i = _skip_regex(src, i)
-            continue
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                end = src.index(");", i) + 2
-                return src[start:end]
-        i += 1
-    raise AssertionError("scroll listener registration not found")
-
-
 @_node_tests
 def test_message_scroll_listener_rechecks_owner_before_deferred_writes():
-    registration = _scroll_listener_registration(UI_JS)
+    registration = registration_body(UI_JS, "el.addEventListener('scroll',")
     validator = function_body(UI_JS, "_scrollContentOwnerIsCurrent")
     template = r"""
 const S = {session:{session_id:'sess'}};
