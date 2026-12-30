@@ -2197,8 +2197,12 @@ function _messageHiddenBeforeCount(){
 function _isSessionEndlessScrollEnabled(){
   return window._sessionEndlessScrollEnabled===true;
 }
-function _wireMessageWindowLoadEarlierButton(){
-  const indicator=$('loadOlderIndicator');
+function _wireMessageWindowLoadEarlierButton(root){
+  // renderMessages may build `inner` off-DOM before _commitSwapInPlace().
+  // Wire that exact tree; a global lookup can target the previous live button.
+  const indicator=root&&typeof root.querySelector==='function'
+    ? root.querySelector('#loadOlderIndicator')
+    : $('loadOlderIndicator');
   if(!indicator) return;
   indicator.onclick=()=>{
     if(typeof _loadOlderMessages==='function') _loadOlderMessages();
@@ -24552,7 +24556,7 @@ function renderMessages(options){
       _rehydrateTransparentStreamDom(inner);
       _rehydrateDeferredWorklogsFromCache(inner);
       if(typeof _syncExtensionMessageActionSlots==='function') _syncExtensionMessageActionSlots(inner);
-      _wireMessageWindowLoadEarlierButton();
+      _wireMessageWindowLoadEarlierButton(inner);
       if(typeof _applySessionNavigationPrefs==='function') _applySessionNavigationPrefs();
       try{
       if(typeof highlightCode==='function') highlightCode(inner);
@@ -24795,7 +24799,7 @@ function renderMessages(options){
       ? `Load earlier messages (${serverOlderCount} older)`
       : (typeof t==='function'?t('load_older_messages'):'Load earlier messages');
     inner.appendChild(indicator);
-    _wireMessageWindowLoadEarlierButton();
+    _wireMessageWindowLoadEarlierButton(inner);
     // Keep the settled compacted-context card immediately visible in a long,
     // tail-loaded conversation. Put it in flow (not inside an old tool turn).
     referenceNodePinnedAtTop=_pinSettledCompressionReferenceAtTop(inner,referenceNode,referenceMessageRawIdx);
