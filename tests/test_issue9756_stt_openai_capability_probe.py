@@ -132,18 +132,78 @@ def test_agent_v104_explicit_openai_unavailable_reason_none_reports_available():
 
 
 def test_agent_v104_explicit_nous_normalizes_to_openai():
+    called = []
+
+    def reason():
+        called.append(True)
+        return None
+
     stt = _stt_module(
         config={"provider": "nous"},
-        unavailable_reason=lambda: None,
+        unavailable_reason=reason,
+        nous_stt_ready=lambda: True,
         explicit_selection=lambda cfg: "openai" if str(cfg.get("provider", "")).lower() == "nous" else cfg.get("provider"),
     )
     assert _stt_provider_capability_from_module(stt) == (True, "openai")
+    assert called == []
 
     stt_unavail = _stt_module(
         config={"provider": "nous"},
-        unavailable_reason=lambda: "Nous Tool Gateway unavailable",
+        unavailable_reason=reason,
+        nous_stt_ready=lambda: False,
     )
     assert _stt_provider_capability_from_module(stt_unavail) == (False, "openai")
+    assert called == []
+
+
+def test_agent_v104_use_gateway_and_raw_nous_selection_stay_passive(monkeypatch):
+    """Managed Nous configs must never invoke _openai_audio_unavailable_reason()."""
+    called = []
+
+    def reason():
+        called.append(True)
+        return None
+
+    stt_gateway = _stt_module(
+        config={"provider": "openai", "use_gateway": True},
+        unavailable_reason=reason,
+        nous_stt_ready=lambda: False,
+    )
+    assert _stt_provider_capability_from_module(stt_gateway) == (False, "openai")
+    assert called == []
+
+    fake_helpers = types.ModuleType("tools.tool_backend_helpers")
+    fake_helpers.__dict__["read_selection"] = lambda section: "nous" if section == "stt" else None
+    monkeypatch.setitem(sys.modules, "tools.tool_backend_helpers", fake_helpers)
+
+    stt_raw_nous = _stt_module(
+        config={"provider": "openai"},
+        unavailable_reason=reason,
+        nous_stt_ready=lambda: True,
+    )
+    assert _stt_provider_capability_from_module(stt_raw_nous) == (True, "openai")
+    assert called == []
+
+
+def test_agent_v104_raw_unset_selection_stays_passive(monkeypatch):
+    """When raw config has no stt selection, _openai_audio_unavailable_reason() hits managed auth."""
+    called = []
+
+    def reason():
+        called.append(True)
+        return None
+
+    fake_helpers = types.ModuleType("tools.tool_backend_helpers")
+    fake_helpers.__dict__["read_selection"] = lambda section: None
+    monkeypatch.setitem(sys.modules, "tools.tool_backend_helpers", fake_helpers)
+
+    stt = _stt_module(
+        config={"provider": "openai"},
+        unavailable_reason=reason,
+        nous_stt_ready=lambda: False,
+    )
+    assert _stt_provider_capability_from_module(stt) == (False, "openai")
+    assert called == []
 
 
 def test_agent_v104_autodetect_selects_openai_only_when_nous_stt_ready():

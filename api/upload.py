@@ -753,12 +753,42 @@ def _stt_provider_capability_from_module(stt):
             or explicit_selection_helper is not None
         )
 
+        _NO_RAW_SELECTION = object()
+
+        def _read_raw_stt_selection():
+            try:
+                from tools.tool_backend_helpers import read_selection
+            except Exception:
+                return _NO_RAW_SELECTION
+            if not callable(read_selection):
+                return _NO_RAW_SELECTION
+            try:
+                return read_selection("stt")
+            except Exception:
+                return None
+
+        def uses_managed_nous_openai():
+            raw_configured = str(cfg_dict.get("provider") or "").strip().lower()
+            if raw_configured == "nous" or bool(cfg_dict.get("use_gateway")):
+                return True
+            raw_selection = _read_raw_stt_selection()
+            if raw_selection is _NO_RAW_SELECTION:
+                return False
+            return raw_selection is None or str(raw_selection).strip().lower() == "nous"
+
         def has_openai_audio():
             if legacy_openai_helper is not None:
                 try:
                     return bool(legacy_openai_helper())
                 except Exception:
                     return False
+            # On Agent >= v1.0.4, `_openai_audio_unavailable_reason()` calls
+            # `resolve_managed_tool_gateway()` (which may actively read/refresh
+            # Nous tokens) when the persisted selection is `"nous"` or unset.
+            # Keep the capability probe passive by using `_nous_stt_ready()` on
+            # every managed-Nous path (#9756).
+            if uses_v104_policy and uses_managed_nous_openai():
+                return has_nous_stt_ready()
             if openai_unavailable_reason is not None:
                 try:
                     return openai_unavailable_reason() is None
