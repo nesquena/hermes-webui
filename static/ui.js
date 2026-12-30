@@ -27197,6 +27197,13 @@ function _refreshToolCardRowInPlace(existing,replacement){
     // Preserve those attached nodes and replace just the detail contents.
     syncState(oldCard,newCard);
     sync(oldHeader,newHeader);
+    // The progress bar is a sibling of the header and detail. Preserve the
+    // shell without leaving its running 60% state behind on completion.
+    const oldProgress=oldCard.querySelector('.transparent-event-progress');
+    const newProgress=newCard.querySelector('.transparent-event-progress');
+    if(oldProgress&&newProgress) sync(oldProgress,newProgress);
+    else if(oldProgress) oldProgress.remove();
+    else if(newProgress) oldCard.appendChild(newProgress.cloneNode(true));
     syncState(oldDetail,newDetail);
     oldDetail.innerHTML=newDetail.innerHTML;
   }
