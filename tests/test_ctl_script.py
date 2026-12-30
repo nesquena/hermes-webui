@@ -539,6 +539,34 @@ def test_start_allows_alternate_port_while_launchd_job_runs_on_default(tmp_path)
             sleeper.kill()
 
 
+@pytest.mark.parametrize("source", ["repo", "tilde", "shell", "disabled"])
+def test_ctl_resolves_home_before_opening_logs(tmp_path, source):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _seed_ctl_repo(repo)
+    custom = tmp_path / "custom home"
+    setting = "~/custom home" if source == "tilde" else bash_path(custom)
+    (repo / ".env").write_text(f'HERMES_HOME="{setting}"\n', encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_")}
+    env["HOME"] = bash_path(tmp_path)
+    expected = custom
+    if source == "shell":
+        expected = tmp_path / "explicit"
+        env["HERMES_HOME"] = bash_path(expected)
+    elif source == "disabled":
+        expected = tmp_path / ".hermes"
+        env["HERMES_WEBUI_NO_DOTENV"] = "1"
+
+    subprocess.run(
+        ["bash", str(repo / "ctl.sh"), "logs", "--no-follow"],
+        cwd=repo, env=env, check=True, timeout=10,
+    )
+    assert (expected / "webui.log").is_file()
+    assert (expected / "webui").is_dir()
+    if source != "disabled":
+        assert not (tmp_path / ".hermes").exists()
+
+
 def test_logs_supports_non_following_line_count(tmp_path):
     hermes_home = tmp_path / ".hermes"
     hermes_home.mkdir()
