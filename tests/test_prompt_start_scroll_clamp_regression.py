@@ -1,10 +1,9 @@
-"""Regression coverage for the prompt-start pinned scroll collapse.
+"""Behavioral regressions for prompt-start and streaming scroll transitions.
 
-The live transition is a pinned reader at the old tail, followed by a busy
-optimistic render with activeStreamId still null. The full transcript wipe can
-make the browser clamp scrollTop without a JavaScript write; the post-render
-path must treat that handoff as streaming and must not replace the chase with
-an instant snap.
+These tests execute the production JavaScript rather than only looking for
+source strings. The full-render browser geometry check is in
+``browser_full_render_scroll_guard.py``; each mutation control below proves the
+behavioral assertion can detect the corresponding regression.
 """
 import json
 import re
@@ -14,73 +13,148 @@ from pathlib import Path
 import pytest
 
 from tests._jsfn import function_body as _extract_fn, node_config
+from tests.test_issue9237_forced_skill_retry import (
+    HARNESS as SEND_HARNESS,
+    SEND_SRC,
+    CURRENT_PANE_SRC,
+    DRAFT_HELPERS_SRC,
+    RECOVER_AND_RESTORE_SRC,
+    DEFAULT_TITLE_SRC,
+    EDITOR,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 UI_JS = (ROOT / "static" / "ui.js").read_text(encoding="utf-8")
-MESSAGES_JS = (ROOT / "static" / "messages.js").read_text(encoding="utf-8")
 NODE, _node_available = node_config()
 _node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
 
 
-def _compact(source: str) -> str:
-    return re.sub(r"\s+", "", source)
+def _run_node(source: str) -> dict:
+    proc = subprocess.run([NODE, "-e", source], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def _handoff_run(mutate_instant=False):
+    """Execute the real prompt-start render decision and scroll wrappers."""
+    scroll_after = _extract_fn(UI_JS, "_scrollAfterMessageRender")
+    scroll_if = _extract_fn(UI_JS, "scrollIfPinned")
+    settle = _extract_fn(UI_JS, "_settleMessageScrollToBottom")
+    set_bottom = _extract_fn(UI_JS, "_setMessageScrollToBottom")
+    if mutate_instant:
+        old = "_settleMessageScrollToBottom(false)"
+        assert old in scroll_if
+        scroll_if = scroll_if.replace(old, "_settleMessageScrollToBottom(true, true)")
+    script = f"""
+const moves=[]; const writes=[];
+let top=121392.75;
+const el={{scrollHeight:122215,clientHeight:822,get scrollTop(){{return top;}},set scrollTop(v){{writes.push(v);top=v;}}}};
+function $(id){{return id==='messages'?el:null;}}
+const document={{getElementById(id){{return null;}}}};
+const window={{_autoScrollFollow:true}};
+const S={{busy:true,activeStreamId:null,session:{{session_id:'sid'}}}};
+let _messageUserUnpinned=false; let _scrollPinned=true; let _nearBottomCount=0;
+let _smoothFollowRAF=0;
+let _bottomSettleToken=0; let _settleRAF=0; let _settleRO=null;
+let _settleTimer=null; let _settleFinalTimer=null;
+function cancelAnimationFrame(){{}}
+function _recentNonMessageScrollIntent(){{return false;}}
+function _moveMessages(target,opts){{moves.push({{target,opts}});if(opts.instant){{writes.push(target);top=target;}}}}
+{scroll_after}
+{scroll_if}
+{settle}
+{set_bottom}
+_scrollAfterMessageRender(false,{{top:127677,bottom:0,scrollHeight:128499,pinned:true,userUnpinned:false}});
+console.log(JSON.stringify({{moves,writes,top}}));
+"""
+    return _run_node(script)
 
 
 @_node_tests
 def test_busy_handoff_uses_streaming_follow_not_idle_snap():
-    """busy=true/activeStreamId=null is a prompt-start handoff, not idle."""
-    fn_src = _extract_fn(UI_JS, "_scrollAfterMessageRender")
-    script = f"""
-const calls=[]; const writes=[];
-const el={{scrollTop:121392.75,scrollHeight:122215,clientHeight:822}};
-function $(id){{return id==='messages'?el:null;}}
-const document={{getElementById:id=>id==='messages'?el:null}};
-const S={{busy:true,activeStreamId:null}};
-let _messageUserUnpinned=false; let _scrollPinned=true; let _nearBottomCount=0;
-let _lastScrollTop=0; let _lastMessageClientHeight=0;
-function scrollIfPinned(){{calls.push('scrollIfPinned');}}
-function _restoreMessageScrollSnapshot(){{calls.push('restore');}}
-function _maybeShowNewMessageScrollCue(){{}}
-function _settleMessageScrollToBottom(){{calls.push('settle');}}
-function scrollToBottom(){{calls.push('scrollToBottom');}}
-function _smoothFollowBottom(){{calls.push('smooth');}}
-{fn_src}
-_scrollAfterMessageRender(false,{{top:127677,bottom:0,scrollHeight:128499,pinned:true,userUnpinned:false}});
-console.log(JSON.stringify({{calls,writes,top:el.scrollTop}}));
-"""
-    # Capture the real setter without depending on a DOM implementation.
-    script = script.replace(
-        "const el={scrollTop:121392.75,scrollHeight:122215,clientHeight:822};",
-        "let top=121392.75; const el={get scrollTop(){return top;},set scrollTop(v){writes.push(v);top=v;},scrollHeight:122215,clientHeight:822};",
-    )
-    proc = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
-    assert proc.returncode == 0, proc.stderr
-    result = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert result["calls"] == ["scrollIfPinned"], result
+    """busy=true/activeStreamId=null must use a chase, not a hard write."""
+    result = _handoff_run()
+    assert len(result["moves"]) == 1, result
+    options = result["moves"][0]["opts"]
+    assert options["instant"] is False, result
+    assert options["chase"] is True, result
     assert result["writes"] == [], result
 
 
-def test_full_render_arms_height_guard_before_pinned_wipe():
-    """The full wipe must use the existing msgInner height guard while streaming."""
-    body = _compact(_extract_fn(UI_JS, "renderMessages"))
-    guard = "const_fullRenderScrollGuard="
-    assert guard in body, "full render does not arm a pinned streaming height guard"
-    assert body.index(guard) < body.index("inner.innerHTML=''"), "guard must be armed before the wipe"
-    assert "_releaseFullRenderScrollGuard" in body, "the temporary height guard must be released"
-    assert "requestAnimationFrame" in body, "release must be deferred to the existing frame boundary"
+@_node_tests
+def test_handoff_regression_detects_an_instant_snap_mutation():
+    """The same harness must detect a mutation that forces an instant bottom."""
+    result = _handoff_run(mutate_instant=True)
+    assert result["moves"][0]["opts"]["instant"] is True, result
+    assert result["writes"], result
 
 
-def test_optimistic_send_does_not_force_instant_bottom_snap():
-    """The optimistic send must use the smooth follow/chase API, not a hard snap."""
-    body = _extract_fn(MESSAGES_JS, "send")
-    assert "_setMessageScrollToBottom(true)" not in body
-    assert "_setMessageScrollToBottom(false)" in body
+def _send_scroll_run(mutate_instant=False):
+    """Run the real send() VM harness and record its post-render scroll call."""
+    send_src = SEND_SRC
+    if mutate_instant:
+        old = "_setMessageScrollToBottom(false)"
+        assert old in send_src
+        send_src = send_src.replace(old, "_setMessageScrollToBottom(true)")
+    script = (
+        SEND_HARNESS.replace("__STEPS__", json.dumps([{"type": "hello"}, {"send": True, "start": "ok"}]))
+        .replace("__EDITOR__", json.dumps(EDITOR))
+        .replace("__DEFAULT_TITLE__", DEFAULT_TITLE_SRC)
+        .replace("__CURRENT_PANE__", CURRENT_PANE_SRC)
+        .replace("__DRAFT_HELPERS__", DRAFT_HELPERS_SRC)
+        .replace("__RECOVER_AND_RESTORE__", RECOVER_AND_RESTORE_SRC)
+        .replace("__SEND__", send_src)
+    )
+    script = script.replace(
+        "function renderMessages(){}",
+        "function renderMessages(){rec('renderMessages',{busy:S.busy,activeStreamId:S.activeStreamId});}",
+    )
+    script = script.replace(
+        "function setBusy(value){ S.busy = value; }",
+        "function setBusy(value){ rec('setBusy',value); S.busy = value; }",
+    )
+    script = script.replace("function clearLiveToolCards(){}", "function clearLiveToolCards(){rec('clearLiveToolCards');}")
+    script = script.replace(
+        "async function send(){",
+        """let _scrollPinned=true;
+let _messageUserUnpinned=false;
+function _appendProvisionalUserRow(){rec('appendProvisional');}
+function _yieldToPaint(){return Promise.resolve();}
+function _stripProvisionalUserRows(){rec('stripProvisional');}
+function _setMessageScrollToBottom(value){rec('scrollBottom',value);}
+function _captureMessageScrollSnapshot(){return {pinned:true,userUnpinned:false};}
+function _prepareLiveAnchorScrollRebuildGuard(){return {release:null};}
+async function send(){""",
+        1,
+    )
+    return _run_node(script)
 
 
 @_node_tests
-def test_detached_tail_spacer_is_not_subtracted_from_real_tail():
-    """A wipe detaches the spacer; its recorded height is not real content."""
+def test_optimistic_send_uses_smooth_follow_after_busy_handoff():
+    """The optimistic render is busy with no stream ID and must glide."""
+    result = _send_scroll_run()
+    render = next(c for c in result["calls"] if c["name"] == "renderMessages")
+    assert render["args"][0]["busy"] is True, result
+    assert render["args"][0]["activeStreamId"] is None, result
+    scroll = [c["args"][0] for c in result["calls"] if c["name"] == "scrollBottom"]
+    assert scroll == [False], result
+
+
+@_node_tests
+def test_optimistic_send_regression_detects_instant_snap_mutation():
+    result = _send_scroll_run(mutate_instant=True)
+    scroll = [c["args"][0] for c in result["calls"] if c["name"] == "scrollBottom"]
+    assert scroll == [True], result
+
+
+def _tail_floor_run(mutate_detached_spacer=False):
+    """Execute the real tail-follower with an attached/detached spacer wipe."""
     fn_src = _extract_fn(UI_JS, "_smoothFollowBottom")
+    if mutate_detached_spacer:
+        old = "const _spacerHNow2=_spacerAttached?_spacerHNow:0;"
+        assert old in fn_src
+        fn_src = fn_src.replace(old, "const _spacerHNow2=_spacerHNow;")
     constants = "\n".join(
         re.findall(r"^(?:const GLIDE_[A-Z_]+|const READER_DIRECTION_WINDOW_MS)\s*=\s*[\d.]+;", UI_JS, re.M)
     )
@@ -114,17 +188,29 @@ const el={{
 }};
 Object.defineProperty(el,'scrollTop',{{get(){{return this._scrollTop;}},set(v){{const maxTop=Math.max(0,this.scrollHeight-this.clientHeight);this._scrollTop=Math.max(0,Math.min(v,maxTop));}}}});
 _smoothFollowBottom(el);
-// The render wipe detaches the 40px spacer and the browser clamps to 660.
 el.__spacerAttached=false;spacer.parentNode=null;el._scrollTop=660;
+const detachedBeforeFrame=!el.__spacerAttached;
 frame();
-const afterWipe={{floor:el.__smoothTailFloor,spacerH:el.__tailFloorSpacerH||0,attached:el.__spacerAttached,top:el.scrollTop}};
+const afterWipe={{floor:el.__smoothTailFloor,spacerH:el.__tailFloorSpacerH||0,attached:el.__spacerAttached,detachedBeforeFrame,top:el.scrollTop}};
 frame();
 const afterRecovery={{floor:el.__smoothTailFloor,spacerH:el.__tailFloorSpacerH||0,attached:el.__spacerAttached,top:el.scrollTop}};
 console.log(JSON.stringify({{afterWipe,afterRecovery}}));
 """
-    proc = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
-    assert proc.returncode == 0, proc.stderr
-    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    return _run_node(script)
+
+
+@_node_tests
+def test_detached_tail_spacer_is_not_subtracted_from_real_tail():
+    result = _tail_floor_run()
     assert result["afterWipe"]["floor"] == 700, result
     assert result["afterWipe"]["spacerH"] == 40, result
+    assert result["afterWipe"]["detachedBeforeFrame"] is True, result
     assert result["afterRecovery"]["top"] == 700, result
+    assert result["afterRecovery"]["spacerH"] == 40, result
+
+
+@_node_tests
+def test_tail_spacer_regression_detects_detached_spacer_mutation():
+    result = _tail_floor_run(mutate_detached_spacer=True)
+    wipe = result["afterWipe"]
+    assert wipe["spacerH"] != 40, result
