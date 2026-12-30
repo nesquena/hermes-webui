@@ -185,3 +185,36 @@ def test_edit_preserves_parallel_model_rows_when_display_text_differs():
     assert [row["content"] for row in session.context_messages] == [
         "question with attachment", "original answer",
     ]
+
+
+def test_edit_repeated_reply_with_mixed_metadata_keeps_only_first_turn():
+    # Two assistant replies share the same text; the first carries an id only in
+    # context_messages and a timestamp only in display messages. Keeping the
+    # first turn must leave only that turn in both histories.
+    messages = [
+        {"role": "user", "content": "prompt-1", "timestamp": 1.0},
+        {"role": "assistant", "content": "same reply", "timestamp": 2.0},
+        {"role": "user", "content": "prompt-2", "timestamp": 3.0},
+        {"role": "assistant", "content": "same reply", "timestamp": 4.0},
+    ]
+    context_messages = [
+        {"role": "user", "content": "prompt-1", "id": "u1"},
+        {"role": "assistant", "content": "same reply", "id": "a1"},
+        {"role": "user", "content": "prompt-2", "id": "u2"},
+        {"role": "assistant", "content": "same reply", "id": "a2"},
+    ]
+    session = Session(
+        session_id="repeated-mixed-meta-9745",
+        messages=messages,
+        context_messages=context_messages,
+    )
+
+    truncate_session_at_keep(session, 2)
+
+    assert len(session.messages) == 2
+    assert [row["content"] for row in session.messages] == ["prompt-1", "same reply"]
+    assert session.messages[1]["timestamp"] == 2.0
+    assert len(session.context_messages) == 2
+    assert [row["content"] for row in session.context_messages] == ["prompt-1", "same reply"]
+    assert session.context_messages[1]["id"] == "a1"
+
