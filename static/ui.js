@@ -20883,7 +20883,12 @@ function _refreshTransparentLiveRow(existing, node, opts){
   }
   const newHtml = node.innerHTML || '';
   const htmlChanged = existing.innerHTML !== newHtml;
-  if(htmlChanged) existing.innerHTML = newHtml;
+  // Preview/status text updates must not replace the card and header DOM.
+  // Use the shared reconciler first and retain the legacy write only for
+  // structural changes or non-tool rows it cannot handle.
+  const refreshedInPlace=htmlChanged&&typeof _refreshToolCardRowInPlace==='function'&&
+    _refreshToolCardRowInPlace(existing,node);
+  if(htmlChanged&&!refreshedInPlace) existing.innerHTML = newHtml;
   _rehydrateTransparentLiveRow(existing, node, preservedState);
   if(opts.preserveEventAt){
     const header = existing.querySelector ? existing.querySelector('.tool-card-header,.thinking-card-header') : null;
@@ -27140,7 +27145,15 @@ function _refreshToolCardRowInPlace(existing,replacement){
       const ac=classes(a),bc=classes(b);
       if(ac.size!==bc.size||!Array.from(ac).every(name=>bc.has(name))) return false;
     }
-    const ac=children(a),bc=children(b);
+    let ac=children(a),bc=children(b);
+    const optionalName=a===oldCard?'tool-card-detail':a===oldHeader?'tool-card-toggle':null;
+    if(optionalName){
+      const hasOptional=nodes=>nodes.some(child=>child.nodeType===1&&child.classList&&child.classList.contains(optionalName));
+      if(hasOptional(ac)!==hasOptional(bc)){
+        ac=ac.filter(child=>!(child.nodeType===1&&child.classList&&child.classList.contains(optionalName)));
+        bc=bc.filter(child=>!(child.nodeType===1&&child.classList&&child.classList.contains(optionalName)));
+      }
+    }
     const aElements=ac.filter(child=>child.nodeType===1),bElements=bc.filter(child=>child.nodeType===1);
     // A leaf may gain or lose its text node (for example, Running -> empty
     // transparent status badge). That is a text update, not a structural change.
@@ -27190,7 +27203,36 @@ function _refreshToolCardRowInPlace(existing,replacement){
     }
     for(let i=0;i<ac.length;i++) sync(ac[i],bc[i]);
   };
+  const reconcileOptional=(a,b,name)=>{
+    const ac=children(a),bc=children(b);
+    const aNode=ac.find(child=>child.nodeType===1&&child.classList&&child.classList.contains(name));
+    const bNode=bc.find(child=>child.nodeType===1&&child.classList&&child.classList.contains(name));
+    if(aNode&&!bNode){
+      if(typeof aNode.remove!=='function') return false;
+      aNode.remove();
+      return true;
+    }
+    if(!aNode&&bNode){
+      if(typeof bNode.cloneNode!=='function') return false;
+      const next=bNode.nextElementSibling;
+      let reference=null;
+      if(next){
+        reference=children(a).find(child=>child.nodeType===1&&child.tagName===next.tagName&&
+          (child.getAttribute('class')||'')===(next.getAttribute('class')||''));
+      }
+      if(reference){
+        if(typeof a.insertBefore!=='function') return false;
+        a.insertBefore(bNode.cloneNode(true),reference);
+      }else{
+        if(typeof a.appendChild!=='function') return false;
+        a.appendChild(bNode.cloneNode(true));
+      }
+    }
+    return true;
+  };
   if(cardCompatible){
+    if(!reconcileOptional(oldCard,newCard,'tool-card-detail')||
+       !reconcileOptional(oldHeader,newHeader,'tool-card-toggle')) return false;
     sync(oldCard,newCard);
   }else{
     // The shell and header are compatible; only the detail structure changed.
