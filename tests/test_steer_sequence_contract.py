@@ -1,7 +1,7 @@
 """Regression tests for the accepted/drained/leftover steer sequence contract."""
 import json
 import re
-from tests._jsfn import node_config
+from tests._jsfn import function_body, node_config
 import subprocess
 import threading
 from pathlib import Path
@@ -179,12 +179,6 @@ def test_completion_returns_never_drained_steer_as_leftover(worker_scene):
     assert leftovers == ["a whole sentence that was never processed"], leftovers
 
 
-def _javascript_function(source, name):
-    start = source.index(f"function {name}(")
-    end = source.find("\nfunction ", start + 1)
-    return source[start:end if end >= 0 else len(source)]
-
-
 @pytest.mark.skipif(not NODE_AVAILABLE, reason="node not available")
 def test_leftover_cannot_be_promoted_by_stale_drain_flag():
     commands = (REPO_ROOT / "static" / "commands.js").read_text(encoding="utf-8")
@@ -193,7 +187,7 @@ def test_leftover_cannot_be_promoted_by_stale_drain_flag():
         "_showSteerIndicator",
         "_reappendSteerIndicator",
     ]
-    functions = "\n".join(_javascript_function(commands, name) for name in names)
+    functions = "\n".join(function_body(commands, name) for name in names)
     driver = r"""
 global.window = { _steerPending: [], _steerDrainPromoted: new Set() };
 global.S = { session: { session_id: 'sess' }, activeStreamId: 'stream', busy: true, messages: [] };
@@ -240,7 +234,7 @@ process.stdout.write(JSON.stringify({
 @pytest.mark.skipif(not NODE_AVAILABLE, reason="node not available")
 def test_leftover_reconciliation_preserves_owned_draft():
     commands = (REPO_ROOT / "static" / "commands.js").read_text(encoding="utf-8")
-    function = _javascript_function(commands, "_steerReconcileLeftover")
+    function = function_body(commands, "_steerReconcileLeftover")
     driver = r"""
 const _steerUncertainBySid = new Map();
 const _steerAcceptedBySid = new Map();

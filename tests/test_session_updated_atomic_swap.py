@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._jsfn import function_body
+
 ROOT = Path(__file__).resolve().parents[1]
 NODE = shutil.which("node") or str(Path.home() / ".local/bin/node")
 NODE_AVAILABLE = Path(NODE).exists()
@@ -29,11 +31,7 @@ def _sessions_source() -> str:
 
 def test_commit_helper_replaces_rows_without_an_empty_intermediate():
     source = _render_source()
-    start = source.find("function _commitMessageRenderSwap(")
-    assert start >= 0, "atomic render-swap helper is missing"
-    end = source.find("\nfunction renderMessages(", start)
-    assert end > start, "renderMessages boundary not found"
-    helper = source[start:end]
+    helper = function_body(source, "_commitMessageRenderSwap")
     script = f"""
 const assert = require('assert');
 {helper}
@@ -76,10 +74,7 @@ def test_idle_keep_stale_refresh_requests_atomic_swap():
 
 def test_render_commits_detached_rows_before_scroll_and_postprocessing():
     source = _render_source()
-    start = source.find("function renderMessages(")
-    assert start >= 0
-    end = source.find("\nfunction ", start + 1)
-    body = source[start:end]
+    body = function_body(source, "renderMessages")
     assert "let inner=_swapInPlace?document.createElement('div'):_msgInnerHost;" in body
     assert "_msgInnerHost.replaceChildren" not in body, "swap should be encapsulated in the tested helper"
     assert "inner=_commitMessageRenderSwap(_msgInnerHost,inner);" in body
