@@ -9129,6 +9129,27 @@ def _static_models_catalog_without_live_probes() -> dict:
 _CREDENTIAL_POOL_CACHE: dict[tuple[str, str], tuple[float, "CredentialPool"]] = {}  # noqa: F821  forward-ref string annotation, resolved at runtime  # (profile_tag, pid) -> (ts, pool)
 
 
+def _credential_pool_eviction_keys(provider_id: str) -> set[str]:
+    """Credential-cache keys to evict for *provider_id*.
+
+    Named custom providers' pool entries live under ``custom:<slug>`` while
+    bare-slug readers cache under the bare spelling, so a credential change
+    for one must evict BOTH spellings (plus each key's alias-resolved form),
+    all scoped to the caller's profile tag by the callers.
+    """
+    pid = str(provider_id or "").strip().lower()
+    if not pid:
+        return set()
+    bare = pid.removeprefix("custom:")
+    keys = {pid, bare, "custom:" + bare} if bare else {pid}
+    for key in tuple(keys):
+        try:
+            keys.add(str(_resolve_provider_alias(key) or "").strip().lower())
+        except Exception:
+            pass
+    return {key for key in keys if key}
+
+
 def _credential_pool_profile_tag() -> str:
     """Active-profile identity for the credential-pool cache key.
 
@@ -9155,17 +9176,55 @@ def _pool_has_credentials(pool) -> bool:
     return bool(pool.entries() if hasattr(pool, "entries") else [])
 
 
+def _pid_is_builtin_or_plugin_provider(pid: str) -> bool:
+    """True when *pid* — or its alias-resolved canonical form — is a built-in
+    WebUI provider id or a registered model-provider plugin id.
+
+    Normalized aliases count: ``zhipu`` resolves to built-in ``zai`` via
+    ``_resolve_provider_alias``, so a named custom provider called ``zhipu``
+    must be treated exactly like one called ``zai``. Built-ins come from the
+    static ``_PROVIDER_DISPLAY`` / ``_PROVIDER_MODELS`` tables plus the
+    generic ``custom`` id; plugin ids come from the registered plugin
+    registry (``api.plugin_providers``).
+    """
+    candidate = (pid or "").strip().lower()
+    if not candidate or candidate.startswith("custom:"):
+        return False
+    candidates = {candidate}
+    try:
+        candidates.add(str(_resolve_provider_alias(candidate) or "").strip().lower())
+    except Exception:
+        pass
+    for cand in candidates:
+        if not cand:
+            continue
+        if cand == "custom" or cand in _PROVIDER_DISPLAY or cand in _PROVIDER_MODELS:
+            return True
+        try:
+            if _is_plugin_model_provider(cand):
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def _pid_is_named_custom_provider_slug(pid: str) -> bool:
     """True when *pid* (bare, no ``custom:`` prefix) matches a named entry
     in config.yaml's ``custom_providers[]``.
 
-    Built-in provider IDs (``openai``, ``anthropic``) and plugin IDs are
-    deliberately not covered: a bare built-in provider with no credentials
-    of its own must not fall back to ``custom:<pid>`` and borrow a named
+    Built-in provider IDs (``openai``, ``anthropic``), registered plugin IDs,
+    and their normalized aliases are excluded even when a custom provider
+    name collides with them: a bare built-in/plugin pid with no credentials
+    of its own must not fall back to ``custom:<pid>`` and borrow a colliding
     custom provider's keys under the same name.
     """
     pid = (pid or "").strip().lower()
     if not pid or pid.startswith("custom:"):
+        return False
+    if _pid_is_builtin_or_plugin_provider(pid):
+        # Colliding custom name (e.g. a private proxy registered as
+        # ``openrouter``): the bare built-in/plugin pid keeps reporting
+        # unconfigured rather than borrowing the custom pool.
         return False
     try:
         return bool(_named_custom_provider_slug_for_provider(pid, None))
@@ -10741,8 +10800,11 @@ def _invalidate_models_catalog_epoch(*, delete_disk: bool = True, provider_id: s
                 _CREDENTIAL_POOL_CACHE.clear()
             else:
                 tag = _credential_pool_profile_tag()
-                _CREDENTIAL_POOL_CACHE.pop((tag, provider_id), None)
-                _CREDENTIAL_POOL_CACHE.pop((tag, _resolve_provider_alias(provider_id)), None)
+                for _evict_key in _credential_pool_eviction_keys(provider_id):
+                    # Evict both the bare slug and its custom:-prefixed form
+                    # (plus alias forms) so a removed custom credential cannot
+                    # keep reporting configured via the surviving spelling.
+                    _CREDENTIAL_POOL_CACHE.pop((tag, _evict_key), None)
             _cache_build_in_progress = False
             _cache_build_cv.notify_all()
             if delete_disk:
@@ -10785,8 +10847,11 @@ def invalidate_credential_pool_cache(provider_id: str):
     global _CREDENTIAL_POOL_CACHE
     with _available_models_cache_lock:
         _cp_tag = _credential_pool_profile_tag()
-        _CREDENTIAL_POOL_CACHE.pop((_cp_tag, provider_id), None)
-        _CREDENTIAL_POOL_CACHE.pop((_cp_tag, _resolve_provider_alias(provider_id)), None)
+        for _evict_key in _credential_pool_eviction_keys(provider_id):
+            # Evict both the bare slug and its custom:-prefixed form (plus
+            # alias forms) so a removed custom credential cannot keep
+            # reporting configured via the surviving spelling.
+            _CREDENTIAL_POOL_CACHE.pop((_cp_tag, _evict_key), None)
     try:
         # api.providers imports from api.config; keep this lazy to avoid
         # import-cycle/module-initialization issues.

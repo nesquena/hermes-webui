@@ -207,6 +207,196 @@ def test_fallback_also_runs_on_expired_cache_refresh(monkeypatch, cfg_custom):
     assert payloads[0].get("label") == "refreshed"
 
 
+def test_builtin_colliding_custom_name_does_not_fallback(monkeypatch):
+    """A custom provider *named after a built-in id* (``openrouter``, a
+    private proxy) must not make the built-in OpenRouter borrow its pool:
+    the bare ``openrouter`` pid reports no credentials and ``custom:openrouter``
+    is never consulted."""
+    import api.config as config
+
+    looked_up = []
+    data = {
+        "openrouter": [],
+        "custom:openrouter": [{"label": "proxy-key"}],
+    }
+
+    def _fake(pid):
+        looked_up.append(pid)
+        return _MinimalPool(data.get(pid, []))
+
+    fake_agent = types.ModuleType("agent")
+    fake_cp = types.ModuleType("agent.credential_pool")
+    fake_cp.load_pool = _fake
+    fake_agent.credential_pool = fake_cp
+    monkeypatch.setitem(sys.modules, "agent", fake_agent)
+    monkeypatch.setitem(sys.modules, "agent.credential_pool", fake_cp)
+
+    saved_cfg = dict(config.cfg)
+    saved_mtime = config._cfg_mtime
+    config.cfg.clear()
+    config.cfg["custom_providers"] = [
+        {"name": "openrouter", "api_key": "sk-proxy", "base_url": "https://proxy.internal/v1"},
+    ]
+    try:
+        config._CREDENTIAL_POOL_CACHE.clear()
+        payloads = config._pool_entry_payloads("openrouter")
+    finally:
+        config.cfg.clear()
+        config.cfg.update(saved_cfg)
+        config._cfg_mtime = saved_mtime
+
+    assert payloads == []
+    assert "custom:openrouter" not in looked_up
+
+
+def test_plugin_colliding_custom_name_does_not_fallback(monkeypatch):
+    """A custom provider named after a *registered plugin id* (``yandex``)
+    must not let the plugin provider borrow its pool either."""
+    import api.config as config
+    import api.plugin_providers as plugin_providers
+
+    looked_up = []
+    data = {
+        "yandex": [],
+        "custom:yandex": [{"label": "plugin-key"}],
+    }
+
+    def _fake(pid):
+        looked_up.append(pid)
+        return _MinimalPool(data.get(pid, []))
+
+    fake_agent = types.ModuleType("agent")
+    fake_cp = types.ModuleType("agent.credential_pool")
+    fake_cp.load_pool = _fake
+    fake_agent.credential_pool = fake_cp
+    monkeypatch.setitem(sys.modules, "agent", fake_agent)
+    monkeypatch.setitem(sys.modules, "agent.credential_pool", fake_cp)
+    # Fake the registered plugin registry (the real one needs the Agent's
+    # ``providers`` package, which the WebUI-only test env does not have).
+    monkeypatch.setattr(plugin_providers, "_PROFILES_BY_NAME", {"yandex": object()})
+    assert plugin_providers.is_plugin_model_provider("yandex")
+
+    saved_cfg = dict(config.cfg)
+    saved_mtime = config._cfg_mtime
+    config.cfg.clear()
+    config.cfg["custom_providers"] = [
+        {"name": "yandex", "api_key": "sk-yndx", "base_url": "https://proxy.internal/v1"},
+    ]
+    try:
+        config._CREDENTIAL_POOL_CACHE.clear()
+        payloads = config._pool_entry_payloads("yandex")
+    finally:
+        config.cfg.clear()
+        config.cfg.update(saved_cfg)
+        config._cfg_mtime = saved_mtime
+
+    assert payloads == []
+    assert "custom:yandex" not in looked_up
+
+
+def test_normalized_alias_colliding_custom_name_does_not_fallback(monkeypatch):
+    """A custom provider whose name only *normalizes to* a built-in id
+    (``github`` → ``copilot`` via the shared alias table) must be excluded
+    from the fallback just like the built-in id itself."""
+    import api.config as config
+
+    assert config._resolve_provider_alias("github") == "copilot"
+
+    looked_up = []
+    data = {
+        "github": [],
+        "custom:github": [{"label": "alias-key"}],
+    }
+
+    def _fake(pid):
+        looked_up.append(pid)
+        return _MinimalPool(data.get(pid, []))
+
+    fake_agent = types.ModuleType("agent")
+    fake_cp = types.ModuleType("agent.credential_pool")
+    fake_cp.load_pool = _fake
+    fake_agent.credential_pool = fake_cp
+    monkeypatch.setitem(sys.modules, "agent", fake_agent)
+    monkeypatch.setitem(sys.modules, "agent.credential_pool", fake_cp)
+
+    saved_cfg = dict(config.cfg)
+    saved_mtime = config._cfg_mtime
+    config.cfg.clear()
+    config.cfg["custom_providers"] = [
+        {"name": "github", "api_key": "sk-gh", "base_url": "https://proxy.internal/v1"},
+    ]
+    try:
+        config._CREDENTIAL_POOL_CACHE.clear()
+        payloads = config._pool_entry_payloads("github")
+    finally:
+        config.cfg.clear()
+        config.cfg.update(saved_cfg)
+        config._cfg_mtime = saved_mtime
+
+    assert payloads == []
+    assert "custom:github" not in looked_up
+
+
+def test_invalidate_credential_pool_cache_evicts_bare_and_prefixed(monkeypatch):
+    """Invalidator 1: ``invalidate_credential_pool_cache`` must evict BOTH the
+    bare slug and its ``custom:`` prefixed entry, keep the profile scope, and
+    leave unrelated providers cached."""
+    import time
+
+    import api.config as config
+
+    tag = config._credential_pool_profile_tag()
+    cache = config._CREDENTIAL_POOL_CACHE
+    saved_cache = dict(cache)
+    cache.clear()
+    cache[(tag, "bothub")] = (time.time(), _MinimalPool([]))
+    cache[(tag, "custom:bothub")] = (time.time(), _MinimalPool([]))
+    cache[(tag, "unrelated")] = (time.time(), _MinimalPool([]))
+
+    try:
+        config.invalidate_credential_pool_cache("bothub")
+        assert (tag, "bothub") not in cache
+        assert (tag, "custom:bothub") not in cache
+        assert (tag, "unrelated") in cache
+    finally:
+        cache.clear()
+        cache.update(saved_cache)
+
+
+def test_catalog_epoch_invalidator_evicts_bare_and_prefixed(monkeypatch):
+    """Invalidator 2: ``_invalidate_models_catalog_epoch(provider_id=...)``
+    must also evict both spellings for a custom provider (given either the
+    bare slug or the prefixed id), preserving the existing lock discipline."""
+    import time
+
+    import api.config as config
+
+    tag = config._credential_pool_profile_tag()
+    cache = config._CREDENTIAL_POOL_CACHE
+    saved_cache = dict(cache)
+
+    def _seed():
+        cache[(tag, "bothub")] = (time.time(), _MinimalPool([]))
+        cache[(tag, "custom:bothub")] = (time.time(), _MinimalPool([]))
+        cache[(tag, "unrelated")] = (time.time(), _MinimalPool([]))
+
+    try:
+        _seed()
+        config._invalidate_models_catalog_epoch(provider_id="bothub", delete_disk=False)
+        assert (tag, "bothub") not in cache
+        assert (tag, "custom:bothub") not in cache
+        assert (tag, "unrelated") in cache
+
+        _seed()
+        config._invalidate_models_catalog_epoch(provider_id="custom:bothub", delete_disk=False)
+        assert (tag, "bothub") not in cache
+        assert (tag, "custom:bothub") not in cache
+        assert (tag, "unrelated") in cache
+    finally:
+        cache.clear()
+        cache.update(saved_cache)
+
+
 class _MinimalPool:
     """Fake pool exposing only entries() — the shape the fix must tolerate."""
 
