@@ -996,8 +996,34 @@ def call_as_session_owner(
 # through its startup-warning sink. Fresh instances (the documented provider
 # contract) and single-profile installs never see a second home: no change.
 
-_instance_owners: dict[int, tuple[Callable[[], Any], str]] = {}
+# ``_instance_owners`` maps ``id(provider)`` to ``(identity, key, anchors)``:
+#   * ``identity`` tells whether the tracked id still belongs to the SAME instance
+#     (it is the provider itself, weakly when the provider allows it);
+#   * ``key`` is the profile home that owns the instance;
+#   * ``anchors`` are the LIFETIME signals: the entry dies with them.
+# For a provider that supports weak references the provider is its own anchor, so
+# the entry disappears when the provider is collected. A provider without weak
+# reference support (a ``__slots__`` provider) cannot be the anchor — the
+# guard's own strong reference would keep it alive forever and the entry would
+# never be pruned (#9061 item 1). The memory manager that holds such a provider
+# IS the anchor then: the Agent releases the claim with its last manager
+# (agent c9de6070+, memory_caller_scope.claim_instance), so the entry dies with
+# the managers, exactly like the Agent's own claim table does.
+_instance_owners: dict[int, tuple[Callable[[], Any], str, tuple[Callable[[], Any], ...]]] = {}
 _instance_owners_lock = threading.Lock()
+# The GC weak-reference callbacks never WAIT for the table lock: a callback fires
+# from inside a GC, possibly on a thread that holds a logging handler's lock,
+# while another thread holds the table lock and is logging. A busy lock means the
+# work is queued and applied by the next locked table operation.
+_pending_instance_forgets: list[tuple[int, Callable[[], Any]]] = []
+_draining_pending_instance_forgets = False
+# ``pid -> [weakref(manager)]`` for managers that registered a non-weakref provider
+# via ``MemoryManager.add_provider``. A manager holds the instance between
+# ``add_provider`` and ``initialize_all`` as well as after it: anchoring only on
+# managers that have already CLAIMED the instance would release the entry on an
+# earlier claimer's death while another live manager is about to initialize it.
+# Weak refs with GC callbacks keep no manager alive and drop out on death.
+_instance_registered_holders: dict[int, list[Callable[[], Any]]] = {}
 _install_lock = threading.Lock()
 _GUARD_MARK = "_webui_issue8517_shared_instance_guard"
 _PRUNE_AT = 64
@@ -1012,11 +1038,259 @@ def _instance_ref(provider: Any) -> Callable[[], Any]:
         return lambda: provider
 
 
+def _forget_instance_owner(pid: int, ref: Callable[[], Any]) -> None:
+    """Weak-reference callback: the manager that held a tracked instance is gone.
+
+    The entry leaves the table with the LAST manager that held it, so the guard
+    stops claiming the profile home for an instance nobody serves any more
+    (#9061 item 1). Without this the entry lived for the whole WebUI process.
+
+    NEVER waits for the lock: the callback fires from inside a GC, possibly on a
+    thread that holds a logging handler's lock. A busy lock means the work is
+    queued and applied by the next locked table operation.
+    """
+    if not _instance_owners_lock.acquire(blocking=False):
+        _pending_instance_forgets.append((pid, ref))
+        return
+    try:
+        _drain_pending_instance_forgets_locked()
+        _forget_instance_owner_locked(pid, ref)
+    finally:
+        _instance_owners_lock.release()
+
+
+def _manager_holds_provider(manager: Any, provider: Any) -> bool:
+    """Whether ``manager`` still holds ``provider`` among its registered providers.
+
+    A manager that registered the instance and later dropped it (for example a
+    refused cross-profile claim that ``initialize_all`` removed) is alive, but it
+    no longer holds the instance and must not pin the guard entry for it. Managers
+    with no readable provider list (stand-ins in tests, exotic subclasses) are
+    treated conservatively as still holding it.
+    """
+    providers = getattr(manager, "_providers", None)
+    if providers is None:
+        providers = getattr(manager, "providers", None)
+        if callable(providers):
+            try:
+                providers = providers()
+            except Exception:
+                return True
+    if providers is None:
+        return True
+    try:
+        return any(p is provider for p in providers)
+    except TypeError:
+        return True
+
+
+def _anchor_is_live(anchor: Callable[[], Any], provider: Any) -> bool:
+    """Whether ``anchor`` still keeps the entry alive.
+
+    For a weakref-able provider the anchor IS the provider (dies with it). For a
+    manager anchor the manager must be alive and still hold ``provider``.
+    """
+    target = anchor()
+    if target is None:
+        return False
+    if target is provider or provider is None:
+        return True
+    return _manager_holds_provider(target, provider)
+
+
+def _live_registered_holder_refs_locked(
+    pid: int, provider: Any
+) -> list[Callable[[], Any]]:
+    """Prune and return the live registered-holder weak refs for ``pid``."""
+    refs = _instance_registered_holders.get(pid)
+    if not refs:
+        return []
+    live = [r for r in refs if _anchor_is_live(r, provider)]
+    if live:
+        if len(live) != len(refs):
+            _instance_registered_holders[pid] = live
+        return live
+    _instance_registered_holders.pop(pid, None)
+    return []
+
+
+def _note_provider_holder(provider: Any, manager: Any) -> None:
+    """``MemoryManager.add_provider`` kept ``provider`` on ``manager``: anchor it too.
+
+    A non-weakref provider's entry is kept alive by the managers that hold it. A
+    manager that has called ``add_provider`` but not yet ``initialize_all`` holds
+    the instance as much as one that has claimed it: if an earlier manager's death
+    released the entry here, another profile could claim and initialize the
+    instance first, and this holder's ``initialize_all`` would be refused and drop
+    the provider it already registered.
+
+    Only a registration that actually kept ``provider`` on ``manager`` counts
+    (``add_provider`` refuses a second external provider), and weakref-able
+    providers keep their own lifetime without manager anchors. The weak ref is
+    created WITH the normal ``_forget_instance_owner`` callback so this manager's
+    death releases the entry exactly like a claim anchor's death does.
+    """
+    try:
+        weakref.ref(provider)
+        return  # the provider itself is its entry's anchor
+    except TypeError:
+        pass
+    if manager is None or not _manager_holds_provider(manager, provider):
+        return
+    pid = id(provider)
+    with _instance_owners_lock:
+        _drain_pending_instance_forgets_locked()
+        refs = _live_registered_holder_refs_locked(pid, provider)
+        ref = next((r for r in refs if r() is manager), None)
+        if ref is None:
+            ref = weakref.ref(manager, lambda dead: _forget_instance_owner(pid, dead))
+            refs = [*refs, ref]
+            _instance_registered_holders[pid] = refs
+        entry = _instance_owners.get(pid)
+        if entry is not None and entry[0]() is provider:
+            anchors = _instance_anchors(provider, manager, entry[2])
+            if anchors != entry[2]:
+                _instance_owners[pid] = (entry[0], entry[1], anchors)
+
+
+def _forget_instance_owner_locked(pid: int, ref: Callable[[], Any]) -> None:
+    """The manager is gone (or dropped it): drop the entry if no holder keeps it."""
+    # Drop the weak ref from the registration table too. Other live refs are kept
+    # (their own callbacks clean them on manager death); non-holding managers are
+    # pruned lazily under lock on the next claim/registration.
+    reg_refs = _instance_registered_holders.get(pid)
+    if reg_refs and any(r is ref for r in reg_refs):
+        remaining = [r for r in reg_refs if r is not ref and r() is not None]
+        if remaining:
+            _instance_registered_holders[pid] = remaining
+        else:
+            _instance_registered_holders.pop(pid, None)
+    entry = _instance_owners.get(pid)
+    if entry is None:
+        return
+    anchors = entry[2]
+    # Only this anchor's death frees the entry: another holder may still keep it.
+    if not any(anchor is ref for anchor in anchors):
+        return
+    provider = entry[0]()
+    if any(_anchor_is_live(anchor, provider) for anchor in anchors):
+        return
+    del _instance_owners[pid]
+
+
+def _drop_stale_entry_if_unheld_locked(
+    pid: int, provider: Any, claimant: Any = None
+) -> None:
+    """Drop ``pid``'s entry when no anchor other than ``claimant`` still holds ``provider``.
+
+    Covers holders that removed the provider WITHOUT their manager dying (for
+    example ``initialize_all`` dropping a refused cross-profile claim): no GC
+    callback fires for those. ``claimant`` is excluded because its own tentative
+    ``add_provider`` before ``initialize_all`` must not pin the very entry it is
+    trying to claim (once refused it drops the provider anyway). The provider's
+    own weakref/strong identity ref still guards against ``id()`` reuse.
+    """
+    entry = _instance_owners.get(pid)
+    if entry is None or entry[0]() is not provider:
+        return
+    still_held = any(
+        ref() is not None and ref() is not claimant and _anchor_is_live(ref, provider)
+        for ref in entry[2]
+    )
+    if not still_held:
+        del _instance_owners[pid]
+
+
+def _drain_pending_instance_forgets_locked() -> None:
+    """Apply the forget operations queued while the table lock was busy."""
+    global _draining_pending_instance_forgets
+    if _draining_pending_instance_forgets:
+        return
+    _draining_pending_instance_forgets = True
+    try:
+        while _pending_instance_forgets:
+            pid, ref = _pending_instance_forgets.pop()
+            _forget_instance_owner_locked(pid, ref)
+    finally:
+        _draining_pending_instance_forgets = False
+
+
+def _instance_anchors(
+    provider: Any, manager: Any, existing: tuple[Callable[[], Any], ...] | None = None
+) -> tuple[Callable[[], Any], ...]:
+    """The lifetime signals of a tracked instance.
+
+    A provider that supports weak references is its own anchor and the managers
+    are not needed: the entry dies with the provider. A provider without weak
+    reference support is anchored on the managers that hold it — every manager
+    that claimed this instance keeps one weak reference, so the entry survives
+    as long as ANY manager is alive and dies with the last one (#9061 item 1).
+
+    ``existing`` are the anchors the entry already has. They are kept, and the
+    new manager's anchor is added to them: the entry belongs to every manager
+    that holds the instance. The strong-reference fallback is the one anchor
+    that never dies, so it is dropped as soon as a real anchor exists — it
+    would keep the entry alive forever.
+    """
+    pid = id(provider)
+    try:
+        return (weakref.ref(provider, lambda dead: _forget_instance_owner(pid, dead)),)
+    except TypeError:
+        pass
+    anchors: list[Callable[[], Any]] = []
+    for ref in existing or ():
+        target = ref()
+        if target is None or target is provider or not _anchor_is_live(ref, provider):
+            continue
+        if not any(anchor() is target for anchor in anchors):
+            anchors.append(ref)
+    holder_refs = _live_registered_holder_refs_locked(pid, provider)
+    if manager is not None and _manager_holds_provider(manager, provider):
+        # Reuse the registered-holder weak ref when this manager already has one,
+        # so one manager has ONE callback-weakref and queues one forget on death.
+        ref = next((r for r in holder_refs if r() is manager), None)
+        if ref is None:
+            try:
+                ref = weakref.ref(manager, lambda dead: _forget_instance_owner(pid, dead))
+            except TypeError:
+                ref = None
+        if ref is not None and not any(anchor() is manager for anchor in anchors):
+            anchors.append(ref)
+    # Also fold in managers that registered the provider via ``add_provider`` but
+    # have not claimed it yet (or registered before the entry existed). They hold
+    # the instance just like claiming managers do.
+    for holder_ref in holder_refs:
+        holder_manager = holder_ref()
+        if holder_manager is not None and not any(anchor() is holder_manager for anchor in anchors):
+            anchors.append(holder_ref)
+    if not anchors:
+        # Nothing to anchor on: fall back to a strong reference so the id can
+        # never be reused while the entry is tracked.
+        anchors.append(lambda: provider)
+    return tuple(anchors)
+
+
+def _claimed_manager(kwargs: dict[str, Any]) -> Any:
+    """The memory manager the Agent passed with its claim, or None.
+
+    Agent c9de6070+ calls ``claim_instance(provider, home, *, manager=self)``; an
+    Agent before it passes none. The manager is the lifetime signal for a
+    provider that cannot be weakly referenced (#9061 item 1), so the guard needs
+    it wherever the Agent's call shape puts it.
+
+    Only the ``manager=`` keyword is read: the Agent's call shape is known
+    (it is keyword-only since c9de6070), and guessing from the positional
+    arguments would read an unrelated argument as a manager.
+    """
+    return kwargs.get("manager")
+
+
 def _prune_dead_owners() -> None:
     if len(_instance_owners) < _PRUNE_AT:
         return
-    for pid, (ref, _key) in list(_instance_owners.items()):
-        if ref() is None:
+    for pid, (_identity, _key, anchors) in list(_instance_owners.items()):
+        provider = _identity()
+        if all(not _anchor_is_live(ref, provider) for ref in anchors):
             del _instance_owners[pid]
 
 
@@ -1056,6 +1330,12 @@ def _claim_for_profile(
         )
         return False
     with _instance_owners_lock:
+        # #9061: a manager that died while this lock was busy could only queue
+        # its removal — the GC callback never waits for the lock. Drain that
+        # queue before judging ownership, or the stale entry keeps refusing the
+        # next profile even though every manager that held the instance is gone.
+        _drain_pending_instance_forgets_locked()
+        _drop_stale_entry_if_unheld_locked(pid, provider, _claimed_manager(kwargs))
         entry = _instance_owners.get(pid)
         owner = entry[1] if entry is not None and entry[0]() is provider else None
         if owner is None or owner == key:
@@ -1074,7 +1354,32 @@ def _claim_for_profile(
                 return False
             if owner is None:
                 _prune_dead_owners()
-                _instance_owners[pid] = (_instance_ref(provider), key)
+                # #9061 (item 1): the entry's lifetime follows the instance for a
+                # provider that supports weak references, and the managers that hold
+                # it for one that does not (a ``__slots__`` provider). The manager is
+                # the Agent's own ``manager=`` argument (#9060), which reaches this
+                # wrapper unchanged.
+                _instance_owners[pid] = (
+                    _instance_ref(provider),
+                    key,
+                    _instance_anchors(provider, _claimed_manager(kwargs)),
+                )
+            elif entry is not None and _claimed_manager(kwargs) is not None:
+                # #9061 (item 1): the entry keeps the anchors it has and the new
+                # manager's anchor JOINS them. The entry belongs to every manager
+                # that holds the instance: it must survive as long as ANY manager
+                # is alive and die with the last one. (The Agent's own claim keeps
+                # a LIST of manager leases for the same reason, agent c9de6070+.)
+                # Replacing the anchors would release the entry while a live agent
+                # still writes through the instance, and that is exactly the
+                # cross-profile mix the #8517 guard exists to prevent.
+                #
+                # The strong-reference fallback (the only anchor that never dies on
+                # its own) is dropped here: a real anchor exists now, and keeping
+                # the fallback would keep the entry alive for the whole process.
+                anchors = _instance_anchors(provider, _claimed_manager(kwargs), entry[2])
+                if anchors != entry[2]:
+                    _instance_owners[pid] = (entry[0], entry[1], anchors)
             return True
     name = getattr(provider, "name", "?")
     refusals = _construction_refusals.get()
@@ -1094,10 +1399,15 @@ def _claim_for_profile(
 
 
 def install_shared_provider_instance_guard() -> bool:
-    """Wrap the Agent's ``agent.memory_manager.claim_instance`` once per loaded module.
-    True when the guard is active. Agents without that seam (before 2026-10-17) are
-    left as they are and logged once; ``construct_profile_scoped_agent`` then turns
-    external providers off unless this process serves a single profile."""
+    """Wrap ``agent.memory_manager.claim_instance`` (and note ``MemoryManager`` registrations).
+
+    Wraps the module's ``claim_instance`` once per loaded module, plus the real
+    ``MemoryManager.add_provider`` once so a registered-but-not-yet-initialized
+    holder's weak reference also keeps a non-weakref instance's ownership entry
+    alive. True when the guard is active. Agents without that seam (before
+    2026-10-17) are left as they are and logged once;
+    ``construct_profile_scoped_agent`` then turns external providers off unless
+    this process serves a single profile."""
     try:
         mm = sys.modules.get("agent.memory_manager") or importlib.import_module("agent.memory_manager")
     except Exception:
@@ -1130,6 +1440,22 @@ def install_shared_provider_instance_guard() -> bool:
 
         setattr(claim_instance, _GUARD_MARK, True)
         mm.claim_instance = claim_instance
+
+        # A manager holds a non-weakref instance from ``add_provider`` onward, not
+        # only from ``initialize_all`` onward. Record registrations so an entry's
+        # lifetime covers registered-but-not-yet-initialized holders too; a weak
+        # ref only, so tracking adds no reference that keeps a manager alive.
+        manager_cls = getattr(mm, "MemoryManager", None)
+        current_add = getattr(manager_cls, "add_provider", None) if manager_cls is not None else None
+        if callable(current_add) and not getattr(current_add, _GUARD_MARK, False):
+            @functools.wraps(current_add)
+            def add_provider(self: Any, provider: Any, *args: Any, **kwargs: Any) -> Any:
+                result = current_add(self, provider, *args, **kwargs)
+                _note_provider_holder(provider, self)
+                return result
+
+            setattr(add_provider, _GUARD_MARK, True)
+            manager_cls.add_provider = add_provider
     return True
 
 
