@@ -128,3 +128,20 @@ def test_older_identical_steer_cannot_capture_newer_duplicate_group():
     assert [m["content"] for m in messages] == [
         "old response", "steer", "steer", "new response"
     ]
+
+
+def test_unidentified_duplicate_steers_are_not_moved_as_a_group():
+    response = {"role": "assistant", "content": "response", "timestamp": 3.0}
+    steer = {
+        "role": "user",
+        "content": "steer",
+        "display_kind": "steer",
+        "timestamp": 4.0,
+    }
+    messages = [response, dict(steer), dict(steer)]
+
+    _repair_steer_durable_order(messages, [steer, response])
+
+    # Without a shared steer_id, identical rows are ambiguous and must not be
+    # guessed into a duplicate group ahead of the response.
+    assert [m["content"] for m in messages] == ["response", "steer", "steer"]

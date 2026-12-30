@@ -16309,14 +16309,27 @@ def _message_indices_for_durable_order(messages: list, target: dict) -> list[int
                 for index in candidates
                 if messages[index].get("steer_id") in (None, target_steer_id)
             ]
+        if not candidates:
+            return []
+        if len(candidates) == 1:
+            return candidates
         steer_ids = {
             messages[index].get("steer_id")
             for index in candidates
             if messages[index].get("steer_id") is not None
         }
-        # Different steer IDs are different submissions, even when their text
-        # and timestamps happen to match. Do not guess a placement for them.
-        if not candidates or len(steer_ids) > 1:
+        # A multi-row move is safe only when every candidate has the same
+        # non-null steer ID. The durable target may lack an ID when the
+        # sidecar carries it; unidentified duplicates remain ambiguous.
+        if len(steer_ids) != 1:
+            return []
+        shared_steer_id = next(iter(steer_ids))
+        if any(
+            messages[index].get("steer_id") != shared_steer_id
+            for index in candidates
+        ):
+            return []
+        if target_steer_id is not None and shared_steer_id != target_steer_id:
             return []
         return candidates
     if len(candidates) == 1:
