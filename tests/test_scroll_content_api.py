@@ -73,6 +73,75 @@ def test_append_scroll_content_delegates_follow_to_glide_and_preserves_unpinned(
 
 
 @_node_tests
+def test_restore_skips_snapshot_from_before_content_reveal():
+    restore = function_body(UI_JS, "_restoreMessageScrollSnapshotSameFrame")
+    src = r"""
+    const el={scrollTop:100,scrollHeight:1000,clientHeight:100};
+    const document={getElementById(id){return id==='messages'?el:null;}};
+    function $(id){return document.getElementById(id);}
+    let _lastScrollTop=100,_lastMessageClientHeight=100;
+    let _messageUserUnpinned=true,_scrollPinned=false,_nearBottomCount=0;
+    function _messageScrollSnapshotInputChanged(){return false;}
+    function _messageScrollContentGenerationChanged(){return true;}
+    function _restorePinnedMessageScrollSnapshot(){return false;}
+    function _restoreMessageViewportAnchor(){el.scrollTop=50;return true;}
+    function _remountMessageViewportAnchor(){return false;}
+    const snapshot={pinned:false,userUnpinned:true,anchor:{}};
+    """ + restore + r"""
+    _restoreMessageScrollSnapshotSameFrame(snapshot);
+    console.log(JSON.stringify({top:el.scrollTop,last:_lastScrollTop}));
+    """
+    result = _run_node(src)
+    assert result["top"] == 100, "a stale pre-reveal snapshot must not undo the current viewport"
+    assert result["last"] == 100, result
+
+
+@_node_tests
+def test_append_scroll_content_reveal_corrects_only_partial_edge():
+    api = function_body(UI_JS, "appendScrollContent")
+    src = r"""
+    const scroller={scrollHeight:1000,clientHeight:100,scrollTop:800,
+      getBoundingClientRect(){return {top:0,bottom:100};},
+      contains(){return true;}};
+    const target={isConnected:true,appendChild(node){}};
+    const document={getElementById(id){return id==='messages'?scroller:null;}};
+    const S={session:{session_id:'sess'}};
+    let _loadSessionGeneration=1;
+    function _scrollContentOwnerIsCurrent(owner){
+      return !!(owner && S.session && S.session.session_id===owner.sessionId &&
+        _loadSessionGeneration===owner.loadGeneration);
+    }
+    const owner={sessionId:'sess',loadGeneration:1};
+    let _scrollPinned=false, _messageUserUnpinned=true;
+    const moves=[];
+    function _moveMessages(target,opts){moves.push({target,opts});scroller.scrollTop=target;}
+    function _recentNonMessageScrollIntent(){return false;}
+    function _recentMessageScrollIntent(){return false;}
+    function _recentMessageTouchScrollIntent(){return false;}
+    function _recentMessageWheelIntent(){return false;}
+    function _recentMessageKeyScrollIntent(){return false;}
+    """ + api + r"""
+    const partial={getBoundingClientRect(){return {top:80,bottom:140};}};
+    appendScrollContent(target,partial,{follow:false,reveal:true,owner});
+    const partialResult={top:scroller.scrollTop,moves:moves.slice()};
+    moves.length=0; scroller.scrollTop=800;
+    const offscreen={getBoundingClientRect(){return {top:200,bottom:260};}};
+    appendScrollContent(target,offscreen,{follow:false,reveal:true,owner});
+    const offscreenResult={top:scroller.scrollTop,moves:moves.length};
+    console.log(JSON.stringify({partialResult,offscreenResult}));
+    """
+    result = _run_node(src)
+    partial = result["partialResult"]
+    assert partial["top"] == 840, "a partially visible row must receive only its minimal edge correction"
+    assert len(partial["moves"]) == 1, partial
+    opts = partial["moves"][0]["opts"]
+    assert opts["asBottom"] is False
+    assert opts["instant"] is True
+    assert opts["pin"] is False, "reveal must not repin or clear reader intent"
+    assert result["offscreenResult"] == {"top": 800, "moves": 0}, result
+
+
+@_node_tests
 def test_append_scroll_content_honors_auto_follow_off_without_repinning():
     api = function_body(UI_JS, "appendScrollContent")
     move = function_body(UI_JS, "_moveMessages")

@@ -69,6 +69,7 @@ console.log(JSON.stringify({{ moves: moves.length, frames, messages: S.messages.
   inlineRows: typeof blocks !== 'undefined' ? blocks.children.length : 0,
   moveOptions: moves.length ? moves[0][1] : null,
   apiFollow: window.__apiOpts ? window.__apiOpts.follow : null,
+  apiReveal: window.__apiOpts ? !!window.__apiOpts.reveal : null,
   apiOwner: window.__apiOpts ? window.__apiOpts.owner : null,
   moveOwner: moves.length ? moves[0][1].owner : null }}));
 """
@@ -158,6 +159,12 @@ def test_steer_inline_row_uses_scroll_content_api():
     assert result["apiOwner"] == {"sessionId": "sess", "loadGeneration": 1}, result
     assert result["directAppends"] == 0, result
     assert result["inlineRows"] == 1, result
+
+
+def test_steer_inline_append_requests_edge_reveal():
+    result = _run(before_emit=INLINE_STUB)
+    assert result["apiCalls"] == 1, result
+    assert result["apiReveal"] is True, result
 
 
 def test_steer_inline_append_rechecks_distance_before_follow():
