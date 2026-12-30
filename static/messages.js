@@ -10971,7 +10971,10 @@ function startSessionStream(sid) {
           ? _isSessionCurrentPane(sid)
           : (S.session && S.session.session_id === sid);
         if (!isCurrent) return;
-        if (S.activeStreamId) return;
+        // The optimistic send handoff is busy before activeStreamId is assigned.
+        // Do not force-reload the transcript in either busy handoff state; the
+        // live stream/renderer owns its updates and the idle reconcile can catch up.
+        if (S.busy || S.activeStreamId) return;
         const serverCount = Number(d.message_count);
         if (typeof _coalesceSessionUpdatedWhileRefreshHeld === 'function' && _coalesceSessionUpdatedWhileRefreshHeld(sid, serverCount)) return;
         // Re-check against our CURRENT known count — a concurrent load may have

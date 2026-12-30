@@ -252,6 +252,36 @@ console.log(JSON.stringify({{afterHeld, full: record}}));
     ], out["full"]
 
 
+def test_session_updated_skips_optimistic_busy_handoff_but_still_loads_idle():
+    """busy=true/activeStreamId=null is a live handoff, not an idle refresh."""
+    start = MESSAGES_JS.index("es.addEventListener('session-updated', e => {")
+    end = MESSAGES_JS.index("\n    });", start)
+    body = MESSAGES_JS[start + len("es.addEventListener('session-updated', e => {") : end]
+    script = f"""
+const record = [];
+const sid = 's1';
+const S = {{session: {{session_id: 's1', message_count: 5}}, messages: [], busy: true, activeStreamId: null}};
+let _activeSessionExternalRefreshInFlight = false;
+const _coalesceSessionUpdatedWhileRefreshHeld = () => false;
+const _isSessionCurrentPane = () => true;
+const loadSession = (sid, opts) => record.push(['load', sid, opts]);
+global.S = S;
+const handler = (e) => {{
+{body}
+}};
+handler({{data: JSON.stringify({{session_id: 's1', message_count: 9}})}});
+const duringBusy = record.slice();
+S.busy = false;
+handler({{data: JSON.stringify({{session_id: 's1', message_count: 9}})}});
+console.log(JSON.stringify({{duringBusy, afterIdle: record}}));
+"""
+    out = _run_node(script)
+    assert out["duringBusy"] == [], out
+    assert out["afterIdle"] == [
+        ["load", "s1", {"force": True, "externalRefreshReason": "session-updated", "keepStaleUntilLoaded": True}]
+    ], out
+
+
 def test_guarded_session_updated_followup_uses_stale_swap():
     """A coalesced update must not take the destructive clear-and-refetch path."""
     owner = "async " + _function_source(SESSIONS_JS, "refreshActiveSessionIfExternallyUpdated")
