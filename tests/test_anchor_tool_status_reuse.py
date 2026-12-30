@@ -135,7 +135,9 @@ function isSimplifiedToolCalling() { return false; }
 function _transparentLiveRowKey(node, streamId) {
   const id = node.getAttribute('data-anchor-row-id') || '';
   if (!id) return '';
-  return `${String(streamId || '')}\u0000${id}\u0000${node.getAttribute('data-anchor-row-role') || 'activity'}\u0000${node.getAttribute('data-anchor-source-event-type') || ''}`;
+  const role = node.getAttribute('data-anchor-row-role') || 'activity';
+  const source = role === 'tool' ? '' : (node.getAttribute('data-anchor-source-event-type') || '');
+  return `${String(streamId || '')}\u0000${id}\u0000${role}\u0000${source}`;
 }
 function _toolWorklogListEl(group) { return group.list; }
 function _syncToolCallGroupSummary(group) {}
