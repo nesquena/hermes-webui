@@ -11,6 +11,7 @@ from tests._jsfn import function_body, node_config
 
 REPO = Path(__file__).resolve().parents[1]
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
+MESSAGES_JS = (REPO / "static" / "messages.js").read_text(encoding="utf-8")
 NODE, _node_available = node_config()
 _node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
 
@@ -139,6 +140,148 @@ def test_append_scroll_content_reveal_corrects_only_partial_edge():
     assert opts["instant"] is True
     assert opts["pin"] is False, "reveal must not repin or clear reader intent"
     assert result["offscreenResult"] == {"top": 800, "moves": 0}, result
+
+
+@_node_tests
+def test_append_scroll_content_reveal_leaves_tall_row_position_unchanged():
+    owner = function_body(UI_JS, "_scrollContentOwnerIsCurrent")
+    move = function_body(UI_JS, "_moveMessages")
+    api = function_body(UI_JS, "appendScrollContent")
+    src = r"""
+    let writes=0;
+    const scroller={scrollHeight:2000,clientHeight:300,_top:1000,
+      get scrollTop(){return this._top;},
+      set scrollTop(value){this._top=value;writes++;},
+      getBoundingClientRect(){return {top:0,bottom:300};},
+      contains(){return true;}};
+    const target={isConnected:true,appendChild(node){scroller.scrollHeight+=3000;}};
+    const document={getElementById(id){return id==='messages'?scroller:null;}};
+    const window={_autoScrollFollow:true};
+    const S={session:{session_id:'sess'}};
+    let _loadSessionGeneration=1;
+    let _scrollPinned=false, _messageUserUnpinned=true;
+    let _messageScrollContentGeneration=0;
+    let _programmaticScroll=false, _programmaticScrollSetAt=0;
+    let _lastScrollTop=1000, _lastMessageClientHeight=300, _nearBottomCount=0;
+    let _smoothFollowRAF=0, _smoothFollowVel=0, _smoothFollowAccel=0;
+    const performance={now(){return 1000;}};
+    function requestAnimationFrame(cb){return 1;}
+    function cancelAnimationFrame(id){}
+    function _deferClearProgrammaticScroll(){}
+    function _recentNonMessageScrollIntent(){return false;}
+    function _recentMessageScrollIntent(){return false;}
+    function _recentMessageTouchScrollIntent(){return false;}
+    function _recentMessageWheelIntent(){return false;}
+    function _recentMessageKeyScrollIntent(){return false;}
+    """ + owner + move + api + r"""
+    const owner={sessionId:'sess',loadGeneration:1};
+    const tall={getBoundingClientRect(){return {top:280,bottom:3280};}};
+    appendScrollContent(target,tall,{follow:false,reveal:true,owner});
+    console.log(JSON.stringify({top:scroller.scrollTop,writes,generation:_messageScrollContentGeneration}));
+    """
+    result = _run_node(src)
+    assert result == {"top": 1000, "writes": 0, "generation": 0}, (
+        "a row taller than the viewport cannot be fully revealed; preserve the reader position"
+    )
+
+
+@_node_tests
+def test_reveal_generation_and_restore_use_real_ownership():
+    owner = function_body(UI_JS, "_scrollContentOwnerIsCurrent")
+    move = function_body(UI_JS, "_moveMessages")
+    api = function_body(UI_JS, "appendScrollContent")
+    capture = function_body(UI_JS, "_captureMessageScrollSnapshot")
+    changed = function_body(UI_JS, "_messageScrollContentGenerationChanged")
+    restore = function_body(UI_JS, "_restoreMessageScrollSnapshotSameFrame")
+    src = r"""
+    let writes=0;
+    const scroller={scrollHeight:1000,clientHeight:100,_top:800,
+      get scrollTop(){return this._top;},
+      set scrollTop(value){this._top=value;writes++;},
+      getBoundingClientRect(){return {top:0,bottom:100};},
+      contains(){return true;}};
+    const target={isConnected:true,appendChild(node){scroller.scrollHeight+=100;}};
+    const document={getElementById(id){return id==='messages'?scroller:null;}};
+    function $(id){return document.getElementById(id);}
+    const window={_autoScrollFollow:true};
+    const S={session:{session_id:'sess'}};
+    let _loadSessionGeneration=1;
+    let _scrollPinned=false, _messageUserUnpinned=true;
+    let _messageScrollContentGeneration=0;
+    let _programmaticScroll=false, _programmaticScrollSetAt=0;
+    let _lastScrollTop=800, _lastMessageClientHeight=100, _nearBottomCount=0;
+    let _smoothFollowRAF=0, _smoothFollowVel=0, _smoothFollowAccel=0;
+    const performance={now(){return 1000;}};
+    function requestAnimationFrame(cb){return 1;}
+    function cancelAnimationFrame(id){}
+    function _deferClearProgrammaticScroll(){}
+    function _recentNonMessageScrollIntent(){return false;}
+    function _recentMessageScrollIntent(){return false;}
+    function _recentMessageTouchScrollIntent(){return false;}
+    function _recentMessageWheelIntent(){return false;}
+    function _recentMessageKeyScrollIntent(){return false;}
+    function _captureMessageViewportAnchor(){return {};}
+    function _shouldFollowMessagesOnDomReplace(){return false;}
+    function _messageScrollSnapshotInputChanged(){return false;}
+    function _restorePinnedMessageScrollSnapshot(){return false;}
+    function _restoreMessageViewportAnchor(anchor){scroller.scrollTop=snapshot.top;return true;}
+    function _remountMessageViewportAnchor(){return false;}
+    """ + owner + move + api + capture + changed + restore + r"""
+    const owner={sessionId:'sess',loadGeneration:1};
+    const snapshot=_captureMessageScrollSnapshot();
+    const partial={getBoundingClientRect(){return {top:80,bottom:140};}};
+    appendScrollContent(target,partial,{follow:false,reveal:true,owner});
+    const revealedTop=scroller.scrollTop;
+    const generation=_messageScrollContentGeneration;
+    _restoreMessageScrollSnapshotSameFrame(snapshot);
+    console.log(JSON.stringify({revealedTop,top:scroller.scrollTop,generation,
+      changed:_messageScrollContentGenerationChanged(snapshot),writes}));
+    """
+    result = _run_node(src)
+    assert result == {
+        "revealedTop": 840, "top": 840, "generation": 1,
+        "changed": True, "writes": 1,
+    }, "the real generation increment must invalidate the pre-reveal restore"
+    # Mutation control: removing the increment must make the stale restore win.
+    mutation_api = api.replace("_messageScrollContentGeneration++;", "")
+    mutation = _run_node(src.replace(api, mutation_api))
+    assert mutation == {
+        "revealedTop": 840, "top": 800, "generation": 0,
+        "changed": False, "writes": 2,
+    }, mutation
+
+
+@_node_tests
+def test_snap_to_tail_skips_pre_reveal_snapshot_with_real_guard():
+    snap = function_body(MESSAGES_JS, "_snapToTailIfPinned")
+    changed = function_body(UI_JS, "_messageScrollContentGenerationChanged")
+    prefix = r"""
+    let _messageScrollContentGeneration=1;
+    const el={scrollTop:100,scrollHeight:1000,clientHeight:100,__smoothTailFloor:0};
+    const document={getElementById(id){return id==='messages'?el:null;}};
+    let _messageUserUnpinned=false,_scrollPinned=true,_nearBottomCount=0;
+    let _lastScrollTop=100,_lastMessageClientHeight=100;
+    let _smoothFollowRAF=0,_settleRAF=0,_smoothFollowVel=0,_smoothFollowAccel=0;
+    const moves=[];
+    function jumpToAbsolute(y,opts){moves.push({y,opts});el.scrollTop=y;}
+    function cancelAnimationFrame(id){}
+    function scrollToBottom(){}
+    """
+    suffix = r"""
+    const snapshot={pinned:true,contentGeneration:0};
+    _snapToTailIfPinned(snapshot);
+    console.log(JSON.stringify({top:el.scrollTop,moves:moves.length}));
+    """
+    result = _run_node(prefix + changed + snap + suffix)
+    assert result == {"top": 100, "moves": 0}, (
+        "a pre-reveal pinned snapshot must not snap to the tail"
+    )
+    # Mutation control: removing the early return must make this test fail.
+    unguarded = snap.replace(
+        "_messageScrollContentGenerationChanged(snapshot))return;", "false)return;"
+    )
+    mutation = _run_node(prefix + changed + unguarded + suffix)
+    assert mutation == {"top": 900, "moves": 1}, mutation
 
 
 @_node_tests
