@@ -355,4 +355,3 @@ def test_recovery_index_rebuild_uses_external_write_scope(tmp_path, monkeypatch)
     assert seen_active["value"] == 1
     assert post_active == 0
     assert post_ver == pre_ver + 2
-
