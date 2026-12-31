@@ -257,6 +257,10 @@ IDs; it must not override a conflicting stamped identity. Inline boxes use
 an ID-scoped set (`_steerDrainPromotedIds`) alongside the legacy text set.
 `_steerPendingList()` prunes both flag sets when their matching pending entry is
 gone, including reload, deletion, and other-tab delivery with no local entry.
+`_reappendSteerIndicator` applies the same ownership rule to drain-key cleanup:
+an owned entry removes only its own session's text/ID keys, while the active-session
+alias is used only for legacy entries with no `sessionId`. Regression:
+`tests/test_steer_add_delete.py::test_leftover_cleanup_preserves_other_session_drain_flags`.
 Runtime acceptance records are reset at each steer-hook installation so a cached
 agent cannot reuse an old ID for a later same-text attempt; durable
 `session.steer_ids` metadata is retained separately.

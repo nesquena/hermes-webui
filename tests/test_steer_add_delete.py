@@ -247,6 +247,28 @@ def test_reappend_does_not_promote_other_session_from_visible_chat():
     assert m["result"]["backFlags"] == [], m["result"]
 
 
+def test_leftover_cleanup_preserves_other_session_drain_flags():
+    ops = """
+    S.session.session_id = 'sess-2';
+    window._steerPending = [
+      {id:'1', text:'same', sessionId:'sess-1', leftover:true, permanent:false},
+      {id:'1', text:'same', sessionId:'sess-2', permanent:false}
+    ];
+    window._steerDrainPromoted = new Set(['sess-1|same', 'sess-2|same']);
+    window._steerDrainPromotedIds = new Set(['sess-1|1', 'sess-2|1']);
+    _steerIsRendered = () => false;
+    _steerInlineBoxPresent = () => false;
+    _reappendSteerIndicator();
+    _result = {
+      textFlags: Array.from(window._steerDrainPromoted).sort(),
+      idFlags: Array.from(window._steerDrainPromotedIds).sort()
+    };
+    """
+    m = _run_node(_steer_harness(ops))
+    assert m["result"]["textFlags"] == ["sess-2|same"], m["result"]
+    assert m["result"]["idFlags"] == ["sess-2|1"], m["result"]
+
+
 def test_new_processing_cancels_previous_delivered_timer():
     ops = """
     _showSteerIndicator('Steer 1');

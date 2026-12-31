@@ -2344,9 +2344,17 @@ function _reappendSteerIndicator(options={}){
   const curSession=_currentSessionId();
   const _drainKeys=(s)=>{
     const text=String(s.text||'').trim().toLowerCase();
-    return [(s.sessionId||'')+'|'+text,(curSession||'')+'|'+text];
+    const keys=[(s.sessionId||'')+'|'+text];
+    // Only legacy entries without an owner need the active-session alias.
+    if(!s.sessionId&&curSession)keys.push(curSession+'|'+text);
+    return keys;
   };
-  const _drainIdKeys=(s)=>s.id?[(s.sessionId||'')+'|'+s.id,(curSession||'')+'|'+s.id]:[];
+  const _drainIdKeys=(s)=>{
+    if(!s.id)return [];
+    const keys=[(s.sessionId||'')+'|'+s.id];
+    if(!s.sessionId&&curSession)keys.push(curSession+'|'+s.id);
+    return keys;
+  };
   const _drainPromoted=(s)=>{
     if(s.id&&window._steerDrainPromotedIds){
       return _drainIdKeys(s).some(k=>window._steerDrainPromotedIds.has(k));
