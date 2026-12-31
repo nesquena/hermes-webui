@@ -540,10 +540,10 @@ explicitly saved, non-empty list:
 platform_toolsets:
   cli:
     - core
-    - files
+    - file
   webui:
     - core
-    - files
+    - file
     - browser          # only offered in WebUI browser sessions
 ```
 
