@@ -39,7 +39,7 @@
 
 ### Fixed
 
-- Keep external memory working with newer Hermes Agents when using multiple profiles. (#9779, @nesquena-hermes)
+- Keep external memory working with newer Hermes Agents when using multiple profiles. (#9779, fixes #9778, reported by @Steavy; @nesquena-hermes)
 
 - Keep each chat's platform marker for its whole turn. A subagent that is still working after its chat has finished answering can't ask you a question until that chat is answering again. A command or script that needs your answer is refused; ask for it again in the chat. (#9774, @nesquena-hermes)
 
