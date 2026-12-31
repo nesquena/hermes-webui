@@ -153,9 +153,10 @@ def test_turn_identity_binder_restores_previous_value():
     """Restore uses contextvars reset-token semantics (the canonical idiom),
     NOT a blanket clear_session_vars: it composes correctly under nesting and
     restores _UNSET for the top-level turn so CLI/cron env-fallback compat is
-    preserved, and it must NOT touch the platform/chat_id/user session vars
-    (those keep their env fallback so the notify_on_complete watcher
-    registration that reads HERMES_SESSION_PLATFORM still works)."""
+    preserved. Inside the turn the platform marker reads ``'webui'`` (the
+    value the notify_on_complete watcher registration gate reads, see
+    tests/test_turn_platform_marker_context.py); the chat_id/user session
+    vars are left alone so they keep their env fallback."""
     streaming = importlib.import_module("api.streaming")
     pytest.importorskip("tools.approval", reason="hermes-agent not installed")
     from tools.approval import get_current_session_key
@@ -163,17 +164,21 @@ def test_turn_identity_binder_restores_previous_value():
 
     bind = streaming._bind_turn_session_identity
     assert sc._SESSION_KEY.get() is sc._UNSET
-    # Platform var starts unset → env fallback path intact.
+    # Platform var starts unset → env fallback path intact outside a turn.
     assert sc._SESSION_PLATFORM.get() is sc._UNSET
     with bind("sid-outer"):
         assert get_current_session_key(default="") == "sid-outer"
+        assert sc._SESSION_PLATFORM.get() == "webui"
         with bind("sid-inner"):
             assert get_current_session_key(default="") == "sid-inner"
+            assert sc._SESSION_PLATFORM.get() == "webui"
         # Reset-token restores the OUTER value (composes under nesting),
         # it does NOT clear to "".
         assert get_current_session_key(default="") == "sid-outer"
+        assert sc._SESSION_PLATFORM.get() == "webui"
         # The binder must never disturb the other session vars.
-        assert sc._SESSION_PLATFORM.get() is sc._UNSET
+        assert sc._SESSION_CHAT_ID.get() is sc._UNSET
+        assert sc._SESSION_USER_ID.get() is sc._UNSET
     # Full exit restores _UNSET → env fallback resumes (CLI/cron compat).
     assert sc._SESSION_KEY.get() is sc._UNSET
     assert sc._SESSION_PLATFORM.get() is sc._UNSET

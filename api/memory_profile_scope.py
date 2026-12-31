@@ -329,22 +329,46 @@ def memory_status_for_agent(agent: Any) -> Optional[dict]:
     return _status_for_code(code)
 
 
+_MEMORY_MANAGER_MODULE = "agent.memory_manager"
+
+
+def _claim_call_site(mm: Any) -> Any:
+    """The module whose globals the Agent's ``MemoryManager`` reads ``claim_instance``
+    from, given the loaded ``agent.memory_manager`` ``mm`` (#9778); None when unknown.
+
+    ``initialize_all`` calls ``claim_instance`` by bare name, so the name is looked up in
+    the module that defines ``MemoryManager``: ``agent.memory_manager`` itself while it
+    was a module, ``agent.memory_manager.manager`` since it became a package (whose
+    ``__init__`` re-exports ``MemoryManager`` but not ``claim_instance``). That is the
+    module the guard must wrap. The definition in ``agent.memory_caller_scope`` is never
+    wrapped: a module that ``from``-imports it afterwards would get the wrapper and be
+    wrapped a second time. Never imports anything: the defining module of a loaded class
+    is already loaded."""
+    manager_cls = getattr(mm, "MemoryManager", None)
+    site_name = getattr(manager_cls, "__module__", None) if manager_cls is not None else None
+    if not isinstance(site_name, str) or site_name in (_MEMORY_MANAGER_MODULE, getattr(mm, "__name__", None)):
+        return mm  # MemoryManager absent, or defined in agent.memory_manager itself
+    return sys.modules.get(site_name)
+
+
 def _claim_seam_available() -> Optional[bool]:
-    """Whether the Agent has ``agent.memory_manager.claim_instance`` (None: unknown).
+    """Whether the Agent's ``MemoryManager`` call site has ``claim_instance``
+    (``_claim_call_site``; None: unknown).
 
     Never imports the Agent runtime from a request thread before it is bound: the first
     cache-miss GET /api/session after boot would otherwise pull in ~84 modules (including
     the tools registry singleton). Until then the answer is unknown; the first turn reports
     the real status."""
-    mm = sys.modules.get("agent.memory_manager")
+    mm = sys.modules.get(_MEMORY_MANAGER_MODULE)
     if mm is None:
         if "run_agent" not in sys.modules:
             return None
         try:
-            mm = importlib.import_module("agent.memory_manager")
+            mm = importlib.import_module(_MEMORY_MANAGER_MODULE)
         except Exception:
             return None
-    return callable(getattr(mm, "claim_instance", None))
+    site = _claim_call_site(mm)
+    return site is not None and callable(getattr(site, "claim_instance", None))
 
 
 def predicted_memory_status(profile_home: str) -> Optional[dict]:
@@ -632,12 +656,13 @@ def construct_profile_scoped_agent(
             # guard, no external provider is initialised in multi-profile operation.
             _log_once(
                 "no-claim-multi",
-                "[webui] #8517: this Hermes Agent cannot keep a memory provider instance with "
-                "one profile (no claim_instance; older than 2026-10-17) and this WebUI serves "
-                "several profiles, so external memory providers are turned off for every "
-                "agent (built-in memory still works). Upgrade the Agent to restore them.",
+                "[webui] #8517: this Hermes Agent's claim_instance seam was not found (Agents "
+                "older than 2026-10-17 have none) and this WebUI serves several profiles, so a "
+                "memory provider instance cannot be kept with one profile: external memory "
+                "providers are turned off for every agent (built-in memory still works). "
+                "Upgrade the Agent to restore them.",
             )
-            reason = "external memory providers are off: Agent without claim_instance and several profiles"
+            reason = "external memory providers are off: Agent claim_instance seam not found and several profiles"
             keep_builtin = True
             stable_for_process = True
         if reason is not None:
@@ -665,7 +690,7 @@ def construct_profile_scoped_agent(
             logger.warning(
                 "[webui] #8804: a teardown of the memory provider of profile home %r is still "
                 "running, and this Hermes Agent cannot keep a new agent off the instance it "
-                "closes (no claim_instance; older than 2026-10-17). The agent built for "
+                "closes (its claim_instance seam was not found). The agent built for "
                 "session %s runs without memory this turn and is not cached; the next turn "
                 "constructs it again.",
                 profile_home, session_id,
@@ -982,7 +1007,9 @@ def call_as_session_owner(
 #
 # The Agent's ``MemoryManager.initialize_all`` calls
 # ``claim_instance(provider, hermes_home)`` (agent/memory_caller_scope.py, looked up
-# through the ``agent.memory_manager`` module global) for every external provider,
+# as a global of the module that defines ``MemoryManager``: ``agent.memory_manager``,
+# or ``agent.memory_manager.manager`` once that became a package, #9778) for every
+# external provider,
 # drops the provider when the claim is refused, and only then calls
 # ``provider.initialize(hermes_home=...)``. Agent c9de6070+ also passes
 # ``manager=self``; the guard hands every argument after ``home`` to the Agent's
@@ -1094,12 +1121,13 @@ def _claim_for_profile(
 
 
 def install_shared_provider_instance_guard() -> bool:
-    """Wrap the Agent's ``agent.memory_manager.claim_instance`` once per loaded module.
-    True when the guard is active. Agents without that seam (before 2026-10-17) are
-    left as they are and logged once; ``construct_profile_scoped_agent`` then turns
-    external providers off unless this process serves a single profile."""
+    """Wrap the Agent's ``claim_instance`` at its ``MemoryManager`` call site
+    (``_claim_call_site``) once per loaded module. True when the guard is active. An
+    Agent whose call site has no such seam (Agents before 2026-10-17) is left as it is
+    and logged once; ``construct_profile_scoped_agent`` then turns external providers
+    off unless this process serves a single profile."""
     try:
-        mm = sys.modules.get("agent.memory_manager") or importlib.import_module("agent.memory_manager")
+        mm = sys.modules.get(_MEMORY_MANAGER_MODULE) or importlib.import_module(_MEMORY_MANAGER_MODULE)
     except Exception:
         _log_once(
             "shared-guard-import",
@@ -1107,20 +1135,22 @@ def install_shared_provider_instance_guard() -> bool:
             "shares one instance across profiles is not guarded in this process.",
         )
         return False
-    current = getattr(mm, "claim_instance", None)
+    site = _claim_call_site(mm)
+    current = getattr(site, "claim_instance", None) if site is not None else None
     if getattr(current, _GUARD_MARK, False):
         return True
     if not callable(current):
         _log_once(
             "shared-guard-seam",
-            "[webui] #8517: this Hermes Agent has no memory provider instance claim (older "
-            "than 2026-10-17); a provider that hands every agent one shared instance could "
-            "mix profiles' memory, so external memory providers stay off while this WebUI "
-            "serves several profiles. Upgrade the Agent.",
+            "[webui] #8517: this Hermes Agent has no memory provider instance claim (its "
+            "claim_instance seam was not found where its MemoryManager calls it); a provider "
+            "that hands every agent one shared instance could mix profiles' memory, so "
+            "external memory providers stay off while this WebUI serves several profiles. "
+            "Upgrade the Agent.",
         )
         return False
     with _install_lock:
-        current = getattr(mm, "claim_instance", None)
+        current = getattr(site, "claim_instance", None)
         if getattr(current, _GUARD_MARK, False):
             return True
 
@@ -1129,7 +1159,7 @@ def install_shared_provider_instance_guard() -> bool:
             return _claim_for_profile(current, provider, home, *args, **kwargs)
 
         setattr(claim_instance, _GUARD_MARK, True)
-        mm.claim_instance = claim_instance
+        site.claim_instance = claim_instance
     return True
 
 

@@ -4074,8 +4074,12 @@ def _get_cached_session_list_payload(
         timeout = _SESSIONS_CACHE_WAIT_SECONDS
     event.wait(timeout)
 
-    latest, is_fresh = _session_list_cache_get(key, allow_stale=False)
-    if latest is not None:
+    # Re-probe without evicting. A strict probe pops a source-stale entry, and
+    # under state.db churn that entry is what every later request during this
+    # rebuild would reuse; popping it sent each of them to the fallback build
+    # below, beside the live owner (#9474).
+    latest, latest_status = _session_list_cache_probe(key, allow_stale=True)
+    if latest_status == _SESSION_LIST_CACHE_FRESH:
         if diag is not None:
             try:
                 diag.stage("session_list_cache_wait_hit")
@@ -33179,6 +33183,16 @@ def _handle_chat_sync(handler, body):
     # construction through the end of run_conversation (closed in ``finally``).
     _sync_turn_scope = contextlib.ExitStack()
     try:
+        # The session platform marker for this turn, held in the context for
+        # the whole turn (released with the scope in ``finally``). The
+        # ``os.environ`` copy is shared with overlapping streamed chats, and
+        # one of those ending removes it while this turn is still running.
+        try:
+            from gateway.session_context import _SESSION_PLATFORM
+
+            _sync_turn_scope.callback(_SESSION_PLATFORM.reset, _SESSION_PLATFORM.set("webui"))
+        except Exception:
+            logger.debug("sync turn _SESSION_PLATFORM bind failed", exc_info=True)
         AIAgent = require_ai_agent_class()
 
         with CHAT_LOCK:
