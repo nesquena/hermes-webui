@@ -485,16 +485,22 @@ names the last origin row the pre-cut copy had consumed, derived by matching cop
 rows to the identity-bearing origin in order. A trailing WebUI-owned row does not
 move the boundary, and historically partial row-id projections are matched by
 exact visible-content identity (workspace prefix folded) with close timestamps
-within the content-match window rather than by the maximum stamped id.
+within the content-match window (or both rows lacking a timestamp) rather than
+by the maximum stamped id. Contradictory or malformed row-id aliases on either
+the copy row or the origin row fail closed and never fall back to a content
+claim.
 
 A WebUI-owned turn the copy wrote itself carries no durable row id until an
 origin projection reaches it. The same ordered content-identity match claims
 that origin row as already held, so a refresh neither appends a second copy nor
 loses the turn; the copy's own row stays in place. A content-only claim also
-requires valid timestamps on both rows within 120 seconds of each other (and
-fails closed when either timestamp is missing), so an earlier id-less WebUI
-prompt such as `continue` cannot swallow a separate later TUI prompt repeating
-the same text. Held rows whose origin row
+requires either valid timestamps on both rows within 120 seconds of each other,
+or neither row carrying a timestamp (invalid timestamp values fail closed, and
+a timestamp on only one side never matches), so an earlier id-less WebUI prompt
+such as `continue` cannot swallow a separate later TUI prompt repeating the
+same text, while a historical `timestamp=NULL` origin row that was present in
+the pre-cut copy still advances the frontier instead of resurrecting after
+the cut. Held rows whose origin row
 gained tool metadata (#1772) are enriched in place by durable id and visible
 content, and only for fields the copy lacks.
 

@@ -15424,12 +15424,20 @@ def _match_copy_rows_to_origin_rows(current_messages, origin_messages):
     matching without a timestamp bound could pair an unmirrored id-less WebUI
     prompt with a later TUI prompt that merely repeats its text (e.g. two
     separate ``continue`` commands), claiming the new origin row id as already
-    held and dropping that prompt while its reply is admitted.  Missing or
-    non-finite timestamps fail closed for content claims; durable row-id
-    matches never depend on timestamps.  Matching is ordered and one-to-one,
-    so a removed origin row cannot absorb a later row that merely resembles
-    the copy's surviving rows, and a genuine new row with identical text still
-    gets its own origin position.
+    held and dropping that prompt while its reply is admitted.  Both rows
+    having valid timestamps within
+    ``_ORIGIN_CONTENT_MATCH_MAX_TIMESTAMP_DELTA`` seconds satisfies that
+    bound.  Historical state.db rows can carry ``timestamp=NULL``: when BOTH
+    rows have no timestamp (and neither carries an invalid timestamp value),
+    exact visible-content identity alone may match them, because failing
+    closed there would leave a truncated NULL-timestamp tail row above the
+    recorded frontier and resurrect it on refresh.  A timestamp on only one
+    side never matches.  Durable row-id matches never depend on timestamps.
+    Contradictory or malformed row-id aliases on either side fail closed
+    rather than falling back to a content claim.  Matching is ordered and
+    one-to-one, so a removed origin row cannot absorb a later row that merely
+    resembles the copy's surviving rows, and a genuine new row with identical
+    text still gets its own origin position.
 
     Returns ordered ``(origin_index, origin_row_id)`` pairs; the row id is
     ``None`` when the matched origin row carries no durable identity.
@@ -15441,32 +15449,45 @@ def _match_copy_rows_to_origin_rows(current_messages, origin_messages):
     for copy_message in current_messages:
         if not isinstance(copy_message, dict):
             continue
-        copy_row_id = _state_db_row_identity(copy_message)
+        copy_row_id, copy_row_id_valid = _state_db_row_identity_details(copy_message)
+        if not copy_row_id_valid:
+            continue
         copy_timestamp = None
         copy_identity = None
         if copy_row_id is None:
-            copy_timestamp = _message_exact_timestamp(copy_message)
-            if copy_timestamp is None:
+            copy_timestamp, copy_ts_valid = _message_exact_timestamp_details(copy_message)
+            if not copy_ts_valid:
                 continue
             copy_identity = _origin_row_content_identity(copy_message)
             if copy_identity is None:
                 continue
         for index in range(pointer, len(origin_messages)):
             origin_message = origin_messages[index]
+            origin_row_id, origin_row_id_valid = _state_db_row_identity_details(
+                origin_message
+            )
+            if not origin_row_id_valid:
+                continue
             if copy_row_id is not None:
-                if _state_db_row_identity(origin_message) != copy_row_id:
+                if origin_row_id != copy_row_id:
                     continue
             else:
                 if _origin_row_content_identity(origin_message) != copy_identity:
                     continue
-                origin_timestamp = _message_exact_timestamp(origin_message)
-                if (
-                    origin_timestamp is None
-                    or abs(copy_timestamp - origin_timestamp)
+                origin_timestamp, origin_ts_valid = _message_exact_timestamp_details(
+                    origin_message
+                )
+                if not origin_ts_valid:
+                    continue
+                if copy_timestamp is None or origin_timestamp is None:
+                    if copy_timestamp is not None or origin_timestamp is not None:
+                        continue
+                elif (
+                    abs(copy_timestamp - origin_timestamp)
                     > _ORIGIN_CONTENT_MATCH_MAX_TIMESTAMP_DELTA
                 ):
                     continue
-            matched.append((index, _state_db_row_identity(origin_message)))
+            matched.append((index, origin_row_id))
             pointer = index + 1
             break
     return matched

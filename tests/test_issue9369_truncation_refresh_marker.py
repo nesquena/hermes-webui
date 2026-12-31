@@ -1696,8 +1696,9 @@ def test_production_reader_close_webui_repeat_still_claims_origin_mirror(
 
 
 def test_matcher_missing_timestamp_or_durable_id_rules():
-    """Unit pins for the content-claim timestamp guard: missing timestamps fail
-    closed for id-less rows, while durable row-id matches stay authoritative.
+    """Unit pins for the content-claim timestamp guard: one-sided missing or
+    invalid timestamps fail closed for id-less rows, while durable row-id
+    matches stay authoritative (both-missing NULL case pinned separately).
     """
     from api.models import _match_copy_rows_to_origin_rows
 
@@ -1725,3 +1726,102 @@ def test_matcher_missing_timestamp_or_durable_id_rules():
         [{"role": "user", "content": "first", "timestamp": 1.0, "_state_db_row_id": 2}],
         [{"role": "user", "content": "first", "timestamp": 999.0, "_state_db_row_id": 2}],
     ) == [(0, '2')]
+
+
+def test_production_reader_null_timestamp_removed_tail_row_not_resurrected(
+    tmp_path, monkeypatch,
+):
+    """Greptile P2: an origin row with timestamp=NULL that the historical copy
+    projection held without a durable row id must still be counted when the
+    truncation frontier is recorded.
+
+    Otherwise the frontier stops at the preceding row, and once the tail row is
+    cut away the marked refresh sees its durable id above the frontier and
+    resurrects the deleted row as "new".
+    """
+    sid = "prod-null-ts-removed-9369"
+    db_path = _create_real_state_db(tmp_path, monkeypatch, sid, [
+        {"role": "user", "content": "keep me", "timestamp": 100.0},
+        {"role": "assistant", "content": "null ts tail reply", "timestamp": None},
+    ])
+    session = _claim_through_production_reader(tmp_path, monkeypatch, sid)
+    # Simulate an older claimed sidecar whose plain projection omitted durable ids.
+    session.messages = [
+        {k: v for k, v in row.items() if k != "_state_db_row_id"}
+        for row in session.messages
+    ]
+    session.save()
+    _reload_from_disk()
+
+    session = models.get_session(sid)
+    _truncate(session, 1)
+    session.save()
+    _reload_from_disk()
+
+    _append_real_state_db_rows(db_path, sid, [
+        {"role": "user", "content": "brand new after cut", "timestamp": 200.0},
+    ])
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(result.messages) == ["keep me", "brand new after cut"], (
+        _contents(result.messages)
+    )
+
+
+def test_matcher_null_timestamp_matches_only_when_both_sides_missing():
+    """A timestamp-less row may content-match another timestamp-less row, but
+    never a timestamped origin row (which could be a separate later TUI turn).
+    """
+    from api.models import _match_copy_rows_to_origin_rows
+
+    # Both timestamps missing -> exact content identity may match.
+    assert _match_copy_rows_to_origin_rows(
+        [{"role": "user", "content": "legacy"}],
+        [{"role": "user", "content": "legacy", "_state_db_row_id": 5}],
+    ) == [(0, '5')]
+    # Copy missing timestamp, origin has one (e.g. later TUI repeat) -> no match.
+    assert _match_copy_rows_to_origin_rows(
+        [{"role": "user", "content": "continue"}],
+        [{"role": "user", "content": "continue", "timestamp": 500.0, "_state_db_row_id": 5}],
+    ) == []
+    # Copy has timestamp, origin missing -> no match.
+    assert _match_copy_rows_to_origin_rows(
+        [{"role": "user", "content": "legacy", "timestamp": 100.0}],
+        [{"role": "user", "content": "legacy", "_state_db_row_id": 5}],
+    ) == []
+
+
+def test_matcher_invalid_row_id_aliases_fail_closed():
+    """Greptile P2: contradictory or malformed state.db id aliases are invalid
+    provenance, not missing provenance — neither side may fall back to content
+    matching to claim an origin row id.
+    """
+    from api.models import _match_copy_rows_to_origin_rows
+
+    origin = [
+        {"role": "user", "content": "continue", "timestamp": 100.0, "_state_db_row_id": 7},
+    ]
+    # Contradictory aliases on the copy row.
+    assert _match_copy_rows_to_origin_rows(
+        [{"role": "user", "content": "continue", "timestamp": 100.0,
+          "_state_db_row_id": 7, "_row_id": 8}],
+        origin,
+    ) == []
+    # Malformed alias on the copy row.
+    assert _match_copy_rows_to_origin_rows(
+        [{"role": "user", "content": "continue", "timestamp": 100.0,
+          "_state_db_row_id": "not-a-number"}],
+        origin,
+    ) == []
+    # Invalid alias on the origin row cannot be matched onto either.
+    assert _match_copy_rows_to_origin_rows(
+        [{"role": "user", "content": "continue", "timestamp": 100.0}],
+        [{"role": "user", "content": "continue", "timestamp": 100.0,
+          "_state_db_row_id": 7, "_db_row_id": 9}],
+    ) == []
+    # Valid durable ids still match normally.
+    assert _match_copy_rows_to_origin_rows(
+        [{"role": "user", "content": "continue", "timestamp": 100.0,
+          "_state_db_row_id": 7, "_row_id": "7"}],
+        origin,
+    ) == [(0, '7')]
