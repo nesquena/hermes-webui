@@ -241,7 +241,7 @@ If an AI assistant is helping with install, reinstall, bootstrap, provider setup
 
 #### New Chat model selection across profile switches
 
-New Chat chooses its model/provider pair in this order: a project-bound model, a one-shot override from the empty composer (when no conversation is loaded), the profile's configured default, a fresh explicit picker choice, then the ordinary picker or persisted preference. A configured default travels with its own provider; sharing an endpoint does not merge provider identities.
+New Chat chooses its model/provider pair in this order: a project-bound model, a one-shot override from the empty composer (when no conversation is loaded), the profile's configured default, a fresh explicit picker choice, then the ordinary picker or persisted preference. A configured default travels with its own provider; sharing an endpoint does not merge provider identities. On session create, a configured-default provider pin is kept only when the cached catalog marks that pair `owned` (independent model membership from a curated allowlist or a complete live catalog); otherwise the pin is dropped and the model resolves from cache only, without live provider probes (see `docs/architecture/send-path-model-provider.md`).
 
 Switching to a profile without a configured default starts a one-shot model reset. The switch clears the previous profile's default pair, shared persisted preference, and the loaded session's explicit-pick marker. Until the destination catalog has been rebuilt and reconciled into a non-empty picker, New Chat quarantines the old picker selection and shared persisted pair. An empty or failed catalog leaves the reset armed; a successful non-empty rebuild ends it.
 

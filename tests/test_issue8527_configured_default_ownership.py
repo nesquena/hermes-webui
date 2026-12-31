@@ -176,7 +176,7 @@ def test_session_create_helper_accepts_the_catalog_provider_id(
     monkeypatch.setattr(
         routes,
         "_session_model_state_from_request",
-        lambda model, provider: (model, provider),
+        lambda model, provider, **kwargs: (model, provider),
     )
     monkeypatch.setattr(routes, "get_active_profile_name", lambda: "work")
 
@@ -216,7 +216,7 @@ def test_session_create_helper_keeps_distinct_custom_provider_routes(monkeypatch
     monkeypatch.setattr(
         routes,
         "_session_model_state_from_request",
-        lambda model, provider: (model, provider),
+        lambda model, provider, **kwargs: (model, provider),
     )
     monkeypatch.setattr(routes, "get_active_profile_name", lambda: "work")
 
@@ -230,7 +230,7 @@ def test_session_create_helper_keeps_only_owned_default_provider(monkeypatch, st
     # The fence runs BEFORE the resolver, so the stub echoes its inputs: a
     # non-owned verdict must arrive at the resolver with the pin already gone.
     monkeypatch.setattr(
-        routes, "_session_model_state_from_request", lambda model, provider, *args: (model, provider)
+        routes, "_session_model_state_from_request", lambda model, provider, *args, **kwargs: (model, provider)
     )
     monkeypatch.setattr(models, "_configured_default_ownership_for_profile", lambda profile, model, provider: state)
     monkeypatch.setattr(routes, "get_active_profile_name", lambda: "work")
@@ -244,7 +244,7 @@ def test_session_create_helper_keeps_only_owned_default_provider(monkeypatch, st
 
 
 def test_session_create_helper_leaves_an_explicit_non_default_pick_alone(monkeypatch):
-    monkeypatch.setattr(routes, "_session_model_state_from_request", lambda *args: ("other-model", "openrouter"))
+    monkeypatch.setattr(routes, "_session_model_state_from_request", lambda *args, **kwargs: ("other-model", "openrouter"))
     monkeypatch.setattr(models, "_profile_default_model_state", lambda profile=None: (MODEL, "or-general"))
     monkeypatch.setattr(
         config,
@@ -441,6 +441,7 @@ def test_session_create_composes_producer_cache_and_request(monkeypatch, tmp_pat
     def recording_from_request(model, provider, *args, **kwargs):
         order.append("resolver")
         seen["provider_at_resolver"] = provider
+        seen["prefer_cached_catalog"] = kwargs.get("prefer_cached_catalog", False)
         return real_from_request(model, provider, *args, **kwargs)
 
     monkeypatch.setattr(config, "get_cached_configured_default_ownership", recording_get_cached)
@@ -459,10 +460,11 @@ def test_session_create_composes_producer_cache_and_request(monkeypatch, tmp_pat
     )
     assert order == ["ownership", "resolver"]
     assert seen["provider_at_resolver"] == "or-general"
+    assert seen["prefer_cached_catalog"] is False
     assert (model, provider) == (MODEL, "or-general")
 
     # ``unknown`` from the same producer/cache path: the fence strips the pin
-    # BEFORE the resolver runs, so the resolver receives the bare model.
+    # BEFORE the resolver runs and hands the bare model over cache-only.
     catalog["configured_default_ownership"]["state"] = "unknown"
     config._save_models_cache_to_disk(catalog)
     order.clear()
@@ -472,5 +474,56 @@ def test_session_create_composes_producer_cache_and_request(monkeypatch, tmp_pat
     )
     assert order == ["ownership", "resolver"]
     assert seen["provider_at_resolver"] is None
+    assert seen["prefer_cached_catalog"] is True
     # The stripped pin may not reappear downstream; the resolver owns the rest.
     assert provider != "or-general"
+
+
+@pytest.mark.parametrize("state", ["known-mismatch", "unknown"])
+def test_session_create_non_owned_never_uses_live_discovery(monkeypatch, state):
+    """Greptile P1 regression: non-owned resolution must be cache-only.
+
+    Resolving a bare model without a pin normally falls into the resolver's
+    slow path, which calls ``get_available_models()`` with no ``prefer_cache``
+    and can trigger live provider probes or join a rebuild on session create.
+    """
+    catalog_kwargs: list = []
+    monkeypatch.setattr(models, "_configured_default_ownership_for_profile", lambda *args: state)
+    monkeypatch.setattr(routes, "get_active_profile_name", lambda: "work")
+
+    # Mirror the real `get_available_models(*, prefer_cache=False, ...)` signature:
+    # the resolver introspects `prefer_cache` and falls back to a bare call for
+    # zero-arg stubs (see `_resolve_compatible_session_model_state`).
+    def _catalog(prefer_cache=False, **kwargs):
+        catalog_kwargs.append({"prefer_cache": prefer_cache, **kwargs})
+        return {
+            "active_provider": "openrouter",
+            "default_model": MODEL,
+            "groups": [{"provider_id": "openrouter", "models": [{"id": MODEL}]}],
+            "aliases": {},
+        }
+
+    monkeypatch.setattr(routes, "get_available_models", _catalog)
+    _model, provider = routes._session_create_model_state(
+        {"profile": "work", "model": "gpt-5.5", "model_provider": "openai"}
+    )
+
+    assert provider is None
+    assert catalog_kwargs, "bare-model resolution is expected to consult a catalog"
+    assert all(call.get("prefer_cache") is True for call in catalog_kwargs)
+
+
+def test_session_create_owned_uses_fast_path_without_catalog(monkeypatch):
+    catalog_calls: list = []
+    monkeypatch.setattr(models, "_configured_default_ownership_for_profile", lambda *args: "owned")
+    monkeypatch.setattr(routes, "get_active_profile_name", lambda: "work")
+    monkeypatch.setattr(
+        routes, "get_available_models", lambda *args, **kwargs: catalog_calls.append(kwargs) or {}
+    )
+
+    model, provider = routes._session_create_model_state(
+        {"profile": "work", "model": "gpt-5.5", "model_provider": "openai"}
+    )
+
+    assert (model, provider) == ("gpt-5.5", "openai")
+    assert catalog_calls == []

@@ -11510,6 +11510,8 @@ def _session_model_state_from_request(
     model: str | None,
     requested_provider: str | None,
     current_provider: str | None = None,
+    *,
+    prefer_cached_catalog: bool = False,
 ) -> tuple[str | None, str | None]:
     model_value = str(model).strip() if model is not None else None
     provider = (
@@ -11526,6 +11528,7 @@ def _session_model_state_from_request(
         model_value, provider, _changed = _resolve_compatible_session_model_state(
             model_value,
             provider,
+            prefer_cached_catalog=prefer_cached_catalog,
         )
     return model_value, provider
 
@@ -11536,9 +11539,11 @@ def _session_create_model_state(data: dict) -> tuple[str | None, str | None]:
     The ownership signal is consulted only at this session-create boundary,
     BEFORE ``_session_model_state_from_request()`` runs: that function's fast
     path would otherwise return an unearned provider pin verbatim. ``owned``
-    keeps the requested provider; ``known-mismatch`` and ``unknown`` drop only
-    the pin and let the resolver run on the bare model. The shared resolver
-    and every other caller keep their existing behaviour.
+    keeps the requested provider and runs the ordinary resolver path.
+    ``known-mismatch`` and ``unknown`` drop only the pin and let the resolver
+    run on the bare model with ``prefer_cached_catalog=True``, so session
+    create never waits on live provider probes or a rebuild. The shared
+    resolver and every other caller keep their existing behaviour.
     """
     model = data.get("model")
     provider = data.get("model_provider")
@@ -11550,7 +11555,7 @@ def _session_create_model_state(data: dict) -> tuple[str | None, str | None]:
     except Exception:
         ownership = "unknown"
     if ownership in {"known-mismatch", "unknown"}:
-        provider = None
+        return _session_model_state_from_request(model, None, prefer_cached_catalog=True)
     return _session_model_state_from_request(model, provider)
 
 

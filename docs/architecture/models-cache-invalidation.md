@@ -11,7 +11,17 @@ which the #7556 review flagged as an undocumented runtime contract.
   with `_AVAILABLE_MODELS_CACHE_TTL` set to 24 hours.
 - **On disk:** one `models_cache.json` per profile under the WebUI state
   directory (`_get_models_cache_path()`), stamped with `_schema_version` and
-  `_webui_version`.
+  `_webui_version`. Persisted keys also include `configured_default_ownership`
+  (`{"model", "provider", "resolved_provider", "state"}`, #8527): the bounded
+  tri-state verdict (`owned` / `known-mismatch` / `unknown`) for whether the
+  profile's configured default provider may own its configured default model.
+  A disk entry without that field loads with `state: "unknown"`, and the
+  budget-timeout stale fallback always rewrites it to `unknown` — an old
+  snapshot never promotes a provider pin on session create. `owned` is
+  computed only from independent model membership (a curated
+  `providers`/`custom_providers` allowlist or a complete live catalog), never
+  from `fallback_providers`, credential-pool presence, or static
+  `_PROVIDER_MODELS` seeds.
 - **Parse memo:** one process-wide single slot, `_models_disk_payload_memo`,
   guarded by `_models_disk_payload_memo_lock`. It is NOT a cache of the catalog
   and never outlives a single session visit — see
@@ -176,8 +186,9 @@ slot so the next reader retries from scratch.
 
 ## Version stamps (independent of the fingerprint)
 
-- `_schema_version` must equal `_MODELS_CACHE_SCHEMA_VERSION` (currently `3`).
-  Bump it when the cached payload shape changes incompatibly.
+- `_schema_version` must equal `_MODELS_CACHE_SCHEMA_VERSION` (currently `4`).
+  Bump it when the cached payload shape changes incompatibly. Version `4` adds
+  the persisted `configured_default_ownership` field (#8527).
 - `_webui_version` must equal the running version, which forces a rebuild after
   every release so picker-shape fixes appear immediately instead of after the
   TTL expires. When the runtime version cannot be resolved (early boot), that
