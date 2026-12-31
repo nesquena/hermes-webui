@@ -15409,6 +15409,9 @@ def _origin_row_content_identity(message, *, include_tool_calls: bool = True):
     return (role, content, tool_call_id, tool_name, _tc_key)
 
 
+_ORIGIN_CONTENT_MATCH_MAX_TIMESTAMP_DELTA = 120.0
+
+
 def _match_copy_rows_to_origin_rows(current_messages, origin_messages):
     """Map copy rows onto origin rows in order, one-to-one.
 
@@ -15416,10 +15419,17 @@ def _match_copy_rows_to_origin_rows(current_messages, origin_messages):
     same logical conversation.  A copy row that carries a durable row id maps
     by that id.  A WebUI-owned row the copy wrote itself carries no row id
     until an origin projection reaches it, so it maps to the origin row with
-    the same exact visible-content identity (workspace prefix folded).
-    Matching is ordered and one-to-one, so a removed origin row cannot absorb
-    a later row that merely resembles the copy's surviving rows, and a
-    genuine new row with identical text still gets its own origin position.
+    the same exact visible-content identity (workspace prefix folded) whose
+    timestamp is close enough to belong to the same turn.  Content-only
+    matching without a timestamp bound could pair an unmirrored id-less WebUI
+    prompt with a later TUI prompt that merely repeats its text (e.g. two
+    separate ``continue`` commands), claiming the new origin row id as already
+    held and dropping that prompt while its reply is admitted.  Missing or
+    non-finite timestamps fail closed for content claims; durable row-id
+    matches never depend on timestamps.  Matching is ordered and one-to-one,
+    so a removed origin row cannot absorb a later row that merely resembles
+    the copy's surviving rows, and a genuine new row with identical text still
+    gets its own origin position.
 
     Returns ordered ``(origin_index, origin_row_id)`` pairs; the row id is
     ``None`` when the matched origin row carries no durable identity.
@@ -15432,19 +15442,30 @@ def _match_copy_rows_to_origin_rows(current_messages, origin_messages):
         if not isinstance(copy_message, dict):
             continue
         copy_row_id = _state_db_row_identity(copy_message)
-        copy_identity = (
-            None if copy_row_id is not None
-            else _origin_row_content_identity(copy_message)
-        )
-        if copy_row_id is None and copy_identity is None:
-            continue
+        copy_timestamp = None
+        copy_identity = None
+        if copy_row_id is None:
+            copy_timestamp = _message_exact_timestamp(copy_message)
+            if copy_timestamp is None:
+                continue
+            copy_identity = _origin_row_content_identity(copy_message)
+            if copy_identity is None:
+                continue
         for index in range(pointer, len(origin_messages)):
             origin_message = origin_messages[index]
             if copy_row_id is not None:
                 if _state_db_row_identity(origin_message) != copy_row_id:
                     continue
-            elif _origin_row_content_identity(origin_message) != copy_identity:
-                continue
+            else:
+                if _origin_row_content_identity(origin_message) != copy_identity:
+                    continue
+                origin_timestamp = _message_exact_timestamp(origin_message)
+                if (
+                    origin_timestamp is None
+                    or abs(copy_timestamp - origin_timestamp)
+                    > _ORIGIN_CONTENT_MATCH_MAX_TIMESTAMP_DELTA
+                ):
+                    continue
             matched.append((index, _state_db_row_identity(origin_message)))
             pointer = index + 1
             break

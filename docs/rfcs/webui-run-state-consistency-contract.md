@@ -484,13 +484,17 @@ WebUI-owned cuts must not stamp CLI refresh authority onto their sidecars.
 names the last origin row the pre-cut copy had consumed, derived by matching copy
 rows to the identity-bearing origin in order. A trailing WebUI-owned row does not
 move the boundary, and historically partial row-id projections are matched by
-exact visible-content identity (workspace prefix folded) rather than by the
-maximum stamped id.
+exact visible-content identity (workspace prefix folded) with close timestamps
+within the content-match window rather than by the maximum stamped id.
 
 A WebUI-owned turn the copy wrote itself carries no durable row id until an
 origin projection reaches it. The same ordered content-identity match claims
 that origin row as already held, so a refresh neither appends a second copy nor
-loses the turn; the copy's own row stays in place. Held rows whose origin row
+loses the turn; the copy's own row stays in place. A content-only claim also
+requires valid timestamps on both rows within 120 seconds of each other (and
+fails closed when either timestamp is missing), so an earlier id-less WebUI
+prompt such as `continue` cannot swallow a separate later TUI prompt repeating
+the same text. Held rows whose origin row
 gained tool metadata (#1772) are enriched in place by durable id and visible
 content, and only for fields the copy lacks.
 

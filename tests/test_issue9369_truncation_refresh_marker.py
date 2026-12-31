@@ -1623,3 +1623,105 @@ def test_production_reader_enrichment_does_not_touch_unrelated_rows(
     assistant_rows = [m for m in result.messages if m["role"] == "assistant"]
     assert assistant_rows[0].get("content") == "copy-owned wording"
     assert assistant_rows[0].get("tool_calls") is None
+
+
+def test_production_reader_unmirrored_webui_repeat_does_not_swallow_tui_prompt(
+    tmp_path, monkeypatch,
+):
+    """Greptile P2: a separate TUI 'continue' with widely separated timestamp
+    must not be claimed by an earlier id-less WebUI 'continue'.
+
+    The copy's WebUI-owned prompt has no durable row id and no origin mirror
+    yet (e.g. interrupted before state.db write). A later TUI prompt with the
+    same text has a new durable row id and its own reply. Content-only ordered
+    matching without a timestamp proximity guard claims the TUI prompt's row
+    id as already held, dropping the prompt while appending its reply.
+    """
+    sid = "prod-repeat-continue-9369"
+    db_path = _create_real_state_db(tmp_path, monkeypatch, sid, [
+        {"role": "user", "content": "first", "timestamp": 1.0},
+        {"role": "assistant", "content": "reply first", "timestamp": 2.0},
+        {"role": "user", "content": "second", "timestamp": 3.0},
+        {"role": "assistant", "content": "reply second", "timestamp": 4.0},
+    ])
+    session = _claim_through_production_reader(tmp_path, monkeypatch, sid)
+    _truncate(session, 2)
+    session.save()
+    _reload_from_disk()
+
+    _append_webui_turn(sid, "continue", 100.0)
+    _append_real_state_db_rows(db_path, sid, [
+        {"role": "user", "content": "continue", "timestamp": 500.0},
+        {"role": "assistant", "content": "tui reply", "timestamp": 501.0},
+    ])
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    contents = _contents(result.messages)
+    assert contents == [
+        "first", "reply first", "continue", "continue", "tui reply",
+    ], contents
+    assert [m.get("_state_db_row_id") for m in result.messages] == [
+        1, 2, None, 5, 6,
+    ]
+
+
+def test_production_reader_close_webui_repeat_still_claims_origin_mirror(
+    tmp_path, monkeypatch,
+):
+    """Control: a WebUI turn and its origin mirror written seconds apart still
+    match by content identity within the timestamp window (no duplicate).
+    """
+    sid = "prod-close-repeat-9369"
+    db_path = _create_real_state_db(tmp_path, monkeypatch, sid, [
+        {"role": "user", "content": "first", "timestamp": 1.0},
+        {"role": "assistant", "content": "reply first", "timestamp": 2.0},
+        {"role": "user", "content": "second", "timestamp": 3.0},
+        {"role": "assistant", "content": "reply second", "timestamp": 4.0},
+    ])
+    session = _claim_through_production_reader(tmp_path, monkeypatch, sid)
+    _truncate(session, 2)
+    session.save()
+    _reload_from_disk()
+
+    _append_webui_turn(sid, "continue", 100.0)
+    _append_real_state_db_rows(db_path, sid, [
+        {"role": "user", "content": "continue", "timestamp": 130.0},
+        {"role": "assistant", "content": "webui reply", "timestamp": 131.0},
+    ])
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(result.messages) == [
+        "first", "reply first", "continue", "webui reply",
+    ], _contents(result.messages)
+
+
+def test_matcher_missing_timestamp_or_durable_id_rules():
+    """Unit pins for the content-claim timestamp guard: missing timestamps fail
+    closed for id-less rows, while durable row-id matches stay authoritative.
+    """
+    from api.models import _match_copy_rows_to_origin_rows
+
+    # Missing copy timestamp -> no content claim on the id-less origin row.
+    assert _match_copy_rows_to_origin_rows(
+        [{"role": "user", "content": "continue"}],
+        [{"role": "user", "content": "continue", "timestamp": 100.0, "_state_db_row_id": 5}],
+    ) == []
+    # Missing origin timestamp -> no content claim either.
+    assert _match_copy_rows_to_origin_rows(
+        [{"role": "user", "content": "continue", "timestamp": 100.0}],
+        [{"role": "user", "content": "continue", "_state_db_row_id": 5}],
+    ) == []
+    # Window boundary: 120s delta matches, 121s does not.
+    assert _match_copy_rows_to_origin_rows(
+        [{"role": "user", "content": "continue", "timestamp": 100.0}],
+        [{"role": "user", "content": "continue", "timestamp": 220.0, "_state_db_row_id": 5}],
+    ) == [(0, '5')]
+    assert _match_copy_rows_to_origin_rows(
+        [{"role": "user", "content": "continue", "timestamp": 100.0}],
+        [{"role": "user", "content": "continue", "timestamp": 221.0, "_state_db_row_id": 5}],
+    ) == []
+    # Durable row id wins even across a large timestamp delta.
+    assert _match_copy_rows_to_origin_rows(
+        [{"role": "user", "content": "first", "timestamp": 1.0, "_state_db_row_id": 2}],
+        [{"role": "user", "content": "first", "timestamp": 999.0, "_state_db_row_id": 2}],
+    ) == [(0, '2')]

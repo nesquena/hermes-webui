@@ -823,10 +823,13 @@ def _truncation_state_db_row_frontier(messages, origin_messages=None):
 
     When the origin transcript is available, match the copy's rows against it
     in order.  Durable row id is authoritative when present; otherwise the
-    exact visible-content identity identifies the corresponding origin row.
-    This handles both historically partial default-reader identities and a
-    trailing WebUI-owned row with no origin identity: the frontier is the last
-    MATCHED origin row, not simply the copy's last row or maximum stamped id.
+    exact visible-content identity plus timestamp proximity (within
+    ``_ORIGIN_CONTENT_MATCH_MAX_TIMESTAMP_DELTA``) identifies the
+    corresponding origin row.  This handles both historically partial
+    default-reader identities and a trailing WebUI-owned row with no origin
+    identity without letting an old id-less row claim a separate later TUI
+    prompt that repeats its text: the frontier is the last MATCHED origin
+    row, not simply the copy's last row or maximum stamped id.
 
     Returns ``None`` when no origin row can be matched and the copy's last row
     also has no proven identity, in which case the caller keeps the legacy
