@@ -177,7 +177,7 @@ def test_messages_js_applies_chat_start_title():
 
 @pytest.mark.parametrize('timing', ['early', 'late', 'after_fallback', 'manual', 'cancelled'])
 def test_agent_title_reaches_saved_session_and_sidebar(tmp_path, monkeypatch, timing):
-    from api import models, streaming
+    from api import models, routes, streaming
     from api.session_events import subscribe_session_events, unsubscribe_session_events
     from api.session_ops import apply_session_title_rename
 
@@ -185,6 +185,7 @@ def test_agent_title_reaches_saved_session_and_sidebar(tmp_path, monkeypatch, ti
     monkeypatch.setattr(models, 'SESSION_INDEX_FILE', tmp_path / '_index.json')
     monkeypatch.setattr(models, 'SESSIONS', models.SESSIONS.copy())
     monkeypatch.setattr(streaming, 'SESSIONS', models.SESSIONS)
+    monkeypatch.setattr(routes, 'SESSIONS', models.SESSIONS)
 
     prompt = 'Investigate why the title in the sidebar contains my opening sentence'
     messages = [
@@ -403,6 +404,49 @@ def _post_route(monkeypatch, routes, path, payload):
     monkeypatch.setattr(routes, '_check_csrf', lambda _handler: True)
     monkeypatch.setattr(routes, 'j', lambda _handler, data, status=200: data)
     return routes.handle_post(handler, SimpleNamespace(path=path))
+
+
+@pytest.mark.parametrize('scenario', ['insights', 'long', 'trivial', 'foreign_sidecar'])
+def test_late_agent_title_uses_shared_persistence(tmp_path, monkeypatch, scenario):
+    from api import routes
+    from api.session_events import subscribe_session_events, unsubscribe_session_events
+
+    sid = 'shared-title-' + scenario
+    models, config, streaming, callbacks, run_turn = _setup_streaming_title_fixture(
+        tmp_path, monkeypatch, sid,
+    )
+    synced = []
+    monkeypatch.setattr(routes, '_sync_session_title_to_insights', lambda session: synced.append(session.title))
+    run_turn('Investigate the sidebar title persistence path', 'shared-title-turn-' + scenario)
+    session = models.SESSIONS[sid]
+    previous = models.Session.load(sid)
+    title = 'Shared title persistence'
+    if scenario == 'long':
+        title = 'Shared title persistence ' * 6
+    elif scenario == 'trivial':
+        title = 'Done'
+    elif scenario == 'foreign_sidecar':
+        session._sidecar_names_other_session = 'another-session'
+
+    events = subscribe_session_events()
+    try:
+        callbacks[-1](title, 'llm')
+        saved = models.Session.load(sid)
+        assert saved.messages == previous.messages
+        assert saved.updated_at == previous.updated_at
+        if scenario in ('trivial', 'foreign_sidecar'):
+            assert saved.title == previous.title
+            assert synced == []
+            assert events.empty()
+        else:
+            assert saved.title == title.strip()[:80]
+            assert saved.llm_title_generated
+            assert synced == [saved.title]
+            assert events.get_nowait()['reason'] == 'agent_title'
+            assert events.empty()
+    finally:
+        unsubscribe_session_events(events)
+        config._evict_session_agent(sid)
 
 
 @pytest.mark.parametrize('scenario', ['double_clear', 'delete', 'truncate', 'evicted_newer_disk'])

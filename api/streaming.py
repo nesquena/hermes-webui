@@ -7484,49 +7484,30 @@ def _agent_title_callback(session_id, profile, settled, title_state, *, clear_ge
         if source != 'llm' or not isinstance(title, str):
             return
         title = title.strip()
-        if not title or _looks_invalid_generated_title(title):
+        if _is_bad_new_title(title) or _looks_like_leaked_reasoning(title):
             return
 
         def apply_after_settle(turn):
             if turn.cancelled():
                 return
-            from api.models import Session as _Session
             expected_deleted_gen = title_state.get('deleted_generation', installed_deleted_gen)
             expected = title_state.get('settled_snapshot')
             expected_clear_gen = expected['clear_generation'] if expected is not None else clear_generation
-            with _get_session_agent_lock(session_id):
+
+            def should_update(session, normalized_title):
                 if _routes._DELETED_SESSION_GENERATION.get(session_id, 0) != expected_deleted_gen:
-                    return
-                with LOCK:
-                    session = SESSIONS.get(session_id)
-                    if session is not None and str(getattr(session, 'session_id', '') or '') != session_id:
-                        SESSIONS.pop(session_id, None)
-                        session = None
-                    elif session is not None and hasattr(SESSIONS, 'move_to_end'):
-                        SESSIONS.move_to_end(session_id)
-                if session is None:
-                    if session_id in _routes._DELETED_SESSION_IDS:
-                        return
-                    session = _Session.load(session_id)
-                    if session is None:
-                        return
-                elif getattr(session, '_loaded_metadata_only', False):
-                    loaded = _Session.load(session_id)
-                    if loaded is None:
-                        return
-                    session = loaded
+                    return False
                 if (
                     session.session_id != session_id
                     or (session.profile or 'default') != profile
-                    or getattr(session, 'read_only', False)
                     or session.clear_generation != expected_clear_gen
                     or not session.path.is_file()
                     or session_has_manual_title(session)
                     or not session.messages
                     or session.pre_compression_snapshot
-                    or session.title == title
+                    or session.title == normalized_title
                 ):
-                    return
+                    return False
                 if expected is not None:
                     current_snap = _agent_title_snapshot(session)
                     if (
@@ -7536,24 +7517,23 @@ def _agent_title_callback(session_id, profile, settled, title_state, *, clear_ge
                         or current_snap['transcript_generation'] != expected['transcript_generation']
                         or current_snap['first_user'] != expected['first_user']
                     ):
-                        return
+                        return False
                 if (
                     not _background_title_generation_eligible(session)
                     and session.title != title_state['fallback_title']
                 ):
-                    return
-                session.title = title
-                mark_session_title_generated(session)
-                session.save(touch_updated_at=False)
-                with LOCK:
-                    SESSIONS[session_id] = session
-                    if hasattr(SESSIONS, 'move_to_end'):
-                        SESSIONS.move_to_end(session_id)
-                    _evict_sessions_over_cap()
+                    return False
+                return True
 
-            # The Agent can finish after the per-turn stream has closed.
-            from api.session_events import publish_session_list_changed
-            publish_session_list_changed('agent_title', profile=profile, session_id=session_id)
+            try:
+                _routes._persist_generated_session_title(
+                    session_id,
+                    title,
+                    event_reason='agent_title',
+                    should_update=should_update,
+                )
+            except (KeyError, PermissionError, RuntimeError):
+                logger.debug('Agent title target is no longer writable', exc_info=True)
 
         settled.add_done_callback(apply_after_settle)
 
