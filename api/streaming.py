@@ -13801,6 +13801,37 @@ def _reuse_cached_agent_session_db(agent, session_db, agent_kwargs):
     return session_db
 
 
+def _release_unused_session_db_on_cancelled_reuse(agent, session_db):
+    """Release this request's per-request SessionDB on a cancelled cache hit.
+
+    A cache-hit worker cancelled before reuse returns before
+    ``_reuse_cached_agent_session_db`` — the step that normally closes or
+    adopts the per-request handle. Without this, every cancelled resend strands
+    one open ``state.db`` handle (#9399 gate blocker).
+
+    The borrowed Agent may already belong to a successor, so it must not be
+    mutated: this never adopts the handle onto the shared object. Adopting
+    here would hand a cancelled request's handle to the shared Agent and would
+    also break the static wiring check that keeps
+    ``_adopt_session_db_for_cached_agent`` the sole adoption-policy caller
+    (``test_stream_reuse_path_goes_through_reuse_helper``). It closes only
+    this request's unused handle, leaving a handle the shared Agent already
+    owns untouched.
+    """
+    if session_db is None:
+        return
+    if agent is not None and getattr(agent, "_session_db", None) is session_db:
+        # The shared Agent already owns this handle; leave it untouched.
+        return
+    try:
+        session_db.close()
+    except Exception:
+        logger.debug(
+            "Failed to close unused session_db handle on cancelled cached Agent reuse",
+            exc_info=True,
+        )
+
+
 # Set on a cached agent whose context-engine rebind failed, so a later turn
 # that keeps the (still open) adopted handle retries the hook (#9150).
 _BIND_FAILED_ATTR = "_webui_context_engine_bind_failed"
@@ -16670,6 +16701,12 @@ def _run_agent_streaming(
                         # fallback cannot consume the successor's Steer
                         # (#9399 review).
                         if _borrowed_cached_agent:
+                            # Cache-hit reuse never ran, so this request's
+                            # per-request SessionDB was never adopted or closed.
+                            # Release it here so a cancelled cache hit keeps the
+                            # deterministic handle cleanup a successful reuse
+                            # performs (never the shared Agent's live handle).
+                            _release_unused_session_db_on_cancelled_reuse(agent, _session_db)
                             agent = None
                         with _agent_lock:
                             _finalize_cancelled_turn(s, ephemeral=ephemeral, message='Task cancelled before start.', stream_id=stream_id)
@@ -16704,6 +16741,9 @@ def _run_agent_streaming(
                         # finally must not drain a successor's guidance through
                         # this worker's borrowed handle (#9399 review).
                         if _borrowed_cached_agent:
+                            # Same per-request SessionDB release as the
+                            # pre-refresh exit: reuse never ran on this path.
+                            _release_unused_session_db_on_cancelled_reuse(agent, _session_db)
                             agent = None
                         with _agent_lock:
                             _finalize_cancelled_turn(s, ephemeral=ephemeral, message='Task cancelled before start.', stream_id=stream_id)

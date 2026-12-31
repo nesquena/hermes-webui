@@ -510,6 +510,69 @@ def test_cancelled_cache_hit_worker_before_refresh_does_not_drain_successor_stee
     )
 
 
+@pytest.mark.parametrize("pause_at", ["before_refresh", "inside_refresh"])
+def test_cancelled_cache_hit_worker_releases_per_request_session_db(
+    worker_scene, monkeypatch, pause_at
+):
+    """Both cancellation exits must release this request's per-request SessionDB.
+
+    The cache-hit cancel exits return before ``_reuse_cached_agent_session_db``
+    — the step that normally closes or adopts the per-request handle through
+    ``_adopt_session_db_for_cached_agent``. Leaving the handle open strands one
+    state.db handle per cancelled resend.
+    """
+    scene = worker_scene
+    _SCENE["ref"] = scene
+    monkeypatch.setattr(streaming, "_get_ai_agent", lambda: _ModernAgent)
+    handles = _install_fake_session_db_factory(monkeypatch)
+    monkeypatch.setattr(config, "SESSION_WRITEBACK_OWNERS", {})
+
+    # Round 1: prime the cache (one per-request handle is built and adopted).
+    scene.run()
+    agent = scene.agent
+    assert config.SESSION_AGENT_CACHE.get("original") is not None
+    round1_db = handles[-1]
+    assert agent._session_db is round1_db
+    handles.clear()  # only the cancelled worker's handle matters below
+
+    # Round 2: Stop lands at the selected boundary.
+    _arm_resend(scene)
+    if pause_at == "before_refresh":
+        real_signature = streaming._compute_agent_cache_signature
+
+        def stop_at_signature(*args, **kwargs):
+            streaming.cancel_stream("run")
+            return real_signature(*args, **kwargs)
+
+        monkeypatch.setattr(
+            streaming, "_compute_agent_cache_signature", stop_at_signature
+        )
+    else:
+        real_refresh = streaming._refresh_cached_agent_runtime
+
+        def stop_during_refresh(agent_obj, agent_kwargs):
+            streaming.cancel_stream("run")
+            return real_refresh(agent_obj, agent_kwargs)
+
+        monkeypatch.setattr(
+            streaming, "_refresh_cached_agent_runtime", stop_during_refresh
+        )
+
+    scene.run()
+    assert scene.calls.count("run") == 1, "cancelled worker must not reach run_conversation"
+    assert len(handles) == 1, (
+        f"expected one per-request SessionDB for the cancelled worker, got {len(handles)}"
+    )
+    db = handles[0]
+    assert db.close_calls >= 1, (
+        "cancelled cache-hit worker leaked its per-request SessionDB: "
+        "the handle was neither adopted by the shared Agent nor closed"
+    )
+    assert agent._session_db is round1_db, (
+        "cancelled cache-hit worker adopted its per-request SessionDB into the shared Agent"
+    )
+
+
 def test_installed_agent_exposes_clear_interrupt():
     """Anchor the Agent API the reuse path now depends on.
 
