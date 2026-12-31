@@ -2972,12 +2972,20 @@ function _sessionPersistRequestStorage(){
   }catch(_){}
 }
 
-function _sessionPersistOpen(){
+function _sessionPersistHasStores(db){
+  try{
+    return !!(db && db.objectStoreNames &&
+      db.objectStoreNames.contains(_SESSION_PERSIST_CACHE_STORE) &&
+      db.objectStoreNames.contains(_SESSION_PERSIST_INDEX_STORE));
+  }catch(_){ return false; }
+}
+
+function _sessionPersistOpen(version){
   if(!_sessionPersistAvailable()) return Promise.resolve(null);
-  if(_sessionPersistDbPromise) return _sessionPersistDbPromise;
-  _sessionPersistDbPromise = new Promise((resolve) => {
+  if(!version && _sessionPersistDbPromise) return _sessionPersistDbPromise;
+  const open = (ver) => new Promise((resolve) => {
     try{
-      const req = indexedDB.open(_SESSION_PERSIST_CACHE_DB, 1);
+      const req = indexedDB.open(_SESSION_PERSIST_CACHE_DB, ver);
       req.onupgradeneeded = () => {
         try{
           const db = req.result;
@@ -2990,7 +2998,16 @@ function _sessionPersistOpen(){
       req.onblocked = () => resolve(null);
     }catch(_){ resolve(null); }
   });
-  return _sessionPersistDbPromise;
+  const p = open(version || 1).then((db) => {
+    if(!db) return null;
+    if(_sessionPersistHasStores(db)) return db;
+    // A stray empty database (created without our stores) never upgrades on
+    // its own: bump the version once so onupgradeneeded adds them.
+    try{ const next = Number(db.version || 1) + 1; db.close(); return open(next); }catch(_){ return null; }
+  });
+  if(version) return p;
+  _sessionPersistDbPromise = p;
+  return p;
 }
 
 // One transaction over both stores; work(handle) registers requests and
