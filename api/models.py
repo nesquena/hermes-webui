@@ -16403,7 +16403,11 @@ def _repair_steer_durable_order(messages: list, state_messages: list) -> None:
     group) ahead of its immediate following non-tool row; leave ambiguous
     duplicates and tool-call/result blocks alone.
     """
-    for state_index, steer in enumerate(state_messages[:-1]):
+    # Place later durable rows first. If an earlier steer already precedes a
+    # later steer, moving the later steer first lets the earlier steer then be
+    # inserted before it; a forward pass can instead leave the steers reversed.
+    for state_index in range(len(state_messages) - 2, -1, -1):
+        steer = state_messages[state_index]
         if not _is_steer_message_for_order(steer):
             continue
         next_message = state_messages[state_index + 1]

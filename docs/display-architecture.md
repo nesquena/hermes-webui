@@ -127,8 +127,11 @@ Durable `state.db` order, not wall-clock timestamp order, defines a steer's
 response boundary during reconciliation. If a sidecar response and steer row have
 sub-second timestamp skew, `_repair_steer_durable_order` moves an unambiguous
 steer (or one shared-steer duplicate group) before its immediate next durable
-non-tool row. Ambiguous duplicates and tool-call/result blocks are left unchanged.
-Regression: `tests/test_steer_order_merge.py`.
+non-tool row, processing durable rows from the end so adjacent steers retain
+their SQLite order even when the response sorts first. Ambiguous duplicates and
+tool-call/result blocks are left unchanged. Regressions:
+`tests/test_steer_order_merge.py`, including
+`test_adjacent_steers_keep_durable_order_when_response_is_first`.
 
 Exact settlement replay copies are removed only when a typed steer has the same
 non-null `steer_id`, exact timestamp, and normalized unwrapped text. The

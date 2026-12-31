@@ -130,6 +130,29 @@ def test_older_identical_steer_cannot_capture_newer_duplicate_group():
     ]
 
 
+def test_adjacent_steers_keep_durable_order_when_response_is_first():
+    response = {"role": "assistant", "content": "response", "timestamp": 1.0}
+    steer_a = {
+        "role": "user",
+        "content": "steer A",
+        "display_kind": "steer",
+        "timestamp": 2.0,
+        "steer_id": "1",
+    }
+    steer_b = {
+        "role": "user",
+        "content": "steer B",
+        "display_kind": "steer",
+        "timestamp": 3.0,
+        "steer_id": "2",
+    }
+    messages = [response, steer_a, steer_b]
+
+    _repair_steer_durable_order(messages, [steer_a, steer_b, response])
+
+    assert [m["content"] for m in messages] == ["steer A", "steer B", "response"]
+
+
 def test_unidentified_duplicate_steers_are_not_moved_as_a_group():
     response = {"role": "assistant", "content": "response", "timestamp": 3.0}
     steer = {
