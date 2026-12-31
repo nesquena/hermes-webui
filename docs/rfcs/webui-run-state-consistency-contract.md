@@ -502,7 +502,9 @@ same text, while a historical `timestamp=NULL` origin row that was present in
 the pre-cut copy still advances the frontier instead of resurrecting after
 the cut. Held rows whose origin row
 gained tool metadata (#1772) are enriched in place by durable id and visible
-content, and only for fields the copy lacks.
+content (comparing only role and visible content, not `tool_calls`,
+`tool_call_id`, or `tool_name`, so a row missing those fields still matches),
+and only for fields the copy lacks.
 
 A legacy `truncation_state_db_row_count` is translated into a frontier once and
 the translated value is persisted. Chat-start refresh, explicit CLI import

@@ -15386,8 +15386,11 @@ def _origin_row_content_identity(message, *, include_tool_calls: bool = True):
     folded, and nothing weaker: bare text resemblance is never row identity.
     The provider-side ``api_content`` sidecar is deliberately excluded — the
     copy of a turn WebUI wrote itself has none while the origin row may carry
-    one.  ``include_tool_calls=False`` drops the tool-call payload so a held
-    copy row can be matched to the origin row whose tool metadata backfills it.
+    one.  ``include_tool_calls=False`` drops all tool metadata payloads
+    (``tool_calls``, ``tool_call_id`` and ``tool_name``) so a held copy row can
+    be matched to the origin row whose tool metadata backfills those very
+    fields; including ``tool_call_id`` or ``tool_name`` would prevent a row
+    missing them from ever matching its enriched origin row.
     Returns ``None`` for non-dict rows.
     """
     if not isinstance(message, dict):
@@ -15403,7 +15406,7 @@ def _origin_row_content_identity(message, *, include_tool_calls: bool = True):
     tool_call_id = str(message.get("tool_call_id") or "")
     tool_name = str(message.get("tool_name") or message.get("name") or "")
     if not include_tool_calls:
-        return (role, content, tool_call_id, tool_name)
+        return (role, content)
     _tc = message.get("tool_calls")
     _tc_key = json.dumps(_tc, sort_keys=True, default=str) if _tc else ""
     return (role, content, tool_call_id, tool_name, _tc_key)

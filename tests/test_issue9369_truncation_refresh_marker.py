@@ -1825,3 +1825,80 @@ def test_matcher_invalid_row_id_aliases_fail_closed():
           "_state_db_row_id": 7, "_row_id": "7"}],
         origin,
     ) == [(0, '7')]
+
+
+def test_production_reader_enrichment_backfills_missing_tool_call_id_and_name(
+    tmp_path, monkeypatch,
+):
+    """Greptile P2 (5109995537): a held tool row missing tool_call_id / tool_name
+    must still match its origin row (same durable id + visible content) so the
+    later-arriving tool metadata can backfill those very fields (#1772).
+    """
+    sid = "prod-enrich-tool-ids-9369"
+    db_path = _create_real_state_db(tmp_path, monkeypatch, sid, [
+        {"role": "user", "content": "run search", "timestamp": 1.0},
+        {"role": "assistant", "content": "calling", "timestamp": 2.0},
+        {"role": "tool", "content": "result body", "timestamp": 3.0},
+        {"role": "user", "content": "after cut", "timestamp": 4.0},
+    ])
+    session = _claim_through_production_reader(tmp_path, monkeypatch, sid)
+    _truncate(session, 3)
+    session.save()
+    _reload_from_disk()
+
+    # Origin later gains the tool metadata on row 3.
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "UPDATE messages SET tool_call_id = ?, tool_name = ? WHERE session_id = ? AND id = 3",
+        ("call_abc", "web_search", sid),
+    )
+    conn.commit()
+    conn.close()
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(result.messages) == ["run search", "calling", "result body"]
+    tool_rows = [m for m in result.messages if m["role"] == "tool"]
+    assert len(tool_rows) == 1
+    assert tool_rows[0].get("tool_call_id") == "call_abc"
+    assert tool_rows[0].get("tool_name") == "web_search"
+    assert tool_rows[0].get("_state_db_row_id") == 3
+
+    # Second refresh is idempotent: no duplicate row, values stable.
+    _reload_from_disk()
+    result2 = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(result2.messages) == ["run search", "calling", "result body"]
+
+
+def test_enrichment_keeps_copy_owned_tool_fields_and_requires_same_content():
+    """Controls: enrichment never overwrites a field the copy already holds,
+    and never enriches a row whose visible content differs from the origin.
+    """
+    kept = [
+        {
+            "role": "tool", "content": "result body", "timestamp": 3.0,
+            "_state_db_row_id": 3, "tool_name": "copy_tool",
+        },
+        {
+            "role": "tool", "content": "different body", "timestamp": 4.0,
+            "_state_db_row_id": 4,
+        },
+    ]
+    origin = [
+        {
+            "role": "tool", "content": "result body", "timestamp": 3.0,
+            "_state_db_row_id": 3, "tool_call_id": "call_abc", "tool_name": "origin_tool",
+        },
+        {
+            "role": "tool", "content": "origin body", "timestamp": 4.0,
+            "_state_db_row_id": 4, "tool_call_id": "call_def", "tool_name": "other_tool",
+        },
+    ]
+    enriched = routes._enrich_held_copy_rows_with_origin_tool_metadata(kept, origin)
+    # Missing tool_call_id backfilled; existing tool_name kept.
+    assert enriched[0]["tool_call_id"] == "call_abc"
+    assert enriched[0]["tool_name"] == "copy_tool"
+    # Divergent visible content -> no enrichment at all.
+    assert "tool_call_id" not in enriched[1]
+    assert "tool_name" not in enriched[1]
+    # Original copy dicts are not mutated in place.
+    assert "tool_call_id" not in kept[0]

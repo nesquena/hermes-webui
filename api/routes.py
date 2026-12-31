@@ -7352,6 +7352,8 @@ def _enrich_held_copy_rows_with_origin_tool_metadata(kept, origin_messages):
     a refreshed tool card could stay empty.  Only a row whose durable id AND
     visible content match the origin row is enriched, and only fields the copy
     lacks: the copy stays the display authority and no tool call is dropped.
+    The visible-content comparison ignores ``tool_calls``, ``tool_call_id``
+    and ``tool_name`` because those are the fields being backfilled.
     Rows are copied before mutation so a share snapshot cannot touch the live
     sidecar's dicts.
     """
