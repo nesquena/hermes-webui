@@ -2954,6 +2954,24 @@ function _sessionPersistAvailable(){
   try{ return typeof indexedDB !== 'undefined' && indexedDB !== null; }catch(_){ return false; }
 }
 
+// Ask the browser to keep this origin's storage out of the eviction pool, so
+// the phone does not drop the copy under pressure. The caps and the trim below
+// still bound it (the cache empties itself as entries age out or the quota
+// bites); a refusal is fine — best effort, asked once per page load.
+let _sessionPersistStorageAsked = false;
+function _sessionPersistRequestStorage(){
+  try{
+    if(_sessionPersistStorageAsked) return;
+    _sessionPersistStorageAsked = true;
+    const storage = (typeof navigator !== 'undefined' && navigator && navigator.storage) ? navigator.storage : null;
+    if(!storage || typeof storage.persist !== 'function') return;
+    const asked = (typeof storage.persisted === 'function') ? storage.persisted() : Promise.resolve(false);
+    Promise.resolve(asked)
+      .then((already) => (already ? true : storage.persist()))
+      .catch(() => null);
+  }catch(_){}
+}
+
 function _sessionPersistOpen(){
   if(!_sessionPersistAvailable()) return Promise.resolve(null);
   if(_sessionPersistDbPromise) return _sessionPersistDbPromise;
@@ -3034,10 +3052,20 @@ function _sessionPersistSavePayload(sid, meta, msgs, limit, modelResolved){
     const bytes = _sessionPersistSize(payload);
     if(!bytes || bytes > _SESSION_PERSIST_CACHE_BYTES) return false;
     const row = {sid, savedAt: Date.now(), bytes, stamp: payload.stamp};
+    _sessionPersistRequestStorage();
     void _sessionPersistTx('readwrite', (h) => {
       h.entries.put(payload);
       h.index.put(row);
-    }).then(() => _sessionPersistTrim());
+      h.set(true);
+    }).then((ok) => {
+      // A failed write is usually the quota: halve the copy and carry on, so
+      // the next send has room instead of failing the same way.
+      if(ok === true) return _sessionPersistTrim();
+      return _sessionPersistTrim(
+        Math.floor(_SESSION_PERSIST_CACHE_MAX / 2),
+        Math.floor(_SESSION_PERSIST_CACHE_BYTES / 2)
+      );
+    });
     return true;
   }catch(_){ return false; }
 }
@@ -3061,9 +3089,13 @@ function _sessionPersistDelete(sid){
   }catch(_){}
 }
 
-// Keeps the newest _SESSION_PERSIST_CACHE_MAX entries under the byte cap,
-// reading only the small index rows (never the transcripts themselves).
-function _sessionPersistTrim(){
+// Keeps the newest maxEntries entries under maxBytes, reading only the small
+// index rows (never the transcripts themselves). Called after every save with
+// the module defaults, and with half of them when a write was refused (quota).
+function _sessionPersistTrim(
+  maxEntries = _SESSION_PERSIST_CACHE_MAX,
+  maxBytes = _SESSION_PERSIST_CACHE_BYTES
+){
   return _sessionPersistTx('readonly', (h) => {
     const req = h.index.getAll();
     req.onsuccess = () => h.set(req.result || []);
@@ -3075,7 +3107,7 @@ function _sessionPersistTrim(){
     let total = 0;
     for(let i = 0; i < list.length; i++){
       const bytes = Number(list[i].bytes || 0);
-      if(i >= _SESSION_PERSIST_CACHE_MAX || (total + bytes) > _SESSION_PERSIST_CACHE_BYTES) drop.push(list[i].sid);
+      if(i >= maxEntries || (total + bytes) > maxBytes) drop.push(list[i].sid);
       else total += bytes;
     }
     if(!drop.length) return;
@@ -3188,6 +3220,7 @@ async function _sessionPersistPrefetchRun(){
   if(_sessionPersistPrefetchRunning){ _sessionPersistPrefetchQueued = true; return; }
   if(typeof document !== 'undefined' && document && document.hidden) return;
   if(!_sessionPersistAvailable()) return;
+  _sessionPersistRequestStorage();
   _sessionPersistPrefetchRunning = true;
   try{
     const stored = await _sessionPersistIndexAll();

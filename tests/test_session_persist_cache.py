@@ -65,6 +65,13 @@ const __db = {
   }
 };
 global.indexedDB = { open(){ const req = {}; setTimeout(() => { req.result = __db; if (req.onupgradeneeded) req.onupgradeneeded(); if (req.onsuccess) req.onsuccess(); }, 0); return req; } };
+const __persistCalls = {count: 0};
+Object.defineProperty(globalThis, 'navigator', {configurable: true, value: {
+  storage: {
+    persisted: () => Promise.resolve(false),
+    persist: () => { __persistCalls.count += 1; return Promise.resolve(true); },
+  },
+}});
 const S = {activeProfile: 'default'};
 function _isCronSessionForUnread(s){ return String(s && s.session_source || '').toLowerCase() === 'cron'; }
 """
@@ -138,6 +145,27 @@ const tick = () => new Promise((r) => setTimeout(r, 10));
   const idxBytes = await _sessionPersistIndexAll();
   RESULT.byteCapKept = Object.keys(idxBytes).length;
   RESULT.byteCapKeptNewest = !!idxBytes['b2'];
+  await _sessionPersistTx('readwrite', (h) => {
+    Object.keys(idxBytes).forEach((sid) => { h.entries.delete(sid); h.index.delete(sid); });
+  });
+  await tick();
+
+  // Quota path: an explicit smaller cap keeps only the newest rows.
+  await _sessionPersistTx('readwrite', (h) => {
+    for (let i = 0; i < 6; i++) h.index.put({sid: 'q' + i, savedAt: 3000 + i, bytes: 10, stamp: {}});
+  });
+  await tick();
+  await _sessionPersistTrim(2, 1024 * 1024);
+  await tick();
+  const idxHalf = await _sessionPersistIndexAll();
+  RESULT.halfTrimKept = Object.keys(idxHalf).length;
+  RESULT.halfTrimKeptNewest = !!idxHalf['q5'];
+
+  // Persistent storage requested once (the first save already asked).
+  _sessionPersistRequestStorage();
+  _sessionPersistRequestStorage();
+  await tick();
+  RESULT.persistAsked = __persistCalls.count;
 
   // Prefetch queue: unfinished, idle, non-cron, same profile, newest first.
   _allSessions = [
@@ -175,6 +203,9 @@ def test_persistent_cache_roundtrip_in_node():
     assert out["trimKeptNewest"] is True
     assert out["byteCapKept"] == 1
     assert out["byteCapKeptNewest"] is True
+    assert out["halfTrimKept"] == 2
+    assert out["halfTrimKeptNewest"] is True
+    assert out["persistAsked"] == 1
     assert out["candidates"] == ["new", "old"]
 
 
