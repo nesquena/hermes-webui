@@ -130,3 +130,62 @@ def test_polls_under_continuous_state_db_writes_never_overlap_builds(tmp_path, m
     finally:
         stop.set()
         routes._session_list_cache_clear()
+
+def test_cold_followers_do_not_start_parallel_sidebar_scans(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    env = _real_state_db_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(routes, "_SESSIONS_CACHE_WAIT_SECONDS", 0.01)
+    started, release, duplicate = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+
+    def build():
+        calls.append(threading.get_ident())
+        if len(calls) > 1:
+            duplicate.set()
+        started.set()
+        assert release.wait(5)
+        return env.read()
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        try:
+            jobs = [pool.submit(routes._get_cached_session_list_payload, key=env.key, builder=build)
+                    for _ in range(5)]
+            assert started.wait(2)
+            assert not duplicate.wait(0.15)
+        finally:
+            release.set()
+        assert all(j.result() == env.read() for j in jobs)
+        assert len(calls) == 1
+
+
+def test_one_recovery_scan_when_cold_owner_exits_without_publishing(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    env = _real_state_db_env(tmp_path, monkeypatch)
+    missed = threading.Barrier(4)
+    original = routes._session_list_cache_claim_rebuild
+    event, owner = original(env.key)
+    assert owner
+    calls = []
+
+    def claim(key):
+        result = original(key)
+        missed.wait(timeout=5)
+        return result
+
+    def build():
+        calls.append(1)
+        time.sleep(0.05)
+        return env.read()
+
+    monkeypatch.setattr(routes, '_session_list_cache_claim_rebuild', claim)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = [pool.submit(routes._get_cached_session_list_payload, key=env.key, builder=build)
+                for _ in range(3)]
+        try:
+            missed.wait(timeout=5)
+        finally:
+            routes._session_list_cache_done(env.key, event)
+        assert all(j.result() == env.read() for j in jobs)
+        assert calls == [1]

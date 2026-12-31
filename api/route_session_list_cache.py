@@ -837,12 +837,18 @@ def _session_list_runtime_sort_key(row: dict) -> tuple[int, float]:
     )
 
 
-def _session_list_cache_claim_rebuild(key: tuple) -> tuple[threading.Event, bool]:
+class _SessionListFlight(threading.Event):
+    def __init__(self):
+        super().__init__()
+        self.fallback_lock = threading.Lock()
+
+
+def _session_list_cache_claim_rebuild(key: tuple) -> tuple[_SessionListFlight, bool]:
     with _SESSIONS_CACHE_LOCK:
         current = _SESSIONS_CACHE_INFLIGHT.get(key)
         if current is not None:
             return current, False
-        event = threading.Event()
+        event = _SessionListFlight()
         _SESSIONS_CACHE_INFLIGHT[key] = event
         return event, True
 
