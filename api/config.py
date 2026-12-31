@@ -3168,7 +3168,11 @@ def _is_local_server_provider(provider_id: str) -> bool:
     return False
 
 
-def _model_id_declared_in_config(model_id: str, config_provider: str | None) -> bool:
+def _model_id_declared_in_config(
+    model_id: str,
+    config_provider: str | None,
+    config_data: dict | None = None,
+) -> bool:
     """True when the user's own config declares ``model_id`` verbatim (full form).
 
     This is the COLD-catalog provenance signal for #5979: when the live
@@ -3185,7 +3189,8 @@ def _model_id_declared_in_config(model_id: str, config_provider: str | None) -> 
     model = str(model_id or "").strip()
     if not model:
         return False
-    model_cfg = cfg.get("model", {})
+    active_config = config_data if isinstance(config_data, dict) else cfg
+    model_cfg = active_config.get("model", {})
     if isinstance(model_cfg, dict):
         if str(model_cfg.get("default") or "").strip() == model:
             return True
@@ -3196,7 +3201,7 @@ def _model_id_declared_in_config(model_id: str, config_provider: str | None) -> 
     prov = str(config_provider or "").strip().lower()
     if prov.startswith("custom:"):
         raw_suffix = prov.removeprefix("custom:")
-        for entry in _custom_provider_entries():
+        for entry in _custom_provider_entries(active_config):
             slug = _custom_provider_slug_from_name(entry.get("name"))
             entry_name = str(entry.get("name") or "").strip().lower()
             if not (prov in {entry_name, slug} or (slug and raw_suffix == slug.removeprefix("custom:"))):
@@ -3340,7 +3345,7 @@ def _parse_provider_qualified_model_id(model_id: str) -> tuple[str, str] | None:
     return bare_model, provider_hint
 
 
-def _get_provider_base_url(provider_id):
+def _get_provider_base_url(provider_id, *, config_data: dict | None = None):
     """Look up the configured base_url for a provider (e.g. lmstudio).
 
     Checks two locations, in order:
@@ -3353,11 +3358,14 @@ def _get_provider_base_url(provider_id):
 
     Returns the URL stripped of trailing ``/`` if configured, otherwise None.
     """
-    prov_cfg = _get_provider_cfg(provider_id)
+    active_config = config_data if isinstance(config_data, dict) else cfg
+    providers_cfg = active_config.get("providers", {})
+    prov_cfg = providers_cfg.get(provider_id, {}) if isinstance(providers_cfg, dict) else {}
+    prov_cfg = prov_cfg if isinstance(prov_cfg, dict) else {}
     explicit = (prov_cfg.get("base_url") or "").strip().rstrip("/")
     if explicit:
         return explicit
-    model_cfg = cfg.get("model", {}) or {}
+    model_cfg = active_config.get("model", {}) or {}
     if isinstance(model_cfg, dict):
         model_provider = str(model_cfg.get("provider") or "").strip().lower()
         if model_provider == str(provider_id).strip().lower():
@@ -3532,7 +3540,12 @@ def _unique_custom_provider_entry(custom_providers: object, slug_key: str) -> di
     return matches[0] if matches else None
 
 
-def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) -> tuple:
+def resolve_model_provider(
+    model_id: str,
+    *,
+    explicitly_picked: bool = False,
+    config_data: dict | None = None,
+) -> tuple:
     """Resolve model name, provider, and base_url for AIAgent.
 
     Model IDs from the dropdown can be in several formats:
@@ -3563,14 +3576,15 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
     legacy redundant-prefix strip so it keeps routing when cold. Warm provenance
     (endpoint-advertised ids) always takes precedence over this flag.
     """
+    active_config = config_data if isinstance(config_data, dict) else cfg
     config_provider = None
     config_base_url = None
-    model_cfg = cfg.get("model", {})
+    model_cfg = active_config.get("model", {})
     if isinstance(model_cfg, dict):
         config_base_url = model_cfg.get("base_url")
         config_provider = _resolve_configured_provider_id(
             model_cfg.get("provider"),
-            cfg,
+            active_config,
             base_url=config_base_url,
             resolve_alias=False,
             model_id=model_id,
@@ -3600,7 +3614,7 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
         different record. No-op for bare ``custom`` and non-custom providers.
         """
         if isinstance(provider, str) and provider.startswith("custom:"):
-            _select_custom_provider_record(provider, _custom_provider_slug_key(provider), cfg)
+            _select_custom_provider_record(provider, _custom_provider_slug_key(provider), active_config)
         return model, provider, base_url
 
     # Read before the strip below, which returns a plain str.
@@ -3655,7 +3669,7 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
     # own declared models and can't be hijacked by another providers.<slug>
     # entry that happens to list the same bare id earlier in config order (#5511).
     if _canon_config_provider:
-        _providers_cfg_own = cfg.get('providers', {})
+        _providers_cfg_own = active_config.get('providers', {})
         if isinstance(_providers_cfg_own, dict):
             for _slug, _pdef in _providers_cfg_own.items():
                 if not isinstance(_pdef, dict):
@@ -3674,7 +3688,7 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
             or model_id in _provider_models_set
         )
     )
-    custom_providers = _custom_provider_entries(cfg)
+    custom_providers = _custom_provider_entries(active_config)
     if isinstance(custom_providers, list) and not _skip_custom_providers:
         # Disambiguation guard: when two custom_providers[] entries both list the
         # same bare model id (e.g. dogapi and packyapi both advertise
@@ -3746,7 +3760,7 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
     # Check user-defined providers (config.yaml → providers:).
     # Mirrors the custom_providers scan above — exact match against each
     # entry's declared models list (case-sensitive to match custom_providers).
-    providers_cfg = cfg.get('providers', {})
+    providers_cfg = active_config.get('providers', {})
     if isinstance(providers_cfg, dict):
         target = model_id.strip()
         # Honor the same active/default ownership guard as the custom_providers
@@ -3853,15 +3867,15 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
         # to _get_provider_base_url() when no exact custom_providers[] row exists.
         if provider_hint.startswith("custom:"):
             entry = _unique_custom_provider_entry(
-                _custom_provider_entries(cfg),
+                _custom_provider_entries(active_config),
                 _custom_provider_slug_key(provider_hint),
             )
             if entry is not None:
                 base_url = _custom_record_base_url(entry)
             else:
-                base_url = _get_provider_base_url(provider_hint)
+                base_url = _get_provider_base_url(provider_hint, config_data=active_config)
         else:
-            base_url = _get_provider_base_url(provider_hint)
+            base_url = _get_provider_base_url(provider_hint, config_data=active_config)
         return _finalize(bare_model, provider_hint, base_url)
 
     if "/" in model_id:
@@ -3904,7 +3918,7 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
         # instead of falling back to the default config provider. MUST come BEFORE
         # the config_base_url branch because many providers have a base_url set.
         if prefix and config_provider and prefix != config_provider:
-            _custom_cfg = _custom_provider_entries(cfg)
+            _custom_cfg = _custom_provider_entries(active_config)
             if isinstance(_custom_cfg, list):
                 for _entry in _custom_cfg:
                     if isinstance(_entry, dict) and _entry.get("name", "").strip() == prefix:
@@ -3971,7 +3985,7 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
                 # (1) Config declares the full id verbatim (model.default /
                 #     model.models / custom_providers[].models). Authoritative and
                 #     network-free, so #5979 survives a cold restart — preserve.
-                if _model_id_declared_in_config(model_id, config_provider):
+                if _model_id_declared_in_config(model_id, config_provider, active_config):
                     return _finalize(model_id, config_provider, config_base_url)
                 # (2) The endpoint's live/cached catalog advertised it.
                 _advertised = _endpoint_advertised_model_ids(config_provider)
@@ -5901,7 +5915,12 @@ def apply_custom_provider_connection_authority(
 _ACP_SUBPROCESS_PROVIDERS = frozenset({"cursor-acp", "copilot-acp"})
 
 
-def model_with_provider_context(model_id: str, model_provider: str | None = None) -> str:
+def model_with_provider_context(
+    model_id: str,
+    model_provider: str | None = None,
+    *,
+    config_data: dict | None = None,
+) -> str:
     """Return the model string to pass to ``resolve_model_provider()``.
 
     Session persistence keeps the user's selected provider in ``model_provider``
@@ -5915,7 +5934,8 @@ def model_with_provider_context(model_id: str, model_provider: str | None = None
     if not model or not provider or provider == "default" or model.startswith("@"):
         return model
 
-    model_cfg = cfg.get("model", {})
+    active_config = config_data if isinstance(config_data, dict) else cfg
+    model_cfg = active_config.get("model", {})
     config_provider = None
     if isinstance(model_cfg, dict):
         config_provider = str(model_cfg.get("provider") or "").strip().lower()
@@ -5972,7 +5992,7 @@ def model_with_provider_context(model_id: str, model_provider: str | None = None
     # contains '/'. Otherwise a selected local model such as
     # 'unsloth/gemma-4-12b-it-GGUF:UD-Q4_K_XL' inherits the default provider
     # (e.g. openai-codex) and is sent to the wrong backend.
-    providers_cfg = cfg.get("providers") if isinstance(cfg, dict) else {}
+    providers_cfg = active_config.get("providers") if isinstance(active_config, dict) else {}
     if isinstance(providers_cfg, dict) and provider in providers_cfg:
         return f"@{provider}:{model}"
 
@@ -10160,12 +10180,14 @@ def _public_model_alias_routes() -> dict[str, dict[str, str]]:
 def resolve_model_alias_runtime(
     route_provider: str | None,
     expected_model: str | None = None,
+    *,
+    config_data: dict | None = None,
 ) -> dict[str, object] | None:
     """Resolve an opaque alias lane to server-side runtime routing material."""
     route_provider = str(route_provider or "").strip().lower()
     if not route_provider.startswith(_MODEL_ALIAS_ROUTE_PREFIX):
         return None
-    aliases = _configured_model_alias_entries()
+    aliases = _configured_model_alias_entries(config_data)
     name = next(
         (alias_name for alias_name in aliases if _model_alias_route_provider(alias_name) == route_provider),
         None,

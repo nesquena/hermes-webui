@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 from api.config import (
     get_config,
+    get_config_snapshot,
     STREAMS, STREAMS_LOCK, CANCEL_FLAGS, AGENT_INSTANCES, STREAM_PARTIAL_TEXT,
     STREAM_REASONING_TEXT, STREAM_LIVE_TOOL_CALLS,
     STREAM_LAST_EVENT_ID,
@@ -63,6 +64,7 @@ from api.config import (
     _parse_provider_qualified_model_id,
     model_with_provider_context,
     warm_models_catalog_provenance_if_cold,
+    _supports_auxiliary_session_model,
     load_settings,
     parse_reasoning_effort,
     resolve_session_reasoning_effort,
@@ -6726,6 +6728,12 @@ def _get_aux_title_config() -> dict:
         return {}
 
 
+def _aux_title_uses_session_model(config: dict | None = None) -> bool:
+    """Return whether the installed Agent can use the selected session model."""
+    selected_config = config if config is not None else _get_aux_title_config()
+    return selected_config.get('use_session_model') is True and _supports_auxiliary_session_model()
+
+
 def _aux_title_generation_enabled() -> bool:
     """Return whether automatic title generation is enabled (default: enabled).
 
@@ -6757,7 +6765,7 @@ def _aux_title_configured() -> bool:
     provider = tg.get('provider', '') or ''
     model = tg.get('model', '') or ''
     base_url = tg.get('base_url', '') or ''
-    return bool(tg.get('use_session_model') is True or model or base_url or (provider and provider.lower() != 'auto'))
+    return bool(_aux_title_uses_session_model(tg) or model or base_url or (provider and provider.lower() != 'auto'))
 
 def _aux_title_timeout(default: float = 15.0) -> float:
     """Return the configured timeout (seconds) for auxiliary title generation.
@@ -6975,9 +6983,8 @@ def _title_provider_name_ambiguous(provider: str, base_url: str) -> bool:
     verdict message, which names records and never a URL or credential.
 
     Both inputs are read the way ``call_llm`` will read them (Codex r4): the
-    config file the Agent's ``get_config_path()`` names, unexpanded (a title
-    worker binds the session profile's env for the Agent, not WebUI's profile
-    view), and the Agent's current ``_read_main_provider()`` (re-expanded from
+    config file the Agent's ``get_config_path()`` names, unexpanded, and the
+    Agent's current ``_read_main_provider()`` (re-expanded from
     the profile .env, unlike WebUI's cache). WebUI's own view is the fallback
     only when the Agent's readers are unavailable.
     """
@@ -7020,8 +7027,11 @@ def generate_title_raw_via_aux(
         return None, 'missing_exchange'
     qa, prompts = _title_prompts(user_text, assistant_text, pinned_language)
     configured = _get_aux_title_config()
-    if configured.get('use_session_model') is True:
+    use_session_model = _aux_title_uses_session_model(configured)
+    if use_session_model:
         configured = {}
+    else:
+        main_runtime = None
     caller_supplied_route = bool(provider or model or base_url)
     provider = provider or configured.get('provider', '') or ''
     if str(provider).strip().lower() == 'auto':
@@ -7252,6 +7262,25 @@ def _generate_llm_session_title_for_agent(agent, user_text: str, assistant_text:
 
 
 def _generate_llm_session_title_via_aux(user_text: str, assistant_text: str, agent=None, *, use_agent_model: bool = False, conversation_id: str = '', session=None) -> tuple[Optional[str], str, str]:
+    """Generate a title with config and credentials bound to the session profile."""
+    from api import profiles as profiles_api
+
+    with profiles_api.profile_scope_for_detached_worker(
+        getattr(session, 'profile', None),
+        "title generation",
+        logger_override=logger,
+    ):
+        return _generate_llm_session_title_via_aux_in_profile_scope(
+            user_text,
+            assistant_text,
+            agent=agent,
+            use_agent_model=use_agent_model,
+            conversation_id=conversation_id,
+            session=session,
+        )
+
+
+def _generate_llm_session_title_via_aux_in_profile_scope(user_text: str, assistant_text: str, agent=None, *, use_agent_model: bool = False, conversation_id: str = '', session=None) -> tuple[Optional[str], str, str]:
     """Generate a title via dedicated auxiliary LLM route, then sanitize/validate result.
 
     When use_agent_model is False (default), the auxiliary client resolves
@@ -7274,7 +7303,7 @@ def _generate_llm_session_title_via_aux(user_text: str, assistant_text: str, age
         model = ''
         base_url = ''
     runtime_kwargs = {}
-    if (agent is not None or session is not None) and _get_aux_title_config().get('use_session_model') is True:
+    if (agent is not None or session is not None) and _aux_title_uses_session_model():
         live_runtime = getattr(agent, '_current_main_runtime', None)
         if callable(live_runtime):
             runtime_kwargs['main_runtime'] = live_runtime()
@@ -7282,7 +7311,15 @@ def _generate_llm_session_title_via_aux(user_text: str, assistant_text: str, age
             picked_model = session.model
             picked_provider = getattr(session, 'model_provider', None)
             try:
-                alias = resolve_model_alias_runtime(picked_provider, picked_model)
+                # The title entry points bind the session's profile. Keep a
+                # private copy because another profile can refill the shared
+                # config cache while this title is being resolved.
+                config_data = get_config_snapshot()
+                alias = resolve_model_alias_runtime(
+                    picked_provider,
+                    picked_model,
+                    config_data=config_data,
+                )
                 if alias:
                     alias_runtime = None
                     if alias.get('base_url_explicit'):
@@ -7293,17 +7330,24 @@ def _generate_llm_session_title_via_aux(user_text: str, assistant_text: str, age
                             alias, target_model=alias['model'],
                         )
                     bundle = _resolve_model_alias_connection_bundle(
-                        alias, alias_runtime, getattr(session, 'profile', None),
+                        alias, alias_runtime,
                     )
                     runtime_model = alias['model']
                 else:
                     raise_for_unresolved_model_alias_route(picked_provider)
                     runtime_model, runtime_provider, runtime_url = resolve_model_provider(
-                        model_with_provider_context(picked_model, picked_provider), explicitly_picked=bool(picked_provider),
+                        model_with_provider_context(
+                            picked_model,
+                            picked_provider,
+                            config_data=config_data,
+                        ),
+                        explicitly_picked=bool(picked_provider),
+                        config_data=config_data,
                     )
                     bundle = _resolve_runtime_connection_bundle(
-                        runtime_provider, None, runtime_url, None, getattr(session, 'profile', None),
+                        runtime_provider, None, runtime_url, None,
                     )
+                raise_for_custom_provider_route(bundle)
                 runtime_kwargs['main_runtime'] = dict(bundle, model=runtime_model, session_id=conversation_id)
             except (ValueError, CustomProviderRouteError):
                 return None, 'provider_unroutable_aux', ''
@@ -7545,7 +7589,7 @@ def _run_background_title_update(session_id: str, user_text: str, assistant_text
             return
         from api import profiles as profiles_api
 
-        with profiles_api.profile_env_for_background_worker(s, "background title", logger_override=logger):
+        with profiles_api.profile_scope_for_detached_worker(getattr(s, 'profile', None), "background title", logger_override=logger):
             if not _aux_title_generation_enabled():
                 _put_title_status(put_event, session_id, 'skipped', 'title_generation_disabled', current)
                 return
@@ -7694,7 +7738,7 @@ def _run_background_title_refresh(session_id: str, user_text: str, assistant_tex
             return
         from api import profiles as profiles_api
 
-        with profiles_api.profile_env_for_background_worker(s, "background title", logger_override=logger):
+        with profiles_api.profile_scope_for_detached_worker(getattr(s, 'profile', None), "background title", logger_override=logger):
             if not _aux_title_generation_enabled():
                 _put_title_status(put_event, session_id, 'refresh_skipped', 'title_generation_disabled', effective)
                 return
@@ -7769,7 +7813,7 @@ def generate_session_title_for_session(session, *, prefer_latest: bool = False, 
         return None, 'empty_user_message', ''
     from api import profiles as profiles_api
 
-    with profiles_api.profile_env_for_background_worker(session, "manual title regeneration", logger_override=logger):
+    with profiles_api.profile_scope_for_detached_worker(getattr(session, 'profile', None), "manual title regeneration", logger_override=logger):
         if not _aux_title_generation_enabled():
             return None, 'title_generation_disabled', ''
         next_title, llm_status, raw_preview = _generate_llm_session_title_via_aux(user_text, assistant_text, agent=agent, conversation_id=getattr(session, 'session_id', '') or '', session=session)
