@@ -113,6 +113,12 @@ authoritative for the page lifecycle. Regressions are in
 `tests/test_steer_tombstone_ttl.py`, `tests/test_steer_transient_order.py`, and
 `tests/test_steer_terminal_settlement.py`.
 
+When a steer request captured an owner stream ID but the server rejects it with
+`not_running` because that run is finalizing or has ended, the restored text stays
+in the composer. `_trySteer` suppresses both the toast and recovery bar for this
+late-run case; other fallback codes retain their existing recovery UI. Regression:
+`tests/test_steer_terminal_settlement.py::test_finalizing_response_preserves_browser_live_stream_without_popup`.
+
 Durable `state.db` order, not wall-clock timestamp order, defines a steer's
 response boundary during reconciliation. If a sidecar response and steer row have
 sub-second timestamp skew, `_repair_steer_durable_order` moves an unambiguous

@@ -354,7 +354,7 @@ def test_terminal_settlement_preserves_ticketed_gateway_steer(worker_scene):
     ]
 
 
-def test_finalizing_response_preserves_browser_live_stream():
+def test_finalizing_response_preserves_browser_live_stream_without_popup():
     import subprocess
     from pathlib import Path
     source = (Path(__file__).parents[1] / 'static/commands.js').read_text()
@@ -366,15 +366,18 @@ const _steerUncertainBySid=new Map(),_steerDraftRevision=()=>0;
 const _steerUncertainDrop=(sid,e)=>{const set=_steerUncertainBySid.get(sid);return !!set&&set.delete(e);};
 const S={session:{session_id:'s',active_stream_id:'run'},activeStreamId:'run',busy:true,pendingFiles:[]};
 const INFLIGHT={s:{stream_id:'run'}},inp={value:''};
-const $=()=>inp,t=x=>x,showToast=()=>{};
+const toasts=[],recoveries=[];
+const $=()=>inp,t=x=>x,showToast=(m)=>toasts.push(m);
 const _steerTextWithPendingFiles=async x=>x,_steerOwnerIsCurrent=()=>true,_steerRestoreText=x=>x;
-const _steerFailureMessageKey=x=>x,_showSteerRecovery=()=>{};
+const _steerFailureMessageKey=x=>x,_showSteerRecovery=(...args)=>recoveries.push(args);
 const _steerClearCurrentOwnerDeadRun=()=>{S.busy=false;S.activeStreamId=null;delete INFLIGHT.s};
 const api=async()=>({accepted:false,fallback:'not_running',stream_id:'run'});
 (async()=>{
 assert.equal(await _trySteer('guidance',true),false);
 assert.equal(S.busy,true);assert.equal(S.activeStreamId,'run');
 assert.equal(INFLIGHT.s.stream_id,'run');assert.equal(inp.value,'guidance');
+assert.equal(toasts.length,0);
+assert.equal(recoveries.length,0);
 })().catch(e=>{console.error(e);process.exit(1)});
 '''
     subprocess.run(['node','-e',fn+predicate+script],check=True,timeout=15)

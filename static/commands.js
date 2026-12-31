@@ -3028,6 +3028,9 @@ async function _trySteer(msg, explicitSteer, attemptId){
   // the active run. Restore the draft so the user can explicitly Queue or
   // Interrupt if that is what they want next. Pending files remain staged.
   const fallbackCode = result && result.fallback;
+  // A late steer remains in the composer. Do not show a crash-like
+  // "not running" toast or recovery bar for the run it missed.
+  const silentLateSteer = fallbackCode === 'not_running' && !!ownerStreamId;
   const deadRunFallback = _steerFallbackIsDeadRun(fallbackCode);
   const applyCurrentFailure = !deadRunFallback||_steerOwnerStreamIsCurrent(ownerSid,ownerStreamId);
   const restoreText=_steerRestoreText(originalMsg,explicitSteer);
@@ -3068,8 +3071,8 @@ async function _trySteer(msg, explicitSteer, attemptId){
     _removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid, _steerEntry?_steerEntry.id:null);
   }
   const clearedDeadRun=deadRunFallback&&_steerClearCurrentOwnerDeadRun(ownerSid,ownerStreamId);
-  if(!deadRunFallback||applyCurrentFailure)showToast(t(_steerFailureMessageKey(fallbackCode)), 3500);
-  if(_steerOwnerIsCurrent(ownerSid)&&!inflight.leftover&&(!deadRunFallback||clearedDeadRun)) _showSteerRecovery(originalMsg, explicitSteer, fallbackCode, ownerScrollContent);
+  if(!silentLateSteer&&(!deadRunFallback||applyCurrentFailure))showToast(t(_steerFailureMessageKey(fallbackCode)), 3500);
+  if(!silentLateSteer&&_steerOwnerIsCurrent(ownerSid)&&!inflight.leftover&&(!deadRunFallback||clearedDeadRun)) _showSteerRecovery(originalMsg, explicitSteer, fallbackCode, ownerScrollContent);
   return false;
 }
 
