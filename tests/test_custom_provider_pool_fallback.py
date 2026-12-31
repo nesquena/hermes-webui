@@ -249,6 +249,25 @@ def test_builtin_colliding_custom_name_does_not_fallback(monkeypatch):
     assert "custom:openrouter" not in looked_up
 
 
+def test_identity_check_failure_fails_safe(monkeypatch):
+    """A broken builtin/plugin identity check must not open the borrow door.
+
+    The fallback only runs when the pid is a known named custom slug; if the
+    shared identity helper (``_is_bare_builtin_provider_id``) itself fails
+    (plugin registry import/IO hiccup), the pid is treated as claimed so a
+    built-in can never borrow a colliding custom pool on a broken check —
+    the fail-safe direction, mirroring ``_is_known_model_provider``'s
+    warning-and-fail behaviour.
+    """
+    import api.config as config
+
+    def _broken(pid):
+        raise RuntimeError("plugin registry unavailable")
+
+    monkeypatch.setattr(config, "_is_bare_builtin_provider_id", _broken)
+    assert config._pid_is_builtin_or_plugin_provider("openrouter") is True
+
+
 def test_plugin_colliding_custom_name_does_not_fallback(monkeypatch):
     """A custom provider named after a *registered plugin id* (``yandex``)
     must not let the plugin provider borrow its pool either."""

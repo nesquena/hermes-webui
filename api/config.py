@@ -9177,35 +9177,34 @@ def _pool_has_credentials(pool) -> bool:
 
 
 def _pid_is_builtin_or_plugin_provider(pid: str) -> bool:
-    """True when *pid* — or its alias-resolved canonical form — is a built-in
+    """True when *pid* — or any of its resolved id forms — is a built-in
     WebUI provider id or a registered model-provider plugin id.
 
-    Normalized aliases count: ``zhipu`` resolves to built-in ``zai`` via
-    ``_resolve_provider_alias``, so a named custom provider called ``zhipu``
-    must be treated exactly like one called ``zai``. Built-ins come from the
-    static ``_PROVIDER_DISPLAY`` / ``_PROVIDER_MODELS`` tables plus the
-    generic ``custom`` id; plugin ids come from the registered plugin
-    registry (``api.plugin_providers``).
+    Extends the existing ``_is_bare_builtin_provider_id`` helper (#8816)
+    instead of re-deriving the identity check: that helper already folds the
+    shared alias table (``zhipu`` -> ``zai``, ``github`` -> ``copilot``,
+    ``xai`` -> the Agent's canonical ``grok``), covers ``_``/``-`` spellings,
+    and consults the plugin registry plus the builtin forms (WebUI's static
+    tables AND the Agent's own provider catalog), so a built-in reached only
+    through the Agent's aliases is excluded here too. A transient
+    plugin-registry failure is logged like ``_is_known_model_provider`` does
+    and answered fail-safe: the pid is treated as claimed, so the
+    custom-pool fallback can never borrow a colliding pool while the
+    identity check is broken.
     """
     candidate = (pid or "").strip().lower()
     if not candidate or candidate.startswith("custom:"):
         return False
-    candidates = {candidate}
+    if candidate == "custom":
+        return True
     try:
-        candidates.add(str(_resolve_provider_alias(candidate) or "").strip().lower())
+        return bool(_is_bare_builtin_provider_id(candidate))
     except Exception:
-        pass
-    for cand in candidates:
-        if not cand:
-            continue
-        if cand == "custom" or cand in _PROVIDER_DISPLAY or cand in _PROVIDER_MODELS:
-            return True
-        try:
-            if _is_plugin_model_provider(cand):
-                return True
-        except Exception:
-            pass
-    return False
+        logger.warning(
+            "builtin/provider-identity check failed for %s; treating it as"
+            " claimed so the custom-pool fallback cannot borrow a colliding"
+            " pool on a broken plugin registry", candidate, exc_info=True)
+        return True
 
 
 def _pid_is_named_custom_provider_slug(pid: str) -> bool:
