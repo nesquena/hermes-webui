@@ -66,6 +66,7 @@ _SIDEBAR_SESSION_RESPONSE_FIELDS = {
     "visible_message_count",
     "transcript_generation",
     "transcript_generation_baseline",
+    "anchor_scene_updated_at",
     "user_message_count",
     "created_at",
     "updated_at",

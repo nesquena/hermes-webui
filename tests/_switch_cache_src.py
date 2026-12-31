@@ -29,6 +29,8 @@ _HARNESS_SHIMS = (
     "\nfunction _sessionPersistAvailable(){ return false; }\n"
     "async function _sessionPersistLookup(){ return null; }\n"
     "function _sessionPersistPromote(){ return null; }\n"
+    "function _sessionPersistSavePayload(){ return false; }\n"
+    "function _sessionPersistDelete(){}\n"
 )
 
 

@@ -184,14 +184,13 @@ SESSION_SWITCH_CACHE_SRC = "\n".join(
             "_isServerIdleSessionRow",
             "_sessionSwitchCacheClone",
             "_sessionSwitchCacheStamp",
+            "_sessionSwitchCacheStampMatches",
             "_sessionSwitchCacheIdle",
-            "_sessionSwitchCacheRow",
             "_sessionSwitchCacheTouch",
             "_sessionSwitchCacheInvalidate",
             "_sessionSwitchCachePutMeta",
             "_sessionSwitchCachePutMessages",
-            "_sessionSwitchCachePutResolvedModel",
-            "_sessionSwitchCacheLookup",
+            "_sessionSwitchCacheDropMessages",
             "_sessionSwitchCacheMessages",
         )
     ]
@@ -301,6 +300,8 @@ function snapshotState() {
 
 function createEnvironment() {
   _composerDraftPostPromisesBySid.clear();
+  // A fresh page: the in-memory switch cache is per-tab and starts empty.
+  _sessionSwitchCache.clear();
   globalThis.INFLIGHT = {};
   globalThis.S = {
     session: { session_id: 'sid-init', message_count: 0 },
@@ -342,6 +343,7 @@ function createEnvironment() {
   globalThis._sessionPersistLookup = async () => null;
   globalThis._sessionPersistPromote = () => null;
   globalThis._sessionPersistSaveFromMemory = () => false;
+  globalThis._sessionPersistSavePayload = () => false;
   globalThis._sessionPersistDelete = () => {};
   globalThis.stopApprovalPolling = () => {};
   globalThis.hideApprovalCard = () => {};

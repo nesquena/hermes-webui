@@ -95,25 +95,31 @@ const tick = () => new Promise((r) => setTimeout(r, 10));
 (async () => {
   _allSessions = [row()];
 
-  // Save a complete pair, then read it back from the persistent store.
-  RESULT.saved = _sessionPersistSavePayload('s1', meta(), msgs(), 30, false);
+  // Save a transcript tail against a metadata stamp, then read it back.
+  const metaPayload = meta();
+  RESULT.saved = _sessionPersistSavePayload('s1', msgs(), 30, _sessionSwitchCacheStamp(metaPayload.session));
   await tick();
+  // The lookup only answers once a metadata read put the entry's stamp in place.
+  RESULT.lookupWithoutEntry = await _sessionPersistLookup('s1');
+  _sessionSwitchCachePutMeta('s1', metaPayload);
   const stored = await _sessionPersistLookup('s1');
-  RESULT.lookupHit = !!(stored && stored.meta && stored.msgs);
+  RESULT.lookupHit = !!(stored && stored.msgs);
   RESULT.lookupLimit = stored ? stored.limit : null;
 
-  // A sidebar row that moved on, or is no longer idle, never serves the copy.
-  _allSessions = [row({message_count: 5, visible_message_count: 5})];
+  // A metadata read that moved on never serves the copy — and one whose only
+  // move is the anchor scene a settled turn persisted does not either.
+  _sessionSwitchCachePutMeta('s1', meta({message_count: 5, visible_message_count: 5}));
   RESULT.staleStamp = await _sessionPersistLookup('s1');
-  _allSessions = [row({is_streaming: true})];
-  RESULT.streamingRow = await _sessionPersistLookup('s1');
-  _allSessions = [];
+  _sessionSwitchCachePutMeta('s1', meta({anchor_scene_updated_at: 501}));
+  RESULT.staleSceneStamp = await _sessionPersistLookup('s1');
 
-  // Promotion fills the memory cache, so the normal serve path hits.
-  _allSessions = [row()];
+  // Promotion fills the transcript half of the entry the metadata read created.
+  _sessionSwitchCachePutMeta('s1', metaPayload);
   const promoted = _sessionPersistPromote('s1', stored);
-  RESULT.promoted = !!promoted;
-  RESULT.memoryHit = !!_sessionSwitchCacheLookup('s1');
+  RESULT.promoted = !!(promoted && _sessionSwitchCacheMessages('s1', 30));
+  RESULT.promoteRefusesMovedStamp = _sessionPersistPromote('s1', Object.assign({}, stored, {
+    stamp: Object.assign({}, stored.stamp, {anchor_scene_updated_at: 999}),
+  }));
 
   // Delete removes both halves from the store.
   _sessionPersistDelete('s1');
@@ -191,12 +197,13 @@ def test_persistent_cache_roundtrip_in_node():
     out = _run_node(script)
 
     assert out["saved"] is True
+    assert out["lookupWithoutEntry"] is None
     assert out["lookupHit"] is True
     assert out["lookupLimit"] == 30
     assert out["staleStamp"] is None
-    assert out["streamingRow"] is None
+    assert out["staleSceneStamp"] is None
     assert out["promoted"] is True
-    assert out["memoryHit"] is True
+    assert out["promoteRefusesMovedStamp"] is None
     assert out["afterDelete"] is None
     assert out["trimCount"] == 60
     assert out["trimKeptOldest"] is False
@@ -209,13 +216,16 @@ def test_persistent_cache_roundtrip_in_node():
     assert out["candidates"] == ["new", "old"]
 
 
-def test_load_session_falls_back_to_persistent_cache_before_fetch():
+def test_load_session_reads_metadata_then_adopts_the_persisted_transcript():
     body = _function_body(SESSIONS_JS, "loadSession")
-    lookup_at = body.find("await _sessionPersistLookup(sid)")
     fetch_at = body.find("messages=0&resolve_model=0")
-    assert lookup_at != -1, "loadSession never consults the persistent cache"
-    assert fetch_at != -1
-    assert lookup_at < fetch_at, "persistent lookup must run before the metadata fetch"
+    put_meta_at = body.find("_sessionSwitchCachePutMeta(sid, data);")
+    lookup_at = body.find("await _sessionPersistLookup(sid)")
+    assert fetch_at != -1 and put_meta_at != -1 and lookup_at != -1
+    assert fetch_at < put_meta_at < lookup_at, (
+        "the persisted transcript is adopted only after the metadata read "
+        "recorded the stamp it is checked against"
+    )
     assert "_sessionPersistPromote(sid, _persisted)" in body
     assert "if (!_isCurrentLoad())" in body[lookup_at:lookup_at + 400]
 
@@ -230,8 +240,8 @@ def test_prefetch_scheduled_after_sidebar_list():
 
 def test_invalidation_and_writes_reach_the_persistent_store():
     assert "_sessionPersistDelete(sid)" in _function_body(SESSIONS_JS, "_sessionSwitchCacheInvalidate")
-    assert "_sessionPersistSaveFromMemory(sid)" in _function_body(SESSIONS_JS, "_sessionSwitchCachePutMessages")
-    assert "_sessionPersistSaveFromMemory(sid)" in _function_body(SESSIONS_JS, "_sessionSwitchCachePutResolvedModel")
+    assert "_sessionPersistSavePayload(sid, msgs, entry.limit, entry.stamp)" in _function_body(SESSIONS_JS, "_sessionSwitchCachePutMessages")
+    assert "_sessionPersistSavePayload(" in _function_body(SESSIONS_JS, "_sessionPersistSaveFromMemory")
 
 
 def test_service_worker_still_never_caches_api():

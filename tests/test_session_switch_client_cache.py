@@ -1,11 +1,12 @@
-"""Session switch cache: revisiting a loaded conversation skips both awaited
-GET /api/session calls (metadata + messages tail), renders from the in-memory
-entry, and re-syncs through the existing after-paint external-refresh probe.
+"""Session switch cache: a reopened conversation still awaits its metadata read
+(the authority for which session is on screen) and stops paying for the messages
+tail when the fresh metadata carries the stamp that transcript was fetched under.
 
 The cache lives in static/sessions.js; these tests slice the cache functions
-out of the real source and exercise them in node against stub sidebar rows,
-and pin the hooks that keep the served path honest (lookup before the fetch,
-no resolve_model / model-dropdown refetch on a hit, revalidate scheduled).
+out of the real source and exercise them in node against stub payloads, and pin
+the hooks that keep the served path honest (the metadata fetch always runs,
+the transcript is served from the entry the metadata read validated, a moved
+stamp drops the stored transcript, the network tail is stored again).
 """
 import json
 import re
@@ -53,14 +54,13 @@ def _run_node(script: str) -> dict:
 _CACHE_FUNCTIONS = [
     "_sessionSwitchCacheClone",
     "_sessionSwitchCacheStamp",
+    "_sessionSwitchCacheStampMatches",
     "_sessionSwitchCacheIdle",
-    "_sessionSwitchCacheRow",
     "_sessionSwitchCacheTouch",
     "_sessionSwitchCacheInvalidate",
     "_sessionSwitchCachePutMeta",
     "_sessionSwitchCachePutMessages",
-    "_sessionSwitchCachePutResolvedModel",
-    "_sessionSwitchCacheLookup",
+    "_sessionSwitchCacheDropMessages",
     "_sessionSwitchCacheMessages",
 ]
 
@@ -70,8 +70,9 @@ def _build_node_probe(extra_before_main: str = "") -> str:
         "const assert = require('assert');",
         _constant_declaration(SESSIONS_JS, "_SESSION_SWITCH_CACHE_MAX"),
         "const _sessionSwitchCache = new Map();",
-        "let _allSessions = [];",
         _function_body(SESSIONS_JS, "_isServerIdleSessionRow"),
+        "function _sessionPersistSavePayload(){ return true; }",
+        "function _sessionPersistDelete(){}",
     ]
     for fn in _CACHE_FUNCTIONS:
         parts.append(_function_body(SESSIONS_JS, fn))
@@ -85,134 +86,148 @@ def test_cache_functions_behavior_in_node():
 const RESULT = {};
 const meta = (over) => ({session: Object.assign({
   session_id: 's1', message_count: 4, visible_message_count: 4,
-  last_message_at: 1000, model: 'm1',
+  last_message_at: 1000, transcript_generation: 7, anchor_scene_updated_at: 500,
 }, over || {})});
 const msgs = (over) => ({session: Object.assign({
   session_id: 's1', message_count: 4, visible_message_count: 4,
-  last_message_at: 1000, messages: [{role: 'user', content: 'hi'}],
+  last_message_at: 1000, transcript_generation: 7, anchor_scene_updated_at: 500,
+  messages: [{role: 'user', content: 'hi'}],
 }, over || {})});
-const row = (over) => Object.assign({
-  session_id: 's1', message_count: 4, visible_message_count: 4,
-  last_message_at: 1000,
-}, over || {});
 
-// No entry until both halves are stored.
-_allSessions = [row()];
+// The metadata read opens an entry; there is no transcript until one is fetched.
 _sessionSwitchCachePutMeta('s1', meta());
-RESULT.afterMetaOnly = _sessionSwitchCacheLookup('s1');
+RESULT.beforeMessages = _sessionSwitchCacheMessages('s1', 30);
 _sessionSwitchCachePutMessages('s1', msgs(), 30);
-RESULT.hit = !!_sessionSwitchCacheLookup('s1');
-RESULT.hitModelResolved = _sessionSwitchCacheLookup('s1').model_resolved;
+const served = _sessionSwitchCacheMessages('s1', 30);
+RESULT.served = !!(served && served.session && served.session.messages.length === 1);
+RESULT.otherLimit = _sessionSwitchCacheMessages('s1', 50);
+RESULT.noLimit = _sessionSwitchCacheMessages('s1', null);
 
-// Messages lookup honours the requested window shape and hands back a copy.
-const m30 = _sessionSwitchCacheMessages('s1', 30);
-RESULT.msgs30 = !!(m30 && m30.session && m30.session.messages.length === 1);
-RESULT.msgsOtherLimit = _sessionSwitchCacheMessages('s1', 50);
-RESULT.msgsNoLimit = _sessionSwitchCacheMessages('s1', null);
-m30.session.messages[0].content = 'mutated';
-RESULT.msgsIsolated = _sessionSwitchCacheMessages('s1', 30).session.messages[0].content === 'hi';
+// Serve hands back a clone: render-path mutations never reach the entry.
+served.session.messages[0].content = 'mutated';
+RESULT.isolated = _sessionSwitchCacheMessages('s1', 30).session.messages[0].content === 'hi';
 
-// Sidebar row moving on invalidates the hit.
-_allSessions = [row({message_count: 5, visible_message_count: 5})];
-RESULT.countMoved = _sessionSwitchCacheLookup('s1');
-_allSessions = [row({last_message_at: 2000})];
-RESULT.lastMoved = _sessionSwitchCacheLookup('s1');
-_allSessions = [row({is_streaming: true})];
-RESULT.streamingRow = _sessionSwitchCacheLookup('s1');
-_allSessions = [];
-RESULT.missingRow = _sessionSwitchCacheLookup('s1');
-
-// A row whose raw count drifted but whose visible count still matches is a hit
-// (server merges state.db rows; the visible total is the shared field).
-_allSessions = [row({message_count: 6})];
-RESULT.visibleStillMatches = !!_sessionSwitchCacheLookup('s1');
-
-// Model resolution folds into the cached metadata so a hit can skip the probe.
-_sessionSwitchCachePutResolvedModel('s1', {
-  model: 'm2', model_provider: 'prov', context_length: 128000,
-});
-const resolved = _sessionSwitchCacheLookup('s1');
-RESULT.resolvedFlag = resolved.model_resolved;
-RESULT.resolvedMetaModel = resolved.meta.session.model;
-RESULT.resolvedMetaCtx = resolved.meta.session.context_length;
-
-// A live session is never cached, and storing one evicts the stale entry.
-_allSessions = [row()];
-_sessionSwitchCachePutMeta('s1', meta({is_streaming: true}));
-RESULT.liveNotCached = _sessionSwitchCacheLookup('s1');
-_sessionSwitchCachePutMessages('s1', msgs({is_streaming: true}), 30);
-RESULT.stillNotCached = _sessionSwitchCacheLookup('s1');
-
-// A fresh metadata payload without a messages half is not servable.
+// A fresh metadata read with the same stamp keeps the transcript ...
 _sessionSwitchCachePutMeta('s1', meta());
-RESULT.metaOnlyAgain = _sessionSwitchCacheLookup('s1');
+RESULT.keptOnSameStamp = !!_sessionSwitchCacheMessages('s1', 30);
+
+// ... and an explicit force-reload drops it without touching the stamp.
+_sessionSwitchCacheDropMessages('s1');
+RESULT.droppedOnForce = _sessionSwitchCacheMessages('s1', 30);
+_sessionSwitchCachePutMessages('s1', msgs(), 30);
+RESULT.refilledAfterForce = !!_sessionSwitchCacheMessages('s1', 30);
+
+// ... and one that moved drops it: the counts, the generation, or the anchor
+// scene a settled turn persisted without moving any count.
+_sessionSwitchCachePutMeta('s1', meta({message_count: 5, visible_message_count: 5}));
+RESULT.droppedOnCount = _sessionSwitchCacheMessages('s1', 30);
+_sessionSwitchCachePutMessages('s1', msgs({message_count: 5, visible_message_count: 5}), 30);
+_sessionSwitchCachePutMeta('s1', meta({message_count: 5, visible_message_count: 5, last_message_at: 2000}));
+RESULT.droppedOnTimestamp = _sessionSwitchCacheMessages('s1', 30);
+_sessionSwitchCachePutMessages('s1', msgs({message_count: 5, visible_message_count: 5, last_message_at: 2000}), 30);
+_sessionSwitchCachePutMeta('s1', meta({message_count: 5, visible_message_count: 5, last_message_at: 2000, transcript_generation: 8}));
+RESULT.droppedOnGeneration = _sessionSwitchCacheMessages('s1', 30);
+_sessionSwitchCachePutMessages('s1', msgs({message_count: 5, visible_message_count: 5, last_message_at: 2000, transcript_generation: 8}), 30);
+_sessionSwitchCachePutMeta('s1', meta({message_count: 5, visible_message_count: 5, last_message_at: 2000, transcript_generation: 8, anchor_scene_updated_at: 501}));
+RESULT.droppedOnAnchorScene = _sessionSwitchCacheMessages('s1', 30);
+
+// A raw count drift whose visible count still matches keeps the transcript
+// (server merges state.db rows; the visible total is the shared field).
+_sessionSwitchCachePutMessages('s1', msgs({message_count: 5, visible_message_count: 5, last_message_at: 2000, transcript_generation: 8, anchor_scene_updated_at: 501}), 30);
+_sessionSwitchCachePutMeta('s1', meta({message_count: 6, visible_message_count: 5, last_message_at: 2000, transcript_generation: 8, anchor_scene_updated_at: 501}));
+RESULT.visibleStillMatches = !!_sessionSwitchCacheMessages('s1', 30);
+
+// A tail whose stamp no longer matches the metadata read is not stored.
+_sessionSwitchCachePutMeta('s2', meta({session_id: 's2'}));
+_sessionSwitchCachePutMessages('s2', msgs({session_id: 's2', last_message_at: 9999}), 30);
+RESULT.mismatchedTailNotStored = _sessionSwitchCacheMessages('s2', 30);
+
+// A live session is never cached, and a metadata read of one evicts the entry.
+_sessionSwitchCachePutMeta('s3', meta({session_id: 's3'}));
+_sessionSwitchCachePutMessages('s3', msgs({session_id: 's3'}), 30);
+RESULT.storedIdle = !!_sessionSwitchCacheMessages('s3', 30);
+_sessionSwitchCachePutMessages('s3', msgs({session_id: 's3', is_streaming: true}), 30);
+RESULT.livePutEvicts = _sessionSwitchCacheMessages('s3', 30);
+_sessionSwitchCachePutMeta('s3', meta({session_id: 's3', active_stream_id: 'st1'}));
+RESULT.liveMetaEvicts = _sessionSwitchCacheMessages('s3', 30);
 
 // LRU cap: the oldest entry is dropped, most recent survive.
 for (let i = 2; i <= 12; i++) {
   const sid = 'sx' + i;
-  _allSessions.push(row({session_id: sid}));
   _sessionSwitchCachePutMeta(sid, meta({session_id: sid}));
   _sessionSwitchCachePutMessages(sid, msgs({session_id: sid}), 30);
 }
 RESULT.size = _sessionSwitchCache.size;
 RESULT.max = _SESSION_SWITCH_CACHE_MAX;
-RESULT.oldestEvicted = _sessionSwitchCache.has('s1') === false;
+RESULT.oldestEvicted = _sessionSwitchCache.has('s2') === false && _sessionSwitchCache.has('s1') === false;
 RESULT.newestKept = _sessionSwitchCache.has('sx12') === true;
 """
     out = _run_node(_build_node_probe(probe))
-    assert out["afterMetaOnly"] is None
-    assert out["hit"] is True
-    assert out["hitModelResolved"] is False
-    assert out["msgs30"] is True
-    assert out["msgsOtherLimit"] is None
-    assert out["msgsNoLimit"] is None
-    assert out["msgsIsolated"] is True
-    assert out["countMoved"] is None
-    assert out["lastMoved"] is None
-    assert out["streamingRow"] is None
-    assert out["missingRow"] is None
+    assert out["beforeMessages"] is None
+    assert out["served"] is True
+    assert out["otherLimit"] is None
+    assert out["noLimit"] is None
+    assert out["isolated"] is True
+    assert out["keptOnSameStamp"] is True
+    assert out["droppedOnForce"] is None
+    assert out["refilledAfterForce"] is True
+    assert out["droppedOnCount"] is None
+    assert out["droppedOnTimestamp"] is None
+    assert out["droppedOnGeneration"] is None
+    assert out["droppedOnAnchorScene"] is None
     assert out["visibleStillMatches"] is True
-    assert out["resolvedFlag"] is True
-    assert out["resolvedMetaModel"] == "m2"
-    assert out["resolvedMetaCtx"] == 128000
-    assert out["liveNotCached"] is None
-    assert out["stillNotCached"] is None
-    assert out["metaOnlyAgain"] is None
+    assert out["mismatchedTailNotStored"] is None
+    assert out["storedIdle"] is True
+    assert out["livePutEvicts"] is None
+    assert out["liveMetaEvicts"] is None
     assert out["size"] == 8
     assert out["max"] == 8
     assert out["oldestEvicted"] is True
     assert out["newestKept"] is True
 
 
-def test_load_session_consults_cache_before_metadata_fetch():
+def test_stamp_carries_the_anchor_scene_fingerprint():
+    """A settled worklog is persisted onto its message without moving any count."""
+    stamp_src = _function_body(SESSIONS_JS, "_sessionSwitchCacheStamp")
+    assert "anchor_scene_updated_at" in stamp_src, (
+        "an anchor-scene write does not move the stamp, so a cached transcript "
+        "would render without the settled worklog the server persists later"
+    )
+    assert "transcript_generation" in stamp_src
+    matches_src = _function_body(SESSIONS_JS, "_sessionSwitchCacheStampMatches")
+    assert "anchor_scene_updated_at" in matches_src
+
+
+def test_load_session_always_fetches_metadata_before_serving_the_transcript():
     body = _function_body(SESSIONS_JS, "loadSession")
-    lookup_at = body.find("_switchCacheHit = _sessionSwitchCacheLookup(sid)")
     fetch_at = body.find("messages=0&resolve_model=0")
-    assert lookup_at != -1, "loadSession never consults the switch cache"
     assert fetch_at != -1, "loadSession lost its metadata fetch"
-    assert lookup_at < fetch_at, "cache lookup must run before the metadata fetch"
-    assert "if (!forceReload) _switchCacheHit = _sessionSwitchCacheLookup(sid)" in body
-    assert "_sessionSwitchCachePutMeta(sid, data);" in body
-    assert "if (!_switchCacheHit) {" in body
+    assert "_sessionSwitchCacheLookup" not in body, (
+        "the metadata read is the pending window of a switch and the authority "
+        "for the cache stamp; serving it from the cache removes both"
+    )
+    assert "_switchCacheHit" not in body
+    put_meta_at = body.find("_sessionSwitchCachePutMeta(sid, data);")
+    assert put_meta_at != -1, "loadSession no longer records the metadata stamp"
+    assert fetch_at < put_meta_at
+    # The persistent copy is looked up only after the metadata read validated
+    # the entry's stamp.
+    assert put_meta_at < body.find("await _sessionPersistLookup(sid)")
+    assert "if (_persisted) _sessionPersistPromote(sid, _persisted);" in body
+    assert "if (!_isCurrentLoad())" in body[body.find("await _sessionPersistLookup(sid)"):][:400]
+    # A forced load never answers from the cache.
+    drop_at = body.find("_sessionSwitchCacheDropMessages(sid)")
+    assert drop_at != -1 and "if (forceReload) {" in body[put_meta_at:drop_at]
 
 
-def test_load_session_skips_per_visit_calls_on_cache_hit():
+def test_load_session_keeps_the_deferred_model_probe():
     body = _function_body(SESSIONS_JS, "loadSession")
-    # The model dropdown refetch stays (it re-syncs the <select> option list and
-    # selection; it is deferred after first paint and skipping it would leave the
-    # previous session's model chip). Only the resolve_model probe is skipped.
-    assert "if(!_switchCacheHit || !_switchCacheHit.model_resolved) _resolveSessionModelForDisplaySoon(sid);" in body
-    assert "S.session._modelResolutionDeferred=!(_switchCacheHit && _switchCacheHit.model_resolved);" in body
+    assert "S.session._modelResolutionDeferred=true;" in body
+    assert "\n  _resolveSessionModelForDisplaySoon(sid);" in body
     # Both _ensureMessagesLoaded call sites keep their exact signature (existing
-    # structural tests pin it); the hit is resolved inside via the cache entry.
+    # structural tests pin it); the cache is resolved inside via the entry.
     assert body.count("await _ensureMessagesLoaded(sid, {force:_keepStaleUntilLoaded, loadGeneration:_loadGeneration});") == 2
     assert "switchCache:" not in body
-
-
-def test_load_session_schedules_after_paint_revalidate_on_hit():
-    body = _function_body(SESSIONS_JS, "loadSession")
-    assert "refreshActiveSessionIfExternallyUpdated('switch-cache-revalidate')" in body
-    assert "if (_switchCacheHit && typeof _deferSessionSideEffect === 'function')" in body
 
 
 def test_ensure_messages_loaded_serves_from_cache_and_stores_fetch():
@@ -221,12 +236,6 @@ def test_ensure_messages_loaded_serves_from_cache_and_stores_fetch():
     assert "if (!opts.force) {" in body
     assert "if (!_servedFromSwitchCache) {" in body
     assert "_sessionSwitchCachePutMessages(sid, data, boundedReloadLimit);" in body
-    # The messages PUT api call sits behind the served-from-cache guard.
-    guard_at = body.find("if (!_servedFromSwitchCache) {")
-    api_at = body.find("messages=1&resolve_model=0")
-    assert api_at != -1 and guard_at < api_at
-
-
-def test_model_resolution_updates_cached_entry():
-    body = _function_body(SESSIONS_JS, "_resolveSessionModelForDisplaySoon")
-    assert "_sessionSwitchCachePutResolvedModel(sid, data.session);" in body
+    # The cached transcript is only adopted when it exists; the network call
+    # keeps its pinned shape (tests/test_api_timeout.py greps the same text).
+    assert "data = data || await api(" in body
