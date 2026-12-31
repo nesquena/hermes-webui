@@ -1607,6 +1607,17 @@ def model_explicit_pick_signature(model, model_provider) -> str:
     return f"{_m}\x1f{_p}"
 
 
+def session_model_explicitly_picked(session) -> bool:
+    """True when the stored explicit-pick signature still matches the session's
+    current model and provider. Cache-only resolution needs this: a cold catalog
+    lists only the default model, so the model would look stale and be replaced.
+    """
+    signature = getattr(session, "model_explicit_pick_signature", None)
+    return bool(signature) and signature == model_explicit_pick_signature(
+        getattr(session, "model", None), getattr(session, "model_provider", None)
+    )
+
+
 def _deduplicate_exact_stable_messages(messages):
     """Drop only exact replay copies that carry stable event identity.
 

@@ -620,6 +620,7 @@ def _project_default_workspace(proj) -> str | None:
 from api.models import PROJECTS_CATALOG_LOCK as _PROJECTS_CATALOG_LOCK
 from api.models import update_session_share_fields as _update_session_share_fields
 from api.models import repair_session_share_field_order as _repair_session_share_field_order
+from api.models import session_model_explicitly_picked
 
 
 # Bounded wait for a session lock while /api/projects/delete clears cached
@@ -10782,6 +10783,7 @@ def _resolve_compatible_session_model_state(
     profile_default_model: str | None = None,
     profile_config: dict | None = None,
     explicit_model_pick: bool = False,
+    stored_model_pick: bool = False,
     prefer_cached_catalog: bool = False,
     profile: str | None = None,
 ) -> tuple[str, str | None, bool]:
@@ -10815,6 +10817,10 @@ def _resolve_compatible_session_model_state(
     already has a persisted model still resolves correctly because the
     persisted model wins over the catalog and the catalog is only consulted
     for the default-model backstop.
+
+    ``stored_model_pick`` marks a pick kept from an earlier request; it only
+    stops the ``@provider:model`` fallback that relies on the catalog, so
+    repairs based on config still apply.
     """
     model = str(model_id or "").strip()
     requested_provider = _clean_session_model_provider(model_provider)
@@ -11026,14 +11032,15 @@ def _resolve_compatible_session_model_state(
         if not provider_raw or not bare_model:
             return model, requested_provider, False
 
-        # A fresh, explicit user pick is by definition not a stale artifact, so
-        # honor the @provider:model exactly as chosen — never reroute it via the
+        # An explicit user pick, whether made in this request or stored from an
+        # earlier one, is by definition not a stale artifact, so honor the
+        # @provider:model exactly as chosen — never reroute it via the
         # active-provider family repair or the cold-catalog fallback below (a bare
         # id like "gpt-oss-120b" under an OpenAI-active agent would otherwise get
         # pulled to OpenAI by the family-match branch). If the named provider is
         # unreachable the user sees a clear run-time error rather than a silent
         # model swap. Must sit above the family-match repair (#3737 principle).
-        if explicit_model_pick:
+        if explicit_model_pick or stored_model_pick:
             return model, provider_raw, False
 
         raw_provider_ids, normalized_provider_ids = _catalog_provider_id_sets(catalog)
@@ -11267,6 +11274,7 @@ def _resolve_effective_session_model_for_display(session) -> str:
         # authoritative; the catalog is only a default-model backstop, which
         # the network-free minimal catalog already provides.
         prefer_cached_catalog=True,
+        stored_model_pick=session_model_explicitly_picked(session),
     )
     return effective_model or original_model
 
@@ -11286,6 +11294,7 @@ def _resolve_effective_session_model_provider_for_display(session) -> str | None
         # live rebuild. prefer_cached_catalog resolves from warm/disk cache
         # or the network-free minimal catalog.
         prefer_cached_catalog=True,
+        stored_model_pick=session_model_explicitly_picked(session),
     )
     return provider
 
@@ -31884,6 +31893,7 @@ def start_session_turn(
         profile_config=_pp_cfg,
         profile=getattr(s, "profile", None),
         prefer_cached_catalog=True,
+        stored_model_pick=session_model_explicitly_picked(s),
     )
     _paused_wakeup_response = None
     with _get_session_agent_lock(s.session_id):
