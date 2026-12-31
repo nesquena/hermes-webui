@@ -129,10 +129,12 @@ class _LegacyAgent(_BaseAgent):
 
     def __init__(self, **kwargs):
         self.legacy_interrupted_at_run = None
+        self.legacy_interrupt_pending_at_run = None
         super().__init__(**kwargs)
 
     def _record_interrupt_state(self):
         self.legacy_interrupted_at_run = self._interrupted
+        self.legacy_interrupt_pending_at_run = self._interrupt_requested
 
 
 def _arm_resend(scene, stream_id="run"):
@@ -337,6 +339,9 @@ def test_resend_after_stop_clears_legacy_agent_interrupt_attrs(worker_scene, mon
     scene.run()
     assert agent.legacy_interrupted_at_run is False, (
         "legacy _interrupted was not reset before the reused Agent's run_conversation"
+    )
+    assert agent.legacy_interrupt_pending_at_run is False, (
+        "legacy _interrupt_requested was not reset before the reused Agent's run_conversation"
     )
     assert scene.calls.count("run") == 2
 

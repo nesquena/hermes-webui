@@ -16793,14 +16793,22 @@ def _run_agent_streaming(
                     # generation; the legacy attributes remain for older
                     # builds (#9397).
                     _clear_interrupt = getattr(agent, 'clear_interrupt', None)
+                    _interrupt_cleared = False
                     if callable(_clear_interrupt):
                         try:
                             _clear_interrupt()
+                            _interrupt_cleared = True
                         except Exception:
                             logger.debug(
                                 "Failed to clear cached agent interrupt state",
                                 exc_info=True,
                             )
+                    if not _interrupt_cleared and hasattr(agent, '_interrupt_requested'):
+                        # Hybrid/legacy Agent: it carries the pending request
+                        # flag but has no usable clear_interrupt(). The turn
+                        # finalizer that normally clears it never ran on a
+                        # pre-run Stop, so reset it here or the next turn fails.
+                        agent._interrupt_requested = False
                     if hasattr(agent, '_interrupted'):
                         agent._interrupted = False
                     if hasattr(agent, '_interrupt_message'):
