@@ -6,8 +6,10 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from api import config, streaming
 from tests import test_steer_worker_boundaries as boundaries
+from tests._jsfn import node_config
 
 worker_scene = boundaries.worker_scene
+NODE, NODE_AVAILABLE = node_config()
 
 
 @pytest.mark.parametrize('outcome', ['success', 'returned-error', 'exception'])
@@ -354,6 +356,7 @@ def test_terminal_settlement_preserves_ticketed_gateway_steer(worker_scene):
     ]
 
 
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not available")
 def test_finalizing_response_preserves_browser_live_stream_without_popup():
     import subprocess
     from pathlib import Path
@@ -380,4 +383,4 @@ assert.equal(toasts.length,0);
 assert.equal(recoveries.length,0);
 })().catch(e=>{console.error(e);process.exit(1)});
 '''
-    subprocess.run(['node','-e',fn+predicate+script],check=True,timeout=15)
+    subprocess.run([NODE, '-e', fn+predicate+script],check=True,timeout=15)
