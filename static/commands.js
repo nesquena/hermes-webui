@@ -3069,7 +3069,12 @@ async function _trySteer(msg, explicitSteer, attemptId){
   // draft won during a silent late rejection, retain the original as leftover
   // pending input instead: it remains editable/deletable and cannot be promoted
   // by stale drain flags or disappear without a recovery path.
-  const retainLateSteer = !uncertain && silentLateSteer && !restored && !!_steerEntry;
+  // A delete button removes the entry from the list while this closure still
+  // holds its object. Retain only an entry that is still present and undelivered;
+  // never recreate a dismissed steer or clear its tombstones.
+  const pendingEntryStillPresent = !inflight.delivered && !!_steerEntry &&
+    Array.isArray(window._steerPending) && window._steerPending.includes(_steerEntry);
+  const retainLateSteer = !uncertain && silentLateSteer && !restored && pendingEntryStillPresent;
   if (retainLateSteer) {
     _steerEntry.leftover = true;
     _steerEntry.permanent = false;
@@ -3080,6 +3085,7 @@ async function _trySteer(msg, explicitSteer, attemptId){
         streamId: ownerStreamId,
         steerId: _steerEntry.id,
         leftover: true,
+        fromAcceptance: true,
       });
     } else if (typeof _renderPendingSteerArea === 'function') {
       _renderPendingSteerArea();

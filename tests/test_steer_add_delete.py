@@ -1023,6 +1023,45 @@ def test_late_rejection_keeps_original_pending_when_newer_draft_wins():
     assert result["recoveries"] == []
 
 
+def test_late_rejection_does_not_recreate_dismissed_steer():
+    ops = """
+    const inp = {value:'hint'};
+    $ = () => inp;
+    let draftRev = 0;
+    globalThis._composerDraftRevision = () => draftRev;
+    S.activeStreamId = 'run';
+    S.session.active_stream_id = 'run';
+    S.busy = true;
+    const attempt = _showSteerIndicator('hint', {freshSend:true});
+    const recoveries = [];
+    _showSteerRecovery = (...args) => recoveries.push(args);
+    api = async (url) => {
+      if (url === '/api/session/delete-steer') return {deleted_steers:[]};
+      _removePendingSteerById(attempt.id, 'sess-1');
+      inp.value = 'newer draft';
+      draftRev += 1;
+      return {accepted:false, fallback:'not_running', stream_id:'run'};
+    };
+    const delivered = await _trySteer('hint', false, attempt.id);
+    _result = {
+      delivered,
+      pending: window._steerPending.map(s => s.text),
+      composer: inp.value,
+      tombstones: Array.from(_steerDeletedTombstones.keys()),
+      toasts,
+      recoveries
+    };
+    """
+    m = _run_node(_trysteer_harness(ops))
+    result = m["result"]
+    assert result["delivered"] is False
+    assert result["pending"] == [], result
+    assert result["composer"] == "newer draft"
+    assert any(key.startswith("sess-1|") for key in result["tombstones"]), result
+    assert result["toasts"] == []
+    assert result["recoveries"] == []
+
+
 def test_deleting_last_steers_clears_stale_processing_badge():
     """Joe (2026-12-21): the 'Steer processing' badge is only meaningful while
     steers are actually pending. Deleting the last pending steer must clear the

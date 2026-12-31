@@ -120,8 +120,11 @@ late-run case; other fallback codes retain their existing recovery UI. If a newe
 composer draft wins while the request is in flight, the newer textarea text is
 preserved and the rejected original remains as a leftover pending row in the
 composer pending area, editable and deletable without a toast or recovery bar.
-Regressions: `tests/test_steer_terminal_settlement.py::test_finalizing_response_preserves_browser_live_stream_without_popup`
-and `tests/test_steer_add_delete.py::test_late_rejection_keeps_original_pending_when_newer_draft_wins`.
+If the user dismisses the optimistic row while the request is in flight, the
+late response does not recreate it or clear its deletion tombstones. Regressions:
+`tests/test_steer_terminal_settlement.py::test_finalizing_response_preserves_browser_live_stream_without_popup`,
+`tests/test_steer_add_delete.py::test_late_rejection_keeps_original_pending_when_newer_draft_wins`,
+and `tests/test_steer_add_delete.py::test_late_rejection_does_not_recreate_dismissed_steer`.
 
 Durable `state.db` order, not wall-clock timestamp order, defines a steer's
 response boundary during reconciliation. If a sidecar response and steer row have
