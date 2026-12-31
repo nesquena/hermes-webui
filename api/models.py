@@ -2421,6 +2421,11 @@ class Session:
                                 existing_guarded_messages,
                                 existing_exact_replay_rows_removed,
                             ) = _deduplicate_exact_stable_messages(existing_messages)
+                            (
+                                existing_guarded_messages,
+                                existing_steer_replay_rows_removed,
+                            ) = _deduplicate_steer_replay_messages(existing_guarded_messages)
+                            existing_exact_replay_rows_removed += existing_steer_replay_rows_removed
                     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, AttributeError):
                         existing_msg_count = -1  # corrupt → always back up
                 incoming_msg_count = len(guarded_messages or [])
@@ -2463,6 +2468,11 @@ class Session:
                                     existing_guarded_messages,
                                     existing_exact_replay_rows_removed,
                                 ) = _deduplicate_exact_stable_messages(existing_messages)
+                                (
+                                    existing_guarded_messages,
+                                    existing_steer_replay_rows_removed,
+                                ) = _deduplicate_steer_replay_messages(existing_guarded_messages)
+                                existing_exact_replay_rows_removed += existing_steer_replay_rows_removed
                         except (json.JSONDecodeError, ValueError, AttributeError):
                             existing = None
                     # SHOULD-FIX #2 (Opus): atomic write via tmp+replace,
@@ -2495,7 +2505,7 @@ class Session:
                                 # before creating its atomic temp file.
                                 backup_text = json.dumps(cleaned_existing, ensure_ascii=True, indent=2)
                             logger.warning(
-                                "Removed %d exact stable replay messages from backup for session %s",
+                                "Removed %d exact replay messages from backup for session %s",
                                 existing_exact_replay_rows_removed,
                                 self.session_id,
                             )
