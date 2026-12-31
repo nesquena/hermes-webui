@@ -11142,14 +11142,17 @@ function _messageBottomDistance(){
 // ONLY when the reader is genuinely still pinned (sticky-unpin model: honor
 // _messageUserUnpinned so we never yank a reader who scrolled away, and never
 // fight a stream that already unpinned). Cheap no-op when not pinned.
-function _repinMessagesAfterComposerResize(){
+function _repinMessagesAfterComposerResize(instant){
   if(_messageUserUnpinned || !_scrollPinned) return;
   const el=$('messages');
   if(!el) return;
   // Already at/very near the bottom? nothing to do (avoids needless writes while
   // idle-reading a short conversation that isn't scrollable).
   if(_messageBottomDistance()<=1) return;
-  if(typeof _setMessageScrollToBottom==='function') _setMessageScrollToBottom();
+  // Composer reflow is a deliberate re-anchor, not a streaming token follow.
+  // The boot observer passes true so a pinned reader lands on the real tail in
+  // the same layout pass; other callers retain the eased default.
+  if(typeof _setMessageScrollToBottom==='function') _setMessageScrollToBottom(instant===true);
   else { el.scrollTop=el.scrollHeight; }
 }
 if(typeof window!=='undefined') window._repinMessagesAfterComposerResize=_repinMessagesAfterComposerResize;

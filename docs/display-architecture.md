@@ -338,6 +338,20 @@ matching isolated by construction. Same-text regression coverage includes
 - `_messageUserUnpinned` — reader scrolled up, follow suspended
 - `_nearBottomCount` — consecutive frames near bottom (re-pin trigger)
 
+### Steer pin across composer reflow
+
+A reader pinned when `steer_delivered` starts remains pinned through both
+transcript growth and composer/pending-row layout changes. `static/messages.js`
+captures the pre-delivery scroll snapshot and uses the canonical tail-snap path
+after the deferred rebuild; manual input after that snapshot still takes over.
+The `static/boot.js` composer observer handles either height direction, and
+`static/ui.js` provides the deliberate Glide re-pin only for that observer;
+other callers retain eased streaming follow. Both boundaries are required:
+transcript-only growth has no composer resize, while pending-row/badge removal
+can shrink the composer after the handler's correction. Regressions:
+`tests/test_steer_composer_shrink_scroll_pin.py` (five real Playwright cases,
+including unpinned and post-delivery manual-scroll controls).
+
 ### Live-anchor height guard
 
 A rebuild's temporary `#msgInner` min-height is released in the first animation

@@ -19,10 +19,10 @@ protects BOTH a bottom-pinned reader and a near-bottom reader who scrolled up to
 re-read (their exact position is preserved), and — because the poisoning async
 scroll event never fires — it stops the clamp from sticky-unpinning the reader
 (which had dead-ended the #5516 grow-path re-pin and stream auto-follow). The
-grow-gated `_repinMessagesAfterComposerResize()` (static/ui.js) and the
-`#composerWrap` ResizeObserver REMAIN for genuine NET growth: they re-pin the
-transcript to the bottom ONLY when the reader is still pinned (honoring
-`_messageUserUnpinned` / `_scrollPinned`).
+grow-gated `_repinMessagesAfterComposerResize()` calls in `autoResize()` and the
+`#composerWrap` ResizeObserver remain for genuine layout changes: the observer
+re-anchors on either growth or shrink, while the helper honors
+`_messageUserUnpinned` / `_scrollPinned` and never yanks a reader who scrolled away.
 
 This module verifies the static wiring, the helper's guard logic, AND the actual
 autoResize() round-trip clamp-and-restore via a node `vm` sandbox.
@@ -405,14 +405,17 @@ def test_autoresize_keeps_grow_gated_repin_for_net_growth():
 
 
 def test_resize_observer_installed_on_composer():
-    # A ResizeObserver on the composer wrapper re-pins on grow (catches
-    # tray/chip/paste height changes, not just the typed-input seam).
+    # A ResizeObserver on the composer wrapper re-pins on either height direction
+    # (tray/chip/paste growth and steer pending-row/badge shrink).
     assert "new ResizeObserver(" in BOOT_JS
     assert "_repinMessagesAfterComposerResize" in BOOT_JS
-    # Observes the whole wrapper so attach-tray / selection-chip growth is covered.
+    # Observes the whole wrapper so attach-tray / selection-chip and pending-row
+    # changes are covered.
     assert "$('composerWrap')" in BOOT_JS
-    # Only re-pin on GROW (a shrink enlarges the viewport, can't strand a reader).
-    assert "can't strand" in BOOT_JS
+    # Same-height callbacks are no-ops; every actual grow/shrink deliberately
+    # re-anchors a reader who was pinned when handling started.
+    assert "if(h===_lastComposerH)return;" in BOOT_JS
+    assert "_repinMessagesAfterComposerResize(true)" in BOOT_JS
 
 
 def _run_composer_single_row_fixture(*, value: str, previous_value: str,

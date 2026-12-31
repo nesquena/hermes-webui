@@ -388,23 +388,26 @@ def test_pinned_reader_does_not_lose_tail_on_steer():
 
 
 def test_steer_repin_wiring():
-    """Pin the steer bug #3 fix in the served messages.js: the steer_delivered
-    handler re-reads pin/near-bottom state before following and uses Glide
-    without re-pinning or clearing reader intent.
+    """Pin the steer bug #3 fix in the served messages.js.
+
+    The real browser path captures the reader before delivery and uses the
+    pre-render tail snap; the no-snapshot harness fallback retains the old
+    non-repinning Glide behavior and its delayed geometry guards.
     """
     msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
 
-    assert "_nearBottomNow" in msgs, "steer_delivered must read current near-bottom state"
-    assert "el.scrollHeight-el.scrollTop-el.clientHeight)<=250" in msgs, \
-        "near-bottom check must use current scrollHeight-scrollTop-clientHeight<=250"
+    assert "_captureMessageScrollSnapshot" in msgs, "capture the reader before steer mutation"
+    assert "_steerScrollSnapshot" in msgs, "use the pre-delivery snapshot for the pin decision"
+    assert "if(_wasPinned){" in msgs, "schedule correction from the pre-delivery pin state"
+    assert "_snapToTailIfPinned(_steerScrollSnapshot)" in msgs, "use the canonical tail snap"
+    assert "instant:true,pin:true" in msgs, "snapshot fallback must deliberately re-pin"
 
-    assert "_moveMessages" in msgs, "steer_delivered must follow through _moveMessages"
-    assert "scrollHeight-_el.clientHeight" in msgs, \
-        "follow must target the real bottom (scrollHeight-clientHeight)"
-    assert "pin:false" in msgs, "following must not re-pin or clear reader intent"
-    assert "_scheduleBottomRecheck" in msgs, \
-        "follow must hand off to _scheduleBottomRecheck for fresh retries"
-    assert "if(_nearBottomNow()){" in msgs, "follow must be gated on current pin/geometry state"
+    # The legacy no-snapshot fallback still delegates without clearing intent.
+    assert "_nearBottomNow" in msgs
+    assert "pin:false" in msgs
+    assert "_moveMessages" in msgs
+    assert "scrollHeight-_el.clientHeight" in msgs
+    assert "_scheduleBottomRecheck" in msgs
     assert "requestAnimationFrame(()=>requestAnimationFrame(" in msgs, \
         "follow must run in a nested rAF AFTER the promo rebuild's renderMessages"
 

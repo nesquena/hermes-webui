@@ -2999,23 +2999,24 @@ $('msg').addEventListener('input',()=>{
 });
 // #5514/#5515: re-pin the transcript on ANY composer height change, not only the
 // ones that route through the input->autoResize path. A multi-line paste
-// (WisprFlow), a draft restore, an attachment tray / selection-chip appearing, a
-// programmatic value set, or a font/reflow can all grow the composer and shrink
-// the flex:1 transcript viewport, stranding a pinned reader above the bottom
-// (reads as a "random" upward jump — #5515). Observe the whole #composerWrap
-// (not just #msg) so tray/chip growth is covered too, at one seam. The re-pin is
-// guarded (only fires when genuinely pinned), so it never fights a reader who
-// scrolled away. First callback fires on observe (initial size) — the guard
-// makes that a cheap no-op.
+// (WisprFlow), a draft restore, an attachment tray / selection-chip appearing,
+// a programmatic value set, a steer pending-row add/remove, or a font/reflow can
+// all change the composer and the flex:1 transcript viewport. Growth shrinks
+// the viewport and can strand a pinned reader; shrink can do the same while a
+// steer row or delivered badge is removed. Re-anchor after either direction so
+// a reader pinned when handling starts remains pinned when handling ends.
+// Observe the whole #composerWrap (not just #msg) so every pending-row change
+// is covered at one seam. The helper is guarded, so it never fights a reader
+// who scrolled away. First callback fires on observe (initial size) — a no-op.
 (()=>{
   const _cw=$('composerWrap')||$('msg');
   if(!_cw || typeof ResizeObserver!=='function' || typeof _repinMessagesAfterComposerResize!=='function') return;
   let _lastComposerH=_cw.offsetHeight;
   const _ro=new ResizeObserver(()=>{
     const h=_cw.offsetHeight;
-    if(h<=_lastComposerH){_lastComposerH=h;return;}   // shrink/no-op: enlarges the viewport, can't strand
+    if(h===_lastComposerH)return;
     _lastComposerH=h;
-    _repinMessagesAfterComposerResize();               // grow: re-pin the pinned reader
+    _repinMessagesAfterComposerResize(true);           // deliberate grow/shrink re-anchor
   });
   try{ _ro.observe(_cw); }catch(_){ }
 })();

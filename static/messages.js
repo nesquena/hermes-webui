@@ -8198,6 +8198,12 @@ function _wireSSE(source){
           const el=document.getElementById('messages');
           return !!el&&_canFollowMessageTail()&&(el.scrollHeight-el.scrollTop-el.clientHeight)<=250;
         };
+        // Capture the reader before ANY steer mutation. A later rebuild can reset
+        // live pin flags or grow the row beyond the near-bottom window; the pin
+        // decision must still come from the reader at handling start.
+        const _el0=document.getElementById('messages');
+        const _steerScrollSnapshot=typeof _captureMessageScrollSnapshot==='function'?_captureMessageScrollSnapshot():null;
+        const _wasPinned=!!_el0&&_canFollowMessageTail()&&(_steerScrollSnapshot?_steerScrollSnapshot.pinned===true:(_el0.scrollHeight-_el0.scrollTop-_el0.clientHeight)<=250);
         // A steer is a segment boundary too. Flush a token that is still waiting
         // for its deferred render before resetting segmentStart; otherwise the
         // reset cancels that render and the pre-steer paragraph disappears from
@@ -8323,16 +8329,12 @@ function _wireSSE(source){
         _steerProcessingCount++;
         if(typeof _startSteerProcessing==='function') _startSteerProcessing(_steerProcessingCount, _steerInlineKey||'');
         // Joe steer bug #3: keep a pinned reader glued to the live tail through the
-        // promo rebuild. _reappendSteerIndicator schedules renderMessages on the
-        // next rAF; a nested second rAF runs AFTER that rebuild. The promo rebuild
-        // transiently COLLAPSES scrollHeight (and the composer grows as the pending
-        // row is added, shrinking clientHeight), so the tail is a moving target and
-        // the running chase converges short and strands the reader. Fix: cancel the
-        // converged chase, re-pin (pin:true), glide to the real bottom, then let
-        // _scheduleBottomRecheck retry every 400ms until the reader is genuinely at
-        // the REAL bottom — it re-reads the recovered scrollHeight each retry and
-        // carries downward momentum, so the catch-up completes instead of freezing.
-        if(_nearBottomNow()){
+        // promo rebuild. The pre-delivery snapshot preserves the binary pin even if
+        // the rebuild resets live flags or the new row opens a large gap. A nested
+        // second rAF runs after the scheduled rebuild; use the existing tail-snap
+        // helper (or a deliberate Glide jump fallback), then recheck the recovered
+        // layout. Manual reader input after the snapshot is honored below.
+        if(_wasPinned){
           requestAnimationFrame(()=>requestAnimationFrame(()=>{
             try{
               const _el=document.getElementById('messages');
@@ -8343,12 +8345,28 @@ function _wireSSE(source){
                 const sourceOpen=!source||typeof source.readyState!=='number'||source.readyState===1;
                 return ownsPane&&sourceOpen&&_scrollContentOwnerIsCurrent(_scrollOwner);
               };
-              if(!_el||!_streaming||!_canFollowMessageTail()||!_scrollOwnerIsCurrent()) return;
-              if(_el.scrollHeight-_el.scrollTop-_el.clientHeight>250) return;
-              // Cancel any converged-but-short chase + re-pin + glide to the real
-              // bottom; _smoothFollowRAF becomes 0 so the recheck is allowed to glide.
-              if(typeof _moveMessages==='function'){
-                _moveMessages(_el.scrollHeight-_el.clientHeight,{asBottom:true,chase:true,pin:false,owner:_scrollOwner,ownerIsCurrent:_scrollOwnerIsCurrent});
+              if(!_el||!_streaming||!_scrollOwnerIsCurrent()) return;
+              if(!_steerScrollSnapshot&&!_canFollowMessageTail()) return;
+              if(!_steerScrollSnapshot&&_el.scrollHeight-_el.scrollTop-_el.clientHeight>250) return;
+              // A manual scroll after the snapshot is newer reader intent, not a
+              // reason to restore the old pinned position. Programmatic pin-flag
+              // resets do not change inputGeneration and remain correctable.
+              if(_steerScrollSnapshot&&typeof _messageScrollSnapshotInputChanged==='function'&&_messageScrollSnapshotInputChanged(_steerScrollSnapshot)) return;
+              const _readerIntent=(typeof _recentNonMessageScrollIntent==='function'&&_recentNonMessageScrollIntent())||
+                (typeof _recentMessageScrollIntent==='function'&&_recentMessageScrollIntent())||
+                (typeof _recentMessageTouchScrollIntent==='function'&&_recentMessageTouchScrollIntent())||
+                (typeof _recentMessageWheelIntent==='function'&&_recentMessageWheelIntent())||
+                (typeof _recentMessageKeyScrollIntent==='function'&&_recentMessageKeyScrollIntent());
+              if(_readerIntent) return;
+              // The pre-delivery snapshot says pinned; land on the real tail after
+              // the deferred layout instead of preserving a stale chase.
+              if(_steerScrollSnapshot&&typeof _snapToTailIfPinned==='function'){
+                _snapToTailIfPinned(_steerScrollSnapshot);
+              }else if(typeof _moveMessages==='function'){
+                const _moveOptions=_steerScrollSnapshot?
+                  {asBottom:true,instant:true,pin:true,owner:_scrollOwner,ownerIsCurrent:_scrollOwnerIsCurrent}:
+                  {asBottom:true,chase:true,pin:false,owner:_scrollOwner,ownerIsCurrent:_scrollOwnerIsCurrent};
+                _moveMessages(_el.scrollHeight-_el.clientHeight,_moveOptions);
               }
               if(typeof _scheduleBottomRecheck==='function') _scheduleBottomRecheck(_el,_scrollOwner,_scrollOwnerIsCurrent);
             }catch(_){}
