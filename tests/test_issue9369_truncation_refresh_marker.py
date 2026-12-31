@@ -19,6 +19,7 @@ the real refresh — not an internal helper in isolation.
 from __future__ import annotations
 
 import contextlib
+import sqlite3
 
 import api.models as models
 import api.routes as routes
@@ -1309,3 +1310,316 @@ def test_shared_identity_reader_keeps_fallback_and_error_semantics(monkeypatch):
 
     monkeypatch.setattr(models, "get_cli_session_messages", _failing_reader)
     assert session_ops._state_db_rows_for_session("sid") is None
+
+
+# ---------------------------------------------------------------------------
+# Gate certification (2026-12-31): the boundary recording and the WebUI-owned
+# row claim must hold through the PRODUCTION state.db reader, not only through
+# a substituted reader.  These fixtures build a real sqlite state.db and drive
+# the real get_cli_session_messages projection.
+# ---------------------------------------------------------------------------
+
+
+def _create_real_state_db(tmp_path, monkeypatch, sid, rows):
+    """Create a real state.db and point the production reader at it."""
+    db_path = tmp_path / "state.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS sessions (
+            id TEXT PRIMARY KEY, source TEXT, title TEXT, model TEXT, cwd TEXT,
+            started_at REAL, ended_at REAL, end_reason TEXT,
+            parent_session_id TEXT, message_count INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT, role TEXT, content TEXT, timestamp REAL,
+            tool_call_id TEXT, tool_calls TEXT, tool_name TEXT
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO sessions (id, source, title, model, cwd, started_at, message_count)"
+        " VALUES (?,?,?,?,?,?,?)",
+        (sid, "tui", "claimed", "test-model", str(tmp_path), 1.0, len(rows)),
+    )
+    for row in rows:
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?,?,?,?)",
+            (sid, row["role"], row["content"], row["timestamp"]),
+        )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(models, "_get_profile_home", lambda profile: tmp_path)
+    monkeypatch.setattr(models, "_active_state_db_path", lambda: db_path)
+    monkeypatch.setattr(routes, "_get_active_profile_name", lambda: "default")
+    return db_path
+
+
+def _append_real_state_db_rows(db_path, sid, rows):
+    conn = sqlite3.connect(str(db_path))
+    for row in rows:
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?,?,?,?)",
+            (sid, row["role"], row["content"], row["timestamp"]),
+        )
+    conn.commit()
+    conn.close()
+
+
+def _claim_through_production_reader(tmp_path, monkeypatch, sid):
+    """Seed a claimed sidecar whose rows came from the real reader."""
+    from api.session_ops import _read_cli_session_messages_with_row_identity
+
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    session.messages = _read_cli_session_messages_with_row_identity(
+        sid, profile="default",
+    )
+    return session
+
+
+def _append_webui_turn(sid, content, timestamp):
+    session = models.get_session(sid)
+    session.messages = list(session.messages) + [
+        {"role": "user", "content": content, "timestamp": timestamp},
+    ]
+    session.save()
+    _reload_from_disk()
+
+
+def test_production_reader_records_frontier_and_admits_new_rows(
+    tmp_path, monkeypatch,
+):
+    """Gate: the frontier must be recorded from the real state.db reader."""
+    sid = "prod-frontier-9369"
+    db_path = _create_real_state_db(tmp_path, monkeypatch, sid, [
+        {"role": "user", "content": "first", "timestamp": 1.0},
+        {"role": "assistant", "content": "reply first", "timestamp": 2.0},
+        {"role": "user", "content": "second", "timestamp": 3.0},
+        {"role": "assistant", "content": "reply second", "timestamp": 4.0},
+    ])
+    session = _claim_through_production_reader(tmp_path, monkeypatch, sid)
+    assert [m.get("_state_db_row_id") for m in session.messages] == [1, 2, 3, 4]
+
+    _truncate(session, 2)
+    assert session.truncation_state_db_row_frontier == 4
+    assert session.truncation_state_db_row_count == 4
+    assert _contents(session.messages) == ["first", "reply first"]
+    session.save()
+    _reload_from_disk()
+
+    _append_real_state_db_rows(db_path, sid, [
+        {"role": "user", "content": "third", "timestamp": 5.0},
+        {"role": "assistant", "content": "reply third", "timestamp": 6.0},
+    ])
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(result.messages) == [
+        "first", "reply first", "third", "reply third",
+    ], _contents(result.messages)
+
+
+def test_production_reader_webui_turn_after_truncate_not_duplicated(
+    tmp_path, monkeypatch,
+):
+    """Gate: a WebUI-owned turn the origin also holds must not duplicate.
+
+    The sidecar row WebUI wrote carries no durable row id; the origin row the
+    agent stores for the same turn does.  A refresh must recognize them as the
+    same logical turn instead of appending a second copy.
+    """
+    sid = "prod-webui-turn-9369"
+    db_path = _create_real_state_db(tmp_path, monkeypatch, sid, [
+        {"role": "user", "content": "first", "timestamp": 1.0},
+        {"role": "assistant", "content": "reply first", "timestamp": 2.0},
+        {"role": "user", "content": "second", "timestamp": 3.0},
+        {"role": "assistant", "content": "reply second", "timestamp": 4.0},
+    ])
+    session = _claim_through_production_reader(tmp_path, monkeypatch, sid)
+    _truncate(session, 2)
+    session.save()
+    _reload_from_disk()
+
+    _append_webui_turn(sid, "hello", 5.0)
+    _append_real_state_db_rows(db_path, sid, [
+        {"role": "user", "content": f"[Workspace::v1: {tmp_path}]\nhello", "timestamp": 5.0},
+    ])
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(result.messages) == [
+        "first", "reply first", "hello",
+    ], _contents(result.messages)
+
+
+def test_production_reader_webui_turn_timestamp_drift_not_duplicated(
+    tmp_path, monkeypatch,
+):
+    """Gate: copy/agent clocks differ; the same turn still must not duplicate."""
+    sid = "prod-webui-turn-ts-9369"
+    db_path = _create_real_state_db(tmp_path, monkeypatch, sid, [
+        {"role": "user", "content": "first", "timestamp": 1.0},
+        {"role": "assistant", "content": "reply first", "timestamp": 2.0},
+        {"role": "user", "content": "second", "timestamp": 3.0},
+        {"role": "assistant", "content": "reply second", "timestamp": 4.0},
+    ])
+    session = _claim_through_production_reader(tmp_path, monkeypatch, sid)
+    _truncate(session, 2)
+    session.save()
+    _reload_from_disk()
+
+    _append_webui_turn(sid, "hello", 5.9)
+    _append_real_state_db_rows(db_path, sid, [
+        {"role": "user", "content": "hello", "timestamp": 5.0},
+    ])
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(result.messages) == [
+        "first", "reply first", "hello",
+    ], _contents(result.messages)
+
+
+def test_production_reader_repeated_truncation_advances_frontier(
+    tmp_path, monkeypatch,
+):
+    """Gate: a second cut after a refresh must not resurrect removed rows."""
+    sid = "prod-repeated-cut-9369"
+    db_path = _create_real_state_db(tmp_path, monkeypatch, sid, [
+        {"role": "user", "content": "first", "timestamp": 1.0},
+        {"role": "assistant", "content": "reply first", "timestamp": 2.0},
+        {"role": "user", "content": "second", "timestamp": 3.0},
+        {"role": "assistant", "content": "reply second", "timestamp": 4.0},
+    ])
+    session = _claim_through_production_reader(tmp_path, monkeypatch, sid)
+    _truncate(session, 2)
+    session.save()
+    _reload_from_disk()
+
+    _append_real_state_db_rows(db_path, sid, [
+        {"role": "user", "content": "third", "timestamp": 5.0},
+        {"role": "assistant", "content": "reply third", "timestamp": 6.0},
+    ])
+    first = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(first.messages) == [
+        "first", "reply first", "third", "reply third",
+    ], _contents(first.messages)
+    first.save()
+    _reload_from_disk()
+
+    second_cut = models.get_session(sid)
+    _truncate(second_cut, 2)
+    assert second_cut.truncation_state_db_row_frontier == 6
+    second_cut.save()
+    _reload_from_disk()
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(result.messages) == ["first", "reply first"], _contents(result.messages)
+
+
+def test_production_reader_legacy_count_marker_blocks_resurrection(
+    tmp_path, monkeypatch,
+):
+    """Gate: a legacy count-only sidecar still blocks resurrection."""
+    sid = "prod-legacy-count-9369"
+    db_path = _create_real_state_db(tmp_path, monkeypatch, sid, [
+        {"role": "user", "content": "first", "timestamp": 1.0},
+        {"role": "assistant", "content": "reply first", "timestamp": 2.0},
+        {"role": "user", "content": "second", "timestamp": 3.0},
+        {"role": "assistant", "content": "reply second", "timestamp": 4.0},
+    ])
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    from api.session_ops import _read_cli_session_messages_with_row_identity
+
+    session.messages = _read_cli_session_messages_with_row_identity(
+        sid, profile="default",
+    )[:2]
+    session.truncation_state_db_row_count = 4
+    assert getattr(session, "truncation_state_db_row_frontier", None) is None
+    session.save()
+    _reload_from_disk()
+
+    _append_real_state_db_rows(db_path, sid, [
+        {"role": "user", "content": "third", "timestamp": 5.0},
+        {"role": "assistant", "content": "reply third", "timestamp": 6.0},
+    ])
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(result.messages) == [
+        "first", "reply first", "third", "reply third",
+    ], _contents(result.messages)
+
+
+def test_production_reader_enriches_held_rows_with_origin_tool_metadata(
+    tmp_path, monkeypatch,
+):
+    """Gate: a held copy row whose origin later gains tool metadata is enriched.
+
+    The marked refresh path never reached the unmarked
+    ``_is_cli_tool_metadata_enrichment`` branch, so a refreshed tool card could
+    stay empty.  The held row keeps its position and identity; only the missing
+    tool metadata is backfilled from the origin row with the same durable id.
+    """
+    sid = "prod-enrich-9369"
+    db_path = _create_real_state_db(tmp_path, monkeypatch, sid, [
+        {"role": "user", "content": "first", "timestamp": 1.0},
+        {"role": "assistant", "content": "reply first", "timestamp": 2.0},
+        {"role": "user", "content": "second", "timestamp": 3.0},
+        {"role": "assistant", "content": "reply second", "timestamp": 4.0},
+    ])
+    session = _claim_through_production_reader(tmp_path, monkeypatch, sid)
+    _truncate(session, 2)
+    session.save()
+    _reload_from_disk()
+
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "UPDATE messages SET tool_calls = ? WHERE session_id = ? AND id = 2",
+        ('[{"id": "call_1", "function": {"name": "search"}}]', sid),
+    )
+    conn.commit()
+    conn.close()
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    contents = _contents(result.messages)
+    assert contents == ["first", "reply first"], contents
+    assistant_rows = [m for m in result.messages if m["role"] == "assistant"]
+    assert assistant_rows[0].get("tool_calls") == [
+        {"id": "call_1", "function": {"name": "search"}},
+    ]
+    assert assistant_rows[0].get("_state_db_row_id") == 2
+
+
+def test_production_reader_enrichment_does_not_touch_unrelated_rows(
+    tmp_path, monkeypatch,
+):
+    """Gate: metadata backfill must not overwrite copy-owned visible content."""
+    sid = "prod-enrich-mismatch-9369"
+    db_path = _create_real_state_db(tmp_path, monkeypatch, sid, [
+        {"role": "user", "content": "first", "timestamp": 1.0},
+        {"role": "assistant", "content": "reply first", "timestamp": 2.0},
+        {"role": "user", "content": "second", "timestamp": 3.0},
+        {"role": "assistant", "content": "reply second", "timestamp": 4.0},
+    ])
+    session = _claim_through_production_reader(tmp_path, monkeypatch, sid)
+    _truncate(session, 2)
+    session.save()
+    _reload_from_disk()
+
+    # Same durable row id but the copy's visible content is authoritative.
+    copy_session = models.get_session(sid)
+    copy_session.messages = list(copy_session.messages)
+    copy_session.messages[1] = {
+        **copy_session.messages[1], "content": "copy-owned wording",
+    }
+    copy_session.save()
+    _reload_from_disk()
+
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "UPDATE messages SET tool_calls = ? WHERE session_id = ? AND id = 2",
+        ('[{"id": "call_1", "function": {"name": "search"}}]', sid),
+    )
+    conn.commit()
+    conn.close()
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assistant_rows = [m for m in result.messages if m["role"] == "assistant"]
+    assert assistant_rows[0].get("content") == "copy-owned wording"
+    assert assistant_rows[0].get("tool_calls") is None

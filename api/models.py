@@ -15377,6 +15377,80 @@ def _session_message_visible_key(
     ), msg)
 
 
+def _origin_row_content_identity(message, *, include_tool_calls: bool = True):
+    """Exact visible-content identity for matching a copy row to an origin row.
+
+    #9369: a WebUI-owned row the copy wrote before the origin projection
+    reached it carries no durable state.db row id.  Matching that row to its
+    origin row needs the same visible content with the WebUI workspace prefix
+    folded, and nothing weaker: bare text resemblance is never row identity.
+    The provider-side ``api_content`` sidecar is deliberately excluded — the
+    copy of a turn WebUI wrote itself has none while the origin row may carry
+    one.  ``include_tool_calls=False`` drops the tool-call payload so a held
+    copy row can be matched to the origin row whose tool metadata backfills it.
+    Returns ``None`` for non-dict rows.
+    """
+    if not isinstance(message, dict):
+        return None
+    role = str(message.get("role") or "")
+    content = _normalized_session_message_content(message)
+    if role == "user" and isinstance(content, str):
+        from api.streaming import _strip_workspace_prefix
+
+        content = " ".join(
+            _strip_workspace_prefix(content, include_legacy=True).split()
+        )
+    tool_call_id = str(message.get("tool_call_id") or "")
+    tool_name = str(message.get("tool_name") or message.get("name") or "")
+    if not include_tool_calls:
+        return (role, content, tool_call_id, tool_name)
+    _tc = message.get("tool_calls")
+    _tc_key = json.dumps(_tc, sort_keys=True, default=str) if _tc else ""
+    return (role, content, tool_call_id, tool_name, _tc_key)
+
+
+def _match_copy_rows_to_origin_rows(current_messages, origin_messages):
+    """Map copy rows onto origin rows in order, one-to-one.
+
+    #9369: a claimed copy and its origin transcript are two projections of the
+    same logical conversation.  A copy row that carries a durable row id maps
+    by that id.  A WebUI-owned row the copy wrote itself carries no row id
+    until an origin projection reaches it, so it maps to the origin row with
+    the same exact visible-content identity (workspace prefix folded).
+    Matching is ordered and one-to-one, so a removed origin row cannot absorb
+    a later row that merely resembles the copy's surviving rows, and a
+    genuine new row with identical text still gets its own origin position.
+
+    Returns ordered ``(origin_index, origin_row_id)`` pairs; the row id is
+    ``None`` when the matched origin row carries no durable identity.
+    """
+    current_messages = list(current_messages or [])
+    origin_messages = list(origin_messages or [])
+    matched = []
+    pointer = 0
+    for copy_message in current_messages:
+        if not isinstance(copy_message, dict):
+            continue
+        copy_row_id = _state_db_row_identity(copy_message)
+        copy_identity = (
+            None if copy_row_id is not None
+            else _origin_row_content_identity(copy_message)
+        )
+        if copy_row_id is None and copy_identity is None:
+            continue
+        for index in range(pointer, len(origin_messages)):
+            origin_message = origin_messages[index]
+            if copy_row_id is not None:
+                if _state_db_row_identity(origin_message) != copy_row_id:
+                    continue
+            elif _origin_row_content_identity(origin_message) != copy_identity:
+                continue
+            matched.append((index, _state_db_row_identity(origin_message)))
+            pointer = index + 1
+            break
+    return matched
+
+
 def _build_visible_duplicate_lookup(visible_keys: set[tuple]) -> dict:
     by_role = {}
     for key in visible_keys:

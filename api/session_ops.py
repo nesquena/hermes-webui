@@ -19,7 +19,12 @@ from bisect import bisect_left
 from typing import Any
 
 from api.config import LOCK, _get_session_agent_lock
-from api.models import get_session, SESSIONS, _session_message_merge_key, _state_db_row_identity
+from api.models import (
+    get_session,
+    SESSIONS,
+    _match_copy_rows_to_origin_rows,
+    _state_db_row_identity,
+)
 from api.agent_sessions import normalize_agent_session_source
 from api.process_event_utils import is_hidden_transcript_row
 
@@ -818,10 +823,10 @@ def _truncation_state_db_row_frontier(messages, origin_messages=None):
 
     When the origin transcript is available, match the copy's rows against it
     in order.  Durable row id is authoritative when present; otherwise the
-    existing message merge key identifies the corresponding origin row.  This
-    handles both historically partial default-reader identities and a trailing
-    WebUI-owned row with no origin identity: the frontier is the last MATCHED
-    origin row, not simply the copy's last row or maximum stamped id.
+    exact visible-content identity identifies the corresponding origin row.
+    This handles both historically partial default-reader identities and a
+    trailing WebUI-owned row with no origin identity: the frontier is the last
+    MATCHED origin row, not simply the copy's last row or maximum stamped id.
 
     Returns ``None`` when no origin row can be matched and the copy's last row
     also has no proven identity, in which case the caller keeps the legacy
@@ -830,28 +835,10 @@ def _truncation_state_db_row_frontier(messages, origin_messages=None):
     if not messages:
         return None
     if origin_messages:
-        origin_rows = list(origin_messages)
         last_row_id = None
-        pointer = 0
-        for copy_message in messages:
-            copy_row_id = _state_db_row_identity(copy_message)
-            matched_index = None
-            for index in range(pointer, len(origin_rows)):
-                origin_message = origin_rows[index]
-                if copy_row_id is not None:
-                    if _state_db_row_identity(origin_message) == copy_row_id:
-                        matched_index = index
-                        break
-                elif _session_message_merge_key(copy_message) == _session_message_merge_key(origin_message):
-                    matched_index = index
-                    break
-            if matched_index is None:
-                # A WebUI-owned row, or an origin row removed by compression,
-                # does not move the boundary.  Keep scanning from the same
-                # origin position so later copy rows can still match.
-                continue
-            pointer = matched_index + 1
-            origin_row_id = _state_db_row_identity(origin_rows[matched_index])
+        for _index, origin_row_id in _match_copy_rows_to_origin_rows(
+            messages, origin_messages
+        ):
             if origin_row_id is not None:
                 try:
                     last_row_id = int(origin_row_id)

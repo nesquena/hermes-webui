@@ -483,8 +483,16 @@ WebUI-owned cuts must not stamp CLI refresh authority onto their sidecars.
 `truncation_state_db_row_frontier` is the durable authority for that boundary: it
 names the last origin row the pre-cut copy had consumed, derived by matching copy
 rows to the identity-bearing origin in order. A trailing WebUI-owned row does not
-move the boundary, and historically partial row-id projections are matched by the
-existing message identity key rather than by the maximum stamped id.
+move the boundary, and historically partial row-id projections are matched by
+exact visible-content identity (workspace prefix folded) rather than by the
+maximum stamped id.
+
+A WebUI-owned turn the copy wrote itself carries no durable row id until an
+origin projection reaches it. The same ordered content-identity match claims
+that origin row as already held, so a refresh neither appends a second copy nor
+loses the turn; the copy's own row stays in place. Held rows whose origin row
+gained tool metadata (#1772) are enriched in place by durable id and visible
+content, and only for fields the copy lacks.
 
 A legacy `truncation_state_db_row_count` is translated into a frontier once and
 the translated value is persisted. Chat-start refresh, explicit CLI import

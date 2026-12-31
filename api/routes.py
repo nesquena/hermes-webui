@@ -7197,11 +7197,11 @@ def _state_db_row_frontier_from_count(origin_messages, count):
 def _admitted_origin_row_count(current_messages, origin_messages):
     """Return how many origin rows the copy has already admitted.
 
-    #9369: the position fallback for origin rows that carry no durable row id.
-    The count is the number of origin rows the copy already holds, judged by
-    row identity where it is available and by position otherwise — it names
-    the boundary the origin transcript had reached, so an origin row beyond
-    it is genuinely new.
+    #9369: the count is the number of origin rows the copy already holds,
+    judged by row identity where it is available and by exact visible-content
+    identity for WebUI-owned rows that carry no durable id yet.  It names the
+    boundary the origin transcript had reached, so an origin row beyond it is
+    genuinely new.
 
     Returns ``None`` when the boundary cannot be established, in which case
     the caller admits no identity-less origin row at all (admitting one could
@@ -7212,28 +7212,20 @@ def _admitted_origin_row_count(current_messages, origin_messages):
     if not origin_messages:
         return None
 
-    copy_row_ids = {
-        str(row_id)
-        for message in current_messages
-        if (row_id := _state_db_row_identity(message)) is not None
-    }
-    if copy_row_ids:
-        # The LAST origin row the copy covers is the boundary the origin
-        # transcript had reached — the rows the copy skipped between its own
-        # rows are the ones the user removed.
-        boundary = 0
-        for index, origin_message in enumerate(origin_messages):
-            row_id = _state_db_row_identity(origin_message)
-            if row_id is not None and str(row_id) in copy_row_ids:
-                boundary = index + 1
-        if boundary:
-            return boundary
+    # The LAST origin row the copy covers is the boundary the origin transcript
+    # had reached — the rows the copy skipped between its own rows are the ones
+    # the user removed.
+    boundary = 0
+    for index, _row_id in _match_copy_rows_to_origin_rows(
+        current_messages, origin_messages
+    ):
+        boundary = max(boundary, index + 1)
+    if boundary:
+        return boundary
 
-    # No row identity on either side: match the copy against the origin by
-    # content identity and take the LAST origin row the copy covers.  That is
-    # the boundary the origin transcript had reached — the rows between the
-    # copy's rows are the ones the user removed, and the copy's own turns do
-    # not move the boundary backwards.
+    # No row identity and no exact content match on either side: match the
+    # copy against the origin by content identity and take the LAST origin row
+    # the copy covers.  The copy's own turns do not move the boundary backwards.
     copy_keys = {
         _session_message_merge_key(message)
         for message in current_messages
@@ -7299,6 +7291,24 @@ def _merge_new_origin_rows_by_row_frontier(
         if (row_id := _state_db_row_identity(message)) is not None
     }
 
+    # A WebUI-owned turn the copy wrote itself carries no durable origin row id
+    # until an origin projection reaches it.  Once the origin holds that row, a
+    # refresh must recognize it as already held instead of appending a second
+    # copy: the copy row and the origin row are the same logical turn.  Claim
+    # them by the ordered content-identity match, so only rows that really
+    # correspond to a held copy row are skipped.
+    if frontier is not None:
+        for _index, claimed_row_id in _match_copy_rows_to_origin_rows(
+            current_messages, origin_messages
+        ):
+            if claimed_row_id is None:
+                continue
+            try:
+                if int(claimed_row_id) > int(frontier):
+                    admitted_row_ids.add(str(claimed_row_id))
+            except (TypeError, ValueError):
+                continue
+
     # The copy keeps every row it holds: a WebUI-owned turn carries no origin
     # row id, so the refresh must not claim it, replace it or reorder it away,
     # and an origin row the copy already holds (below the frontier, or
@@ -7323,7 +7333,59 @@ def _merge_new_origin_rows_by_row_frontier(
         kept.append(message)
         admitted_row_ids.add(str(row_id))
 
+    if frontier is not None:
+        kept = _enrich_held_copy_rows_with_origin_tool_metadata(
+            kept, origin_messages
+        )
     return kept
+
+
+_ORIGIN_TOOL_METADATA_KEYS = ("tool_calls", "tool_call_id", "tool_name", "name")
+
+
+def _enrich_held_copy_rows_with_origin_tool_metadata(kept, origin_messages):
+    """Backfill tool metadata onto held copy rows from the matching origin row.
+
+    #9369: a claimed copy keeps its own rows across truncation, and those rows
+    may predate the origin's tool metadata (#1772).  The marked refresh path
+    never reached the unmarked ``_is_cli_tool_metadata_enrichment`` branch, so
+    a refreshed tool card could stay empty.  Only a row whose durable id AND
+    visible content match the origin row is enriched, and only fields the copy
+    lacks: the copy stays the display authority and no tool call is dropped.
+    Rows are copied before mutation so a share snapshot cannot touch the live
+    sidecar's dicts.
+    """
+    origin_by_row_id = {}
+    for message in origin_messages or []:
+        row_id = _state_db_row_identity(message)
+        if row_id is not None:
+            origin_by_row_id.setdefault(str(row_id), message)
+    if not origin_by_row_id:
+        return kept
+    enriched = list(kept)
+    for index, message in enumerate(kept):
+        row_id = _state_db_row_identity(message)
+        if row_id is None:
+            continue
+        origin = origin_by_row_id.get(str(row_id))
+        if origin is None:
+            continue
+        if (
+            _origin_row_content_identity(message, include_tool_calls=False)
+            != _origin_row_content_identity(origin, include_tool_calls=False)
+        ):
+            continue
+        missing = {
+            key: copy.deepcopy(origin.get(key))
+            for key in _ORIGIN_TOOL_METADATA_KEYS
+            if not message.get(key) and origin.get(key)
+        }
+        if not missing:
+            continue
+        replacement = dict(message)
+        replacement.update(missing)
+        enriched[index] = replacement
+    return enriched
 
 
 def _refresh_marked_cli_origin_rows(session, origin_messages):
@@ -14804,6 +14866,8 @@ from api.models import (
     _merge_session_display_metadata,
     _session_message_merge_key,
     _session_messages_have_prefix,
+    _match_copy_rows_to_origin_rows,
+    _origin_row_content_identity,
     _state_db_row_identity,
     _session_message_visible_key,
     _message_timestamp_as_float,
