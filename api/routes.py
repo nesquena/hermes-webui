@@ -11558,13 +11558,12 @@ def _session_create_model_state(data: dict) -> tuple[str | None, str | None]:
         resolved_model, resolved_provider = _session_model_state_from_request(
             model, None, prefer_cached_catalog=True
         )
-        # The ``@provider:`` prefix inside the model id is the user's configured
-        # qualifier, not the unverified pin. A cache-only minimal catalog that
-        # lacks that provider group must not strip it (Greptile P1: Copilot).
-        requested_text = str(model or "").strip()
-        resolved_text = str(resolved_model or "").strip()
-        if requested_text.startswith("@") and ":" in requested_text and not resolved_text.startswith("@"):
-            return requested_text, None
+        if resolved_provider is None:
+            # Non-owned resolution lost the route (for example a cache-only
+            # minimal catalog lacking the model's `@provider:` group). Keep the
+            # model id verbatim — its `@provider:` qualifier is user-configured,
+            # not the unverified pin — with the pin still dropped.
+            return (str(model).strip() if model is not None else model), None
         return resolved_model, resolved_provider
     return _session_model_state_from_request(model, provider)
 

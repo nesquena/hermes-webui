@@ -579,3 +579,22 @@ def test_session_create_non_owned_qualifier_keeps_resolver_route_when_catalog_ha
     assert routes._session_create_model_state(
         {"profile": "work", "model": "@copilot:gpt-5.4", "model_provider": "openai"}
     ) == ("@copilot:gpt-5.4", "copilot")
+
+
+def test_session_create_non_owned_moa_keeps_catalog_free_normalization(monkeypatch):
+    """Greptile P1 on df78fdc21: a `@moa:` route needs no catalog and stays `moa`.
+
+    `_moa_fast_path_model_state` normalizes `@moa:...` to (bare, 'moa') without
+    any catalog. Non-owned fencing must keep that valid result, not restore the
+    wrapped string with a dropped provider.
+    """
+    def _no_catalog(*args, **kwargs):
+        raise AssertionError("MoA fast path must not read a catalog")
+
+    monkeypatch.setattr(models, "_configured_default_ownership_for_profile", lambda *args: "unknown")
+    monkeypatch.setattr(routes, "get_active_profile_name", lambda: "work")
+    monkeypatch.setattr(routes, "get_available_models", _no_catalog)
+
+    assert routes._session_create_model_state(
+        {"profile": "work", "model": "@moa:moa-configured", "model_provider": "moa"}
+    ) == ("moa-configured", "moa")
