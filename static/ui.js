@@ -1626,6 +1626,17 @@ function _restoreMessageViewportAnchor(anchor, rawIdxDelta){
       return false;
     }
   }
+  // Top-slam guard: refuse a realign that would drive the viewport to the TOP of
+  // the transcript while the reader sits meaningfully scrolled in. A legitimate
+  // above-viewport compensation moves the reader DOWN with growing content; a slam
+  // to ~0 from mid-transcript means the anchor row no longer is the reader's
+  // viewport-top reference — the live activity-scene rebuild remounted it, or the
+  // key/sessionIdx tier resolved to a different message (#5637-class stale anchor,
+  // desktop leg). Writing it clamps scrollTop to 0: the "jumps all the way to the
+  // top" yank. Refuse so the caller's fallback holds the live position.
+  if(container.scrollTop>2&&container.scrollTop+_realignDelta<=2){
+    return false;
+  }
   _programmaticScroll=true;_programmaticScrollSetAt=performance.now();
   // Mobile-only jump fix: the resting overflow-anchor on .messages is `auto` on
   // touch devices (CSS media query keeps it `none` only for hover+fine-pointer
@@ -22022,11 +22033,13 @@ function _restoreMessageScrollSnapshotSameFrame(snapshot){
     // to the topPad-delta idiom, then to raw. Pinned/near-bottom readers took the
     // bottom-relative target above and never reach here as unpinned.
     let _fbTarget=Math.max(0,Math.min(target,maxTop));
+    let _fbFromAnchorRealign=false;
     if(!_fbTouchHold && snapshot.pinned!==true){
       const _realign=_desktopAnchorRealignDelta(el, snapshot.anchor);
       if(_realign!==null){
         // Anchor row measurable: realign from the LIVE scrollTop (app idiom).
         _fbTarget=Math.max(0,Math.min(el.scrollTop+_realign, maxTop));
+        _fbFromAnchorRealign=true;
       }else{
         // Anchor row genuinely gone. Mirror the topPad-delta idiom the anchor already
         // carries (topPadBefore): shift by the growth of the virtual top spacer since
@@ -22047,8 +22060,16 @@ function _restoreMessageScrollSnapshotSameFrame(snapshot){
         // else: no measurable anchor and no topPad geometry -> keep raw target.
       }
     }
-    _programmaticScroll=true;_programmaticScrollSetAt=performance.now();
-    el.scrollTop=_fbTarget;
+    // Top-slam guard (mirrors _restoreMessageViewportAnchor): the anchor realign
+    // can carry a stale delta when the anchor row misresolved after a live rebuild;
+    // never drive an unpinned, mid-transcript reader to the top of the transcript
+    // on it — hold the live scrollTop instead.
+    const _topSlamHold=_fbFromAnchorRealign&&snapshot.pinned!==true&&snapshot.userUnpinned===true
+      &&el.scrollTop>2&&_fbTarget<=2;
+    if(!_topSlamHold){
+      _programmaticScroll=true;_programmaticScrollSetAt=performance.now();
+      el.scrollTop=_fbTarget;
+    }
   }
   _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
   if(snapshot.pinned===true){
