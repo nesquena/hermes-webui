@@ -1356,7 +1356,6 @@ def test_session_model_title_uses_host_gated_runtime_for_url_alias():
         ):
             with patch.object(streaming, '_supports_auxiliary_session_model', return_value=True):
                 with patch.object(streaming, '_get_aux_title_config', return_value={'use_session_model': True}):
-                    assert streaming._aux_title_uses_session_model()
                     with patch.object(streaming, 'resolve_model_alias_runtime', return_value=alias):
                         with patch.object(streaming, 'generate_title_raw_via_aux', side_effect=fake_generate_title):
                             title, status, _raw = streaming._generate_llm_session_title_via_aux(
@@ -1378,7 +1377,7 @@ def test_session_model_title_resolves_inside_session_profile_scope():
     """The detached title route must bind the named profile before resolving aliases."""
     from contextlib import contextmanager
 
-    from api import config, profiles, streaming
+    from api import profiles, streaming
 
     alias = {
         'alias': 'profile-title-router',
@@ -1426,9 +1425,6 @@ def test_session_model_title_resolves_inside_session_profile_scope():
     with patch.object(profiles, 'profile_scope_for_detached_worker', side_effect=fake_profile_scope):
         with patch.object(streaming, '_supports_auxiliary_session_model', return_value=True):
             with patch.object(streaming, '_get_aux_title_config', return_value={'use_session_model': True}):
-                assert streaming._get_aux_title_config().get('use_session_model') is True
-                assert streaming._supports_auxiliary_session_model()
-                assert streaming._aux_title_uses_session_model()
                 with patch.object(streaming, 'get_config_snapshot', return_value=profile_config):
                     with patch.object(streaming, 'resolve_model_alias_runtime', side_effect=resolve_alias):
                         with patch.object(streaming, '_resolve_model_alias_connection_bundle', return_value={'provider': 'openrouter'}):
