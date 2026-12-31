@@ -234,14 +234,16 @@ Regression coverage: `tests/test_session_updated_atomic_swap.py`,
 
 ### Identity: durable dual key + session-scoped pending matching
 
-Every steer carries a `steer_id` — a **simple per-session integer starting at
-1** (`window._steerSeqBySid[sid]`), generated at `_showSteerIndicator`. The
-backend records it on acceptance (`session.steer_ids`, capped at 50) and the
-settlement merge stamps it once onto the persisted steer row. Where an ID is
-available, durable deletion and ID-aware settlement matching use the **dual
-primary key `sessionId:steerId`**.
+Every steer carries a `steer_id`. Fresh sends use a UUID attempt ID (with a
+random fallback) so independent tabs cannot allocate the same ID from the same
+persisted counter. Legacy numeric IDs remain supported for old acceptance and
+restore events and for existing transcripts; `window._steerSeqBySid` is retained
+for those legacy paths. The backend records the ID on acceptance
+(`session.steer_ids`, capped at 50) and the settlement merge stamps it once onto
+the persisted steer row. Where an ID is available, durable deletion and ID-aware
+settlement matching use the **dual primary key `sessionId:steerId`**.
 
-Every **fresh send** creates a new pending entry and per-session `steer_id`,
+Every **fresh send** creates a new pending entry and unique attempt `steer_id`,
 even when its normalized prompt text matches an earlier send. Acceptance and
 drain notifications for that same attempt are deduped by the composite key
 `sessionId:steerId`; they do not create another pending row. Acceptance and
@@ -266,9 +268,11 @@ agent cannot reuse an old ID for a later same-text attempt; durable
 `session.steer_ids` metadata is retained separately.
 
 The session half matters because a bare `steer_id` can be reused in another chat.
-Each session indexes its own steers from 1, while identical text can occur in the
-same or different chats; composite identity keeps deletion, promotion, and pending
-matching isolated by construction. Same-text regression coverage includes
+Fresh sends use UUID attempt IDs; legacy numeric IDs may still start at 1 within
+a session. Identical text can occur in the same or different chats; composite
+identity keeps deletion, promotion, and pending matching isolated by construction.
+Same-text and cross-tab regression coverage includes
+`test_fresh_steer_ids_are_unique_across_tabs`,
 `test_same_text_steer_events_keep_attempt_ids`,
 `test_pending_hiding_uses_row_attempt_id`,
 `test_settlement_does_not_promote_wrong_same_text_attempt`,

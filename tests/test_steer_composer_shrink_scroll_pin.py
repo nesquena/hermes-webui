@@ -82,6 +82,12 @@ def _reader_state(page):
 
 
 def _deliver_steer(page, steer_text):
+    steer_id = page.evaluate(
+        """() => {
+          const entry = window._steerPending.find(s => s.sessionId === 'probe' && !s.permanent);
+          return entry ? entry.id : '1';
+        }"""
+    )
     _emit(
         page,
         "steer_delivered",
@@ -90,7 +96,7 @@ def _deliver_steer(page, steer_text):
             "session_id": "probe",
             "stream_id": "stream-probe",
             "phase": "drain",
-            "steer_id": "1",
+            "steer_id": steer_id,
         },
     )
 

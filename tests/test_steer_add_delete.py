@@ -510,6 +510,56 @@ console.log(JSON.stringify({
     assert m["counter"]["sess"] == 6, m
 
 
+def test_fresh_steer_ids_are_unique_across_tabs():
+    production = "\n".join(
+        function_body(CMDS_JS, name)
+        for name in ("_seedSteerTombstonesFromSession", "_steerPendingList", "_showSteerIndicator")
+    )
+    script = r"""
+const vm = require('vm');
+const production = PRODUCTION;
+let uuidCounter = 0;
+const randomUUID = () => `uuid-${++uuidCounter}`;
+function makeTab() {
+  const context = {
+    console,
+    crypto: {randomUUID},
+    window: {_steerPending: []},
+    S: {
+      session: {
+        session_id: 'sess',
+        steer_ids: [{steer_id: 4}],
+        deleted_steers: []
+      },
+      activeStreamId: 'stream'
+    },
+    _steerDeletedTombstones: new Map(),
+    _stripSteerOobWrapper: text => String(text || ''),
+    _steerSegCount: () => 0,
+    _setupSteerResponseWatch: () => {},
+    _renderPendingSteerArea: () => {},
+    _currentSessionId: () => 'sess',
+    _currentStreamId: () => 'stream',
+    _purgeSteerTombstones: () => {}
+  };
+  vm.createContext(context);
+  vm.runInContext(production, context);
+  vm.runInContext('_seedSteerTombstonesFromSession();', context);
+  return context;
+}
+const tabA = makeTab();
+const tabB = makeTab();
+vm.runInContext("_showSteerIndicator('tab A', {freshSend:true});", tabA);
+vm.runInContext("_showSteerIndicator('tab B', {freshSend:true});", tabB);
+console.log(JSON.stringify({
+  a: vm.runInContext('window._steerPending[0].id', tabA),
+  b: vm.runInContext('window._steerPending[0].id', tabB)
+}));
+""".replace("PRODUCTION", json.dumps(production))
+    result = _run_node(script)
+    assert result["a"] != result["b"], result
+
+
 def test_seed_seeds_steer_counter_and_loadsession_seeds_tombstones():
     """The counter must seed from session.steer_ids (no restart at 1), and
     loadSession must call the seeder so deletes persist across reloads."""
@@ -1292,14 +1342,19 @@ def test_fresh_same_text_steers_have_distinct_attempt_ids():
 
 def test_failed_steer_removes_only_its_attempt():
     ops = """
-    _showSteerIndicator('inspect', {freshSend:true});
+    const first = _showSteerIndicator('inspect', {freshSend:true});
     const second = _showSteerIndicator('inspect', {freshSend:true});
     api = async () => ({accepted:false, fallback:'rejected'});
     await _trySteer('inspect', false, second.id);
-    _result = window._steerPending.map(s => s.id);
+    _result = {
+      pending: window._steerPending.map(s => s.id),
+      firstId: first.id,
+      secondId: second.id
+    };
     """
     result = _run_node(_trysteer_harness(ops))["result"]
-    assert result == ["1"], result
+    assert result["pending"] == [result["firstId"]], result
+    assert result["firstId"] != result["secondId"], result
 
 
 def test_delete_one_same_text_steer_preserves_other_id():

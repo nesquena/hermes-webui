@@ -2067,18 +2067,26 @@ function _showSteerIndicator(text,opts){
     }
     return existing;
   }
-  // P1 fix (#4980771701): Store the owning session and stream with each entry.
-  // Dual primary key sessionId:steerId — steerId is a simple per-session
-  // integer starting at 1, so no global uniqueness is needed.
-  let _steerSeq=Date.now();
-  if(typeof window!=='undefined'){
+  // Fresh sends need an attempt identity unique across tabs and machines.
+  // Legacy numeric IDs remain supported for old acceptance/restore events.
+  let _steerSeq=steerId||Date.now();
+  if(!steerId&&freshSend){
+    if(typeof crypto!=='undefined'&&typeof crypto.randomUUID==='function'){
+      _steerSeq=crypto.randomUUID();
+    }else{
+      _steerSeq=`${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    }
+  }else if(!steerId&&typeof window!=='undefined'){
     window._steerSeqBySid=window._steerSeqBySid||{};
     _steerSeq=(window._steerSeqBySid[sid]||0)+1;
     window._steerSeqBySid[sid]=_steerSeq;
   }
   if(steerId&&/^\d+$/.test(steerId)){
     _steerSeq=Number(steerId);
-    if(typeof window!=='undefined') window._steerSeqBySid[sid]=Math.max(window._steerSeqBySid[sid]||0,_steerSeq);
+    if(typeof window!=='undefined'){
+      window._steerSeqBySid=window._steerSeqBySid||{};
+      window._steerSeqBySid[sid]=Math.max(window._steerSeqBySid[sid]||0,_steerSeq);
+    }
   }
   const entry={
     id:String(_steerSeq),
