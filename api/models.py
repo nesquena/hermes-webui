@@ -15421,14 +15421,13 @@ def _visible_duplicate_protocol_projection(
 
     # The compaction handoff card is a synthetic artefact, so its own marker
     # identifies it regardless of how much of the tail the other copy kept.
-    # BOTH sides must carry the SAME card marker though: a card next to an
-    # unrelated newer row is two different rows, not one row in two shapes
-    # (#9368).
+    # BOTH sides must carry the SAME card marker though, AND one copy must be
+    # the other's prefix: two DIFFERENT cards share the marker alone and are
+    # two distinct rows (#9368).
     if (
         is_context_compression_marker({"role": "user", "content": longer})
         and is_context_compression_marker({"role": "user", "content": shorter})
-        and " ".join(shorter_folded.split()[:3])
-        == " ".join(longer_folded.split()[:3])
+        and longer_folded.startswith(shorter_folded)
     ):
         return True
 
@@ -15564,11 +15563,13 @@ def _has_visible_duplicate(
     visible_keys: set[tuple],
     *,
     allow_containment: bool = True,
+    allow_protocol_containment: bool = False,
 ) -> bool:
     return _matching_visible_duplicate(
         visible_key,
         visible_keys,
         allow_containment=allow_containment,
+        allow_protocol_containment=allow_protocol_containment,
     ) is not None
 
 
@@ -17175,6 +17176,7 @@ def _merge_session_messages_append_only_impl(
                 visible_key,
                 {expected_visible_key},
                 allow_containment=state_replay_idx > 0,
+                allow_protocol_containment=True,
             ):
                 replays_sidecar_prefix = True
                 replay_target = sidecar_visible_messages[state_replay_idx]

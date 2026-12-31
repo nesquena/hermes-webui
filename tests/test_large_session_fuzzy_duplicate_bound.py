@@ -371,3 +371,79 @@ def test_compaction_card_next_to_unrelated_row_is_not_a_projection():
     assert any(
         message.get("content") == incoming["content"] for message in merged
     ), [message.get("content") for message in merged]
+
+
+# ---------------------------------------------------------------------------
+# #9368 follow-up: regression coverage for the Gate-certified omission — a
+# later DISTINCT message occurrence must survive reconciliation.
+# ---------------------------------------------------------------------------
+
+
+def test_later_distinct_message_survives_after_workspace_prefixed_replay():
+    """A workspace-prefixed sidecar row plus its state replay must not absorb a
+    later bare-prompt row that happens to equal the stripped visible text.
+
+    The state row's visible key folds the workspace wrapper away while the
+    sidecar's key keeps it.  The alignment probe must still recognise the
+    reprojected pair (so the prefix is consumed exactly once) and must not
+    consume the genuinely later row with it.
+    """
+    import api.models as models
+
+    prefix = "[Workspace::v1: /fixture] "
+    sidecar = [{"role": "user", "content": prefix + "mach weiter", "timestamp": 100}]
+    state = [
+        {"role": "user", "content": prefix + "mach weiter", "timestamp": 100},
+        {"role": "user", "content": "mach weiter", "timestamp": 200},
+    ]
+
+    merged = models.merge_session_messages_append_only(sidecar, state)
+
+    assert [(m.get("content"), m.get("timestamp")) for m in merged] == [
+        (prefix + "mach weiter", 100),
+        ("mach weiter", 200),
+    ]
+
+
+def test_two_distinct_compaction_cards_are_not_one_projection():
+    """Two DIFFERENT compaction cards sharing the synthetic marker are two
+    rows: the marker alone does not prove one row stored twice."""
+    import api.models as models
+
+    sidecar = [
+        {"role": "user", "content": "[Session Arc Summary] compaction one alpha", "timestamp": 100},
+    ]
+    state = [
+        {"role": "user", "content": "[Session Arc Summary] compaction one beta", "timestamp": 100},
+        {"role": "user", "content": "fresh question", "timestamp": 200},
+    ]
+
+    merged = models.merge_session_messages_append_only(sidecar, state)
+
+    assert [m.get("content") for m in merged] == [
+        "[Session Arc Summary] compaction one alpha",
+        "[Session Arc Summary] compaction one beta",
+        "fresh question",
+    ]
+
+
+def test_aligned_protocol_projection_still_absorbs_the_prefixed_copy():
+    """The prefix-alignment path must keep absorbing a real protocol
+    projection, or the state copy of an already-visible row is merged twice."""
+    import api.models as models
+
+    prefix = "[Workspace::v1: /fixture] "
+    sidecar = [
+        {"role": "user", "content": "deploy now", "timestamp": 100},
+        {"role": "assistant", "content": "ok", "timestamp": 101},
+    ]
+    state = [
+        {"role": "user", "content": prefix + "deploy now", "timestamp": 100.5},
+        {"role": "assistant", "content": "ok", "timestamp": 101.5},
+    ]
+
+    merged = models.merge_session_messages_append_only(sidecar, state)
+
+    users = [m for m in merged if m.get("role") == "user"]
+    assert len(users) == 1, [m.get("content") for m in users]
+    assert merged[-1]["role"] == "assistant"
