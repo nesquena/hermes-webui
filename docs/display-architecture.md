@@ -116,8 +116,12 @@ authoritative for the page lifecycle. Regressions are in
 When a steer request captured an owner stream ID but the server rejects it with
 `not_running` because that run is finalizing or has ended, the restored text stays
 in the composer. `_trySteer` suppresses both the toast and recovery bar for this
-late-run case; other fallback codes retain their existing recovery UI. Regression:
-`tests/test_steer_terminal_settlement.py::test_finalizing_response_preserves_browser_live_stream_without_popup`.
+late-run case; other fallback codes retain their existing recovery UI. If a newer
+composer draft wins while the request is in flight, the newer textarea text is
+preserved and the rejected original remains as a leftover pending row in the
+composer pending area, editable and deletable without a toast or recovery bar.
+Regressions: `tests/test_steer_terminal_settlement.py::test_finalizing_response_preserves_browser_live_stream_without_popup`
+and `tests/test_steer_add_delete.py::test_late_rejection_keeps_original_pending_when_newer_draft_wins`.
 
 Durable `state.db` order, not wall-clock timestamp order, defines a steer's
 response boundary during reconciliation. If a sidecar response and steer row have

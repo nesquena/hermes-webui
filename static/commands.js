@@ -3065,9 +3065,27 @@ async function _trySteer(msg, explicitSteer, attemptId){
       if(inflight.delivered&&!inflight.leftover)_steerRetireOwnedDraft(ownerSid,inflight.owned);
     }
   }
-  // A definitive rejection must not leave the optimistic row pending. Keep
-  // uncertain entries and already-reconciled leftovers available for settlement.
-  if(!uncertain&&!inflight.delivered&&typeof _removeSteerIndicator==='function'){
+  // A definitive rejection normally removes the optimistic row. If a newer
+  // draft won during a silent late rejection, retain the original as leftover
+  // pending input instead: it remains editable/deletable and cannot be promoted
+  // by stale drain flags or disappear without a recovery path.
+  const retainLateSteer = !uncertain && silentLateSteer && !restored && !!_steerEntry;
+  if (retainLateSteer) {
+    _steerEntry.leftover = true;
+    _steerEntry.permanent = false;
+    _steerEntry.delivered = false;
+    if (typeof _showSteerIndicator === 'function') {
+      _showSteerIndicator(_steerIndicatorText(originalMsg, pendingFilesSnapshot), {
+        sessionId: ownerSid,
+        streamId: ownerStreamId,
+        steerId: _steerEntry.id,
+        leftover: true,
+      });
+    } else if (typeof _renderPendingSteerArea === 'function') {
+      _renderPendingSteerArea();
+    }
+  }
+  if(!uncertain&&!inflight.delivered&&!retainLateSteer&&typeof _removeSteerIndicator==='function'){
     _removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid, _steerEntry?_steerEntry.id:null);
   }
   const clearedDeadRun=deadRunFallback&&_steerClearCurrentOwnerDeadRun(ownerSid,ownerStreamId);
