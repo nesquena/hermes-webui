@@ -2286,9 +2286,11 @@ class Session:
             'steer_ids',
         ]
         guarded_messages, exact_replay_rows_removed = _deduplicate_exact_stable_messages(self.messages)
+        guarded_messages, steer_replay_rows_removed = _deduplicate_steer_replay_messages(guarded_messages)
+        exact_replay_rows_removed += steer_replay_rows_removed
         if exact_replay_rows_removed:
             logger.warning(
-                "Removed %d exact stable replay messages from persisted snapshot for session %s",
+                "Removed %d exact replay messages from persisted snapshot for session %s",
                 exact_replay_rows_removed,
                 self.session_id,
             )
@@ -16267,6 +16269,42 @@ def _message_order_key(message: dict):
     return _session_message_visible_key(message, normalize_workspace_prefix=True)
 
 
+def _steer_replay_key(message: dict):
+    """Identify only the same typed steer replay, not a new identical send.
+
+    A settlement replay can lose the durable row metadata while retaining the
+    steer ID and exact timestamp.  Requiring all three fields plus normalized
+    steer text avoids guessing when repeated rows are ambiguous.
+    """
+    if not _is_steer_message_for_order(message):
+        return None
+    steer_id = message.get("steer_id")
+    if isinstance(steer_id, bool) or not isinstance(steer_id, (str, int)):
+        return None
+    if not str(steer_id).strip():
+        return None
+    timestamp = _message_exact_timestamp(message)
+    if timestamp is None:
+        return None
+    return (str(steer_id), timestamp, _message_order_key(message))
+
+
+def _deduplicate_steer_replay_messages(messages: list):
+    """Remove exact steer replays while preserving ambiguous/different sends."""
+    seen = set()
+    deduplicated = []
+    removed = 0
+    for message in messages or []:
+        key = _steer_replay_key(message)
+        if key is not None and key in seen:
+            removed += 1
+            continue
+        deduplicated.append(message)
+        if key is not None:
+            seen.add(key)
+    return deduplicated, removed
+
+
 def _message_indices_for_durable_order(messages: list, target: dict) -> list[int]:
     """Return exact counterpart indices without using timestamp ordering."""
     is_steer = _is_steer_message_for_order(target)
@@ -16497,12 +16535,14 @@ def merge_session_messages_append_only(
 ) -> list:
     """Merge sidecar/context and state.db messages without deleting local rows.
 
-    Thin wrapper that scopes the structured-content identity memo to this one
-    call; see :func:`_merge_session_messages_append_only_impl` for the merge.
+    Exact identified steer replays are the sole exception: they are collapsed
+    after the merge. Thin wrapper that scopes the structured-content identity
+    memo to this one call; see :func:`_merge_session_messages_append_only_impl`
+    for the merge.
     """
     token = _STRUCTURED_IDENTITY_MEMO.set({})
     try:
-        return _merge_session_messages_append_only_impl(
+        merged_messages = _merge_session_messages_append_only_impl(
             sidecar_messages,
             state_messages,
             truncation_watermark=truncation_watermark,
@@ -16512,6 +16552,8 @@ def merge_session_messages_append_only(
             cancelled_journal_source_messages=cancelled_journal_source_messages,
             cancelled_journal_prefix_start_verified=cancelled_journal_prefix_start_verified,
         )
+        deduplicated_messages, _ = _deduplicate_steer_replay_messages(merged_messages)
+        return deduplicated_messages
     finally:
         _STRUCTURED_IDENTITY_MEMO.reset(token)
 

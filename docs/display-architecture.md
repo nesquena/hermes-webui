@@ -126,6 +126,13 @@ steer (or one shared-steer duplicate group) before its immediate next durable
 non-tool row. Ambiguous duplicates and tool-call/result blocks are left unchanged.
 Regression: `tests/test_steer_order_merge.py`.
 
+Exact settlement replay copies are removed only when a typed steer has the same
+non-null `steer_id`, exact timestamp, and normalized unwrapped text. The
+append-only display merge and `Session.save` apply this guard; rows without a
+shared steer ID, or with different IDs/text, remain unchanged. The existing
+deep-snapshot save guard runs first so concurrent alias appends retain their
+current behavior. Regression: `tests/test_steer_duplicate_rows.py`.
+
 ### Steer-created live segments
 
 At `steer_delivered` activation, any current segment with text or a rendered row is first materialized and synchronously flushed with `_flushPendingSegmentRender({force:true})`. This must happen before the inline box is appended and `_resetAssistantSegment()` sets `segmentStart` to the current `assistantText.length`: a token can arrive in the same event turn as the steer, and resetting first would cancel its deferred render and lose the pre-steer paragraph from both the live DOM and the anchor registry. The box then records the eagerly created fresh segment as `data-steer-segment-seq`; later response tokens fill that segment rather than waiting for a rebuild to create it. Regression: `tests/test_steer_transient_order.py::test_token_before_steer_is_not_lost_when_steer_precedes_render`.
