@@ -101,7 +101,11 @@ the target profile's configured default (compared by resolved provider id, so
   `prefer_cached_catalog=True` (`get_available_models(prefer_cache=True)`:
   warm memory, then disk cache, then a network-free minimal catalog). Session
   create therefore never triggers a live provider probe or joins a rebuild,
-  and an unearned pin is never returned by the resolver's fast path.
+  and an unearned pin is never returned by the resolver's fast path. A
+  `@provider:` prefix inside the model id itself is preserved: if the
+  cache-only catalog's minimal fallback would strip that qualifier because
+  its provider group is absent, the requested model string is kept (pin still
+  dropped).
 - Not the configured default (an explicit picker choice, another model, or a
   different provider): the fence does not apply; the pair goes through the
   unchanged resolver path. `_resolve_compatible_session_model_state()` and

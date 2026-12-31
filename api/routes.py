@@ -11555,7 +11555,17 @@ def _session_create_model_state(data: dict) -> tuple[str | None, str | None]:
     except Exception:
         ownership = "unknown"
     if ownership in {"known-mismatch", "unknown"}:
-        return _session_model_state_from_request(model, None, prefer_cached_catalog=True)
+        resolved_model, resolved_provider = _session_model_state_from_request(
+            model, None, prefer_cached_catalog=True
+        )
+        # The ``@provider:`` prefix inside the model id is the user's configured
+        # qualifier, not the unverified pin. A cache-only minimal catalog that
+        # lacks that provider group must not strip it (Greptile P1: Copilot).
+        requested_text = str(model or "").strip()
+        resolved_text = str(resolved_model or "").strip()
+        if requested_text.startswith("@") and ":" in requested_text and not resolved_text.startswith("@"):
+            return requested_text, None
+        return resolved_model, resolved_provider
     return _session_model_state_from_request(model, provider)
 
 

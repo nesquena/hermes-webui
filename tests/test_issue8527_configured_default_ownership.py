@@ -527,3 +527,55 @@ def test_session_create_owned_uses_fast_path_without_catalog(monkeypatch):
 
     assert (model, provider) == ("gpt-5.5", "openai")
     assert catalog_calls == []
+
+
+@pytest.mark.parametrize("state", ["known-mismatch", "unknown"])
+def test_session_create_non_owned_keeps_model_qualified_id_under_minimal_catalog(monkeypatch, state):
+    """Greptile P1 regression (Copilot): cache-only minimal catalog strips no `@` id.
+
+    On a cold cache `prefer_cache=True` serves the network-free minimal catalog,
+    which lists only the built-in provider group; the resolver would otherwise
+    treat `@copilot:` as absent and rewrite the default to a bare id.
+    """
+    seen_kwargs: list = []
+    monkeypatch.setattr(models, "_configured_default_ownership_for_profile", lambda *args: state)
+    monkeypatch.setattr(routes, "get_active_profile_name", lambda: "work")
+
+    def _minimal_catalog(prefer_cache=False, **kwargs):
+        seen_kwargs.append({"prefer_cache": prefer_cache, **kwargs})
+        return {
+            "active_provider": "openai",
+            "default_model": "gpt-5.4",
+            "groups": [{"provider": "OpenAI", "provider_id": "openai", "models": [{"id": "gpt-5.4"}]}],
+            "aliases": {},
+        }
+
+    monkeypatch.setattr(routes, "get_available_models", _minimal_catalog)
+    model, provider = routes._session_create_model_state(
+        {"profile": "work", "model": "@copilot:gpt-5.4", "model_provider": "openai"}
+    )
+
+    assert (model, provider) == ("@copilot:gpt-5.4", None)
+    assert seen_kwargs and all(call.get("prefer_cache") is True for call in seen_kwargs)
+
+
+def test_session_create_non_owned_qualifier_keeps_resolver_route_when_catalog_has_it(monkeypatch):
+    """When the cache-only catalog does list the provider, resolver's route stands."""
+    monkeypatch.setattr(models, "_configured_default_ownership_for_profile", lambda *args: "unknown")
+    monkeypatch.setattr(routes, "get_active_profile_name", lambda: "work")
+
+    def _catalog(prefer_cache=False, **kwargs):
+        return {
+            "active_provider": "openai",
+            "default_model": "@copilot:gpt-5.4",
+            "groups": [
+                {"provider": "OpenAI", "provider_id": "openai", "models": [{"id": "gpt-5.4"}]},
+                {"provider": "Copilot", "provider_id": "copilot", "models": [{"id": "gpt-5.4"}]},
+            ],
+            "aliases": {},
+        }
+
+    monkeypatch.setattr(routes, "get_available_models", _catalog)
+    assert routes._session_create_model_state(
+        {"profile": "work", "model": "@copilot:gpt-5.4", "model_provider": "openai"}
+    ) == ("@copilot:gpt-5.4", "copilot")
