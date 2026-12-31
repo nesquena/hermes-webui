@@ -11531,17 +11531,17 @@ def _session_model_state_from_request(
 
 
 def _session_create_model_state(data: dict) -> tuple[str | None, str | None]:
-    """Resolve a new-session pair, then fence the configured-default pin.
+    """Fence the configured-default pin, then resolve the new-session pair.
 
-    The ownership signal is consulted only at this session-create boundary.
-    The shared resolver and every other caller keep their existing behaviour.
-    ``owned`` keeps the requested provider; ``known-mismatch`` and ``unknown``
-    both defer to the resolver's slow path by dropping only the provider pin.
+    The ownership signal is consulted only at this session-create boundary,
+    BEFORE ``_session_model_state_from_request()`` runs: that function's fast
+    path would otherwise return an unearned provider pin verbatim. ``owned``
+    keeps the requested provider; ``known-mismatch`` and ``unknown`` drop only
+    the pin and let the resolver run on the bare model. The shared resolver
+    and every other caller keep their existing behaviour.
     """
-    model, provider = _session_model_state_from_request(
-        data.get("model"),
-        data.get("model_provider"),
-    )
+    model = data.get("model")
+    provider = data.get("model_provider")
     profile = data.get("profile") or get_active_profile_name()
     try:
         from api.models import _configured_default_ownership_for_profile
@@ -11551,7 +11551,7 @@ def _session_create_model_state(data: dict) -> tuple[str | None, str | None]:
         ownership = "unknown"
     if ownership in {"known-mismatch", "unknown"}:
         provider = None
-    return model, provider
+    return _session_model_state_from_request(model, provider)
 
 
 def _invalidate_session_route_state_if_changed(

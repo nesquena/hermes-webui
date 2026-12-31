@@ -22,9 +22,12 @@ def _ownership(**kwargs):
 @pytest.mark.parametrize(
     "case, expected",
     [
-        ("static-built-in-visible", "owned"),
+        # Fallback declarations, credential-pool presence and static
+        # presentation seeds are not ownership evidence (review 2026-12-31);
+        # the three cases stay as regressions pinned to ``unknown``.
+        ("static-built-in-visible", "unknown"),
         ("static-custom-configured", "owned"),
-        ("fallback-declared", "owned"),
+        ("fallback-declared", "unknown"),
         ("raw-key-bound-exposed-provider-differs", "known-mismatch"),
         ("configured-allowlist-live-incomplete", "owned"),
         ("built-in-absent-static", "unknown"),
@@ -33,7 +36,7 @@ def _ownership(**kwargs):
         ("no-declared-source", "unknown"),
         ("named-custom-configured-no-live", "owned"),
         ("custom-record-configured-model", "owned"),
-        ("credential-pool-complete", "owned"),
+        ("credential-pool-complete", "unknown"),
         ("base-url-and-key-no-catalog", "unknown"),
         ("live-complete-contains", "owned"),
         ("live-complete-absent", "known-mismatch"),
@@ -224,11 +227,17 @@ def test_session_create_helper_keeps_distinct_custom_provider_routes(monkeypatch
 
 @pytest.mark.parametrize("state", ["owned", "known-mismatch", "unknown"])
 def test_session_create_helper_keeps_only_owned_default_provider(monkeypatch, state):
-    monkeypatch.setattr(routes, "_session_model_state_from_request", lambda *args: (MODEL, "or-general"))
+    # The fence runs BEFORE the resolver, so the stub echoes its inputs: a
+    # non-owned verdict must arrive at the resolver with the pin already gone.
+    monkeypatch.setattr(
+        routes, "_session_model_state_from_request", lambda model, provider, *args: (model, provider)
+    )
     monkeypatch.setattr(models, "_configured_default_ownership_for_profile", lambda profile, model, provider: state)
     monkeypatch.setattr(routes, "get_active_profile_name", lambda: "work")
 
-    model, provider = routes._session_create_model_state({"profile": "work"})
+    model, provider = routes._session_create_model_state(
+        {"profile": "work", "model": MODEL, "model_provider": "or-general"}
+    )
 
     assert model == MODEL
     assert provider == ("or-general" if state == "owned" else None)
@@ -383,3 +392,85 @@ def test_live_catalog_uses_only_complete_probe_results(monkeypatch, tmp_path):
             )
         catalog = config.get_available_models(force_refresh=True)
         assert catalog["configured_default_ownership"]["state"] == expected
+
+
+def test_session_create_composes_producer_cache_and_request(monkeypatch, tmp_path):
+    """Real producer → disk cache → request composition, with the REAL resolver.
+
+    Earlier creation tests replaced ``_session_model_state_from_request`` and so
+    could not verify the ordering or the actual routing handoff (review
+    2026-12-31).  Here the static-catalog producer builds the signal, the disk
+    cache carries it, and a recording wrapper around the real
+    ``_session_model_state_from_request`` observes what the fence hands over.
+    """
+    import api.profiles as profiles
+
+    cfg_data = {
+        "model": {"default": MODEL, "provider": "or-general"},
+        "providers": {"or-general": {"models": [MODEL]}},
+    }
+    monkeypatch.setattr(models, "_profile_default_model_state", lambda profile=None: (MODEL, "or-general"))
+    monkeypatch.setattr(profiles, "get_hermes_home_for_profile", lambda profile=None: tmp_path)
+    monkeypatch.setattr(profiles, "get_active_profile_name", lambda: "work")
+    monkeypatch.setattr(config, "get_config_for_profile_home", lambda *args, **kwargs: cfg_data)
+    monkeypatch.setattr(config, "cfg", cfg_data)
+    monkeypatch.setattr(config, "_models_cache_path", tmp_path / "models_cache.json")
+    monkeypatch.setattr(config, "_models_cache_source_fingerprint", lambda: {"profile": "work"})
+    monkeypatch.setattr(config, "_current_webui_version", lambda: "test-version")
+    monkeypatch.setattr(config, "_models_cache_provenance", None)
+    monkeypatch.setattr(config, "_get_auth_store_path", lambda: tmp_path / "missing-auth.json")
+    monkeypatch.setattr("api.providers._provider_has_key", lambda provider: False)
+    monkeypatch.setattr(routes, "get_active_profile_name", lambda: "work")
+
+    # Producer: the real static catalog builder ties ``owned`` to the curated
+    # allowlist in ``providers`` (no live probes, no credential pool).
+    catalog = config._static_models_catalog_without_live_probes()
+    assert catalog["configured_default_ownership"]["state"] == "owned"
+    config._save_models_cache_to_disk(catalog)
+    assert config.get_cached_configured_default_ownership("work")["state"] == "owned"
+
+    order: list[str] = []
+    seen: dict = {}
+    real_get_cached = config.get_cached_configured_default_ownership
+    real_from_request = routes._session_model_state_from_request
+
+    def recording_get_cached(profile=None):
+        order.append("ownership")
+        return real_get_cached(profile)
+
+    def recording_from_request(model, provider, *args, **kwargs):
+        order.append("resolver")
+        seen["provider_at_resolver"] = provider
+        return real_from_request(model, provider, *args, **kwargs)
+
+    monkeypatch.setattr(config, "get_cached_configured_default_ownership", recording_get_cached)
+    monkeypatch.setattr(routes, "_session_model_state_from_request", recording_from_request)
+    stub_catalog = {
+        "active_provider": "custom:or-general",
+        "default_model": MODEL,
+        "groups": [{"provider_id": "custom:or-general", "models": [{"id": MODEL}]}],
+        "aliases": {},
+    }
+    monkeypatch.setattr(routes, "get_available_models", lambda *args, **kwargs: stub_catalog)
+
+    # ``owned``: the pin survives, and the ownership read precedes the resolver.
+    model, provider = routes._session_create_model_state(
+        {"profile": "work", "model": MODEL, "model_provider": "or-general"}
+    )
+    assert order == ["ownership", "resolver"]
+    assert seen["provider_at_resolver"] == "or-general"
+    assert (model, provider) == (MODEL, "or-general")
+
+    # ``unknown`` from the same producer/cache path: the fence strips the pin
+    # BEFORE the resolver runs, so the resolver receives the bare model.
+    catalog["configured_default_ownership"]["state"] = "unknown"
+    config._save_models_cache_to_disk(catalog)
+    order.clear()
+    seen.clear()
+    model, provider = routes._session_create_model_state(
+        {"profile": "work", "model": MODEL, "model_provider": "or-general"}
+    )
+    assert order == ["ownership", "resolver"]
+    assert seen["provider_at_resolver"] is None
+    # The stripped pin may not reappear downstream; the resolver owns the rest.
+    assert provider != "or-general"

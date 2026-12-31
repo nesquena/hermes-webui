@@ -8702,6 +8702,14 @@ def _configured_default_ownership_state(
     a complete comparable source that proves the pair wrong; every missing,
     truncated, failed or unbound source stays ``unknown``.  Callers may keep a
     provider only for ``owned`` and otherwise let the existing resolver run.
+
+    ``owned`` is tied to independent model membership only: a curated provider
+    allowlist (a ``providers``/``custom_providers`` entry carrying an explicit
+    model id or list) or a complete, comparable live catalog.  Fallback
+    declarations, static presentation/fallback seeds (``_PROVIDER_MODELS``)
+    and credential-pool presence are never ownership evidence; the
+    ``credential_pool_providers`` argument is still accepted for evidence-bag
+    compatibility but can no longer promote a pin.
     """
     model = str(default_model or "").strip()
     if not model or not isinstance(cfg, dict):
@@ -8753,13 +8761,8 @@ def _configured_default_ownership_state(
     except Exception:
         pass
 
-    fallback = cfg.get("fallback_providers", [])
-    if isinstance(fallback, list):
-        for entry in fallback:
-            if not isinstance(entry, dict) or str(entry.get("model") or "").strip() != model:
-                continue
-            if _configured_default_provider_identity_keys(entry.get("provider"), cfg) & (raw_keys | active_keys):
-                return "owned"
+    # A matching ``fallback_providers`` declaration is routing preference, not
+    # model-membership evidence: it never promotes a pin on its own.
 
     # A raw config key that binds the default but resolves to another exposed
     # provider is the silent wrong-credential case.  Normal custom-name →
@@ -8772,12 +8775,6 @@ def _configured_default_ownership_state(
         return "unknown"
 
     selected_keys = active_keys or raw_keys
-    pool_keys = set()
-    for provider in credential_pool_providers or set():
-        pool_keys |= _configured_default_provider_identity_keys(provider, cfg)
-    if selected_keys & pool_keys:
-        return "owned"
-
     for key in _matching_keys(provider_evidence, selected_keys):
         if _model_declared(provider_evidence.get(key)):
             return "owned"
@@ -8796,17 +8793,9 @@ def _configured_default_ownership_state(
         ids = live_models.get(key) or []
         return "owned" if model in {str(item or "").strip() for item in ids} else "known-mismatch"
 
-    # Built-in static catalogs are a declared source only when they actually
-    # contain the model.  A key/base_url alone, an empty list, or a missing
-    # provider is not ownership evidence.
-    for key in selected_keys:
-        static_models = _PROVIDER_MODELS.get(key, [])
-        if static_models:
-            ids = {
-                str(item.get("id") if isinstance(item, dict) else item or "").strip()
-                for item in static_models
-            }
-            return "owned" if model in ids else "unknown"
+    # Built-in static presentation seeds (``_PROVIDER_MODELS``) name what the
+    # picker may show, not what a provider verifiably serves; without an
+    # independent catalog they stay ``unknown``.
     return "unknown"
 
 
@@ -9213,24 +9202,13 @@ def _static_models_catalog_without_live_probes() -> dict:
         ]
 
         providers_with_keys: set[str] = set()
-        ownership_pool_providers: set[str] = set()
         try:
             _pool = auth_store.get("credential_pool", {}) if isinstance(auth_store, dict) else {}
             if isinstance(_pool, dict):
-                for _pid, _entries in _pool.items():
+                for _pid in _pool:
                     _canonical = _canonicalise_provider_id(_pid)
                     if _canonical:
                         providers_with_keys.add(_canonical)
-                    if isinstance(_entries, list) and any(
-                        isinstance(_entry, dict)
-                        and not _is_ambient_gh_cli_entry(
-                            str(_entry.get("source", "") or ""),
-                            str(_entry.get("label", "") or ""),
-                            str(_entry.get("key_source", "") or ""),
-                        )
-                        for _entry in _entries
-                    ):
-                        ownership_pool_providers.add(str(_pid))
         except Exception:
             pass
         try:
@@ -9289,7 +9267,6 @@ def _static_models_catalog_without_live_probes() -> dict:
                 raw_active_provider,
                 active_provider,
                 cfg,
-                credential_pool_providers=ownership_pool_providers,
             ),
         })
     except Exception:
@@ -11541,24 +11518,6 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
             except Exception:
                 logger.debug("Failed to load auth store from %s", auth_store_path)
 
-        ownership_pool_providers: set[str] = set()
-        try:
-            _ownership_pool = auth_store.get("credential_pool", {}) if isinstance(auth_store, dict) else {}
-            if isinstance(_ownership_pool, dict):
-                for _pid, _entries in _ownership_pool.items():
-                    if isinstance(_entries, list) and any(
-                        isinstance(_entry, dict)
-                        and not _is_ambient_gh_cli_entry(
-                            str(_entry.get("source", "") or ""),
-                            str(_entry.get("label", "") or ""),
-                            str(_entry.get("key_source", "") or ""),
-                        )
-                        for _entry in _entries
-                    ):
-                        ownership_pool_providers.add(str(_pid))
-        except Exception:
-            pass
-
         # 3. Detect available providers.
         detected_providers = set()
         if active_provider:
@@ -13109,7 +13068,6 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                 live_models_by_provider=ownership_live_models,
                 live_complete_by_provider=ownership_live_complete,
                 live_failed_by_provider=ownership_live_failed,
-                credential_pool_providers=ownership_pool_providers,
             ),
         })
 
