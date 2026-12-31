@@ -335,6 +335,14 @@ function createEnvironment() {
   globalThis._messageRenderableMessageCount = () => 2;
 
   globalThis._rearmActiveSessionStream = () => { rearmCalls += 1; };
+  // Persistent (IndexedDB) half of the switch cache: this harness extracts the
+  // memory helpers only and has no IndexedDB, so resolve the closure the way
+  // the module does there — no store, no persisted lookup.
+  globalThis._sessionPersistAvailable = () => false;
+  globalThis._sessionPersistLookup = async () => null;
+  globalThis._sessionPersistPromote = () => null;
+  globalThis._sessionPersistSaveFromMemory = () => false;
+  globalThis._sessionPersistDelete = () => {};
   globalThis.stopApprovalPolling = () => {};
   globalThis.hideApprovalCard = () => {};
   globalThis.stopSessionStream = () => {};

@@ -2840,6 +2840,7 @@ function _sessionSwitchCacheTouch(sid, entry){
 
 function _sessionSwitchCacheInvalidate(sid){
   try{ if(sid) _sessionSwitchCache.delete(sid); }catch(_){}
+  try{ if(sid) _sessionPersistDelete(sid); }catch(_){}
 }
 
 // Metadata half: stored as soon as the messages=0 payload lands. A fresh
@@ -2856,6 +2857,9 @@ function _sessionSwitchCachePutMeta(sid, data){
       limit: null,
       model_resolved: false,
     });
+    // Both halves exist on the entry only after PutMessages; saving here is a
+    // no-op until then.
+    _sessionPersistSaveFromMemory(sid);
   }catch(_){}
 }
 
@@ -2874,6 +2878,7 @@ function _sessionSwitchCachePutMessages(sid, data, limit){
     entry.limit = limit === undefined ? null : limit;
     entry.stamp = stamp;
     _sessionSwitchCacheTouch(sid, entry);
+    _sessionPersistSaveFromMemory(sid);
   }catch(_){}
 }
 
@@ -2887,6 +2892,7 @@ function _sessionSwitchCachePutResolvedModel(sid, session){
     ['model','model_provider','context_length','threshold_tokens','last_prompt_tokens','post_compression_context_tokens_estimate']
       .forEach(k => { if(session[k] !== undefined) target[k] = session[k]; });
     entry.model_resolved = true;
+    _sessionPersistSaveFromMemory(sid);
   }catch(_){}
 }
 
@@ -2919,6 +2925,310 @@ function _sessionSwitchCacheMessages(sid, limit){
     const copy = _sessionSwitchCacheClone(entry.msgs);
     return (copy && copy.session) ? copy : null;
   }catch(_){ return null; }
+}
+
+// ── Persistent session switch cache (IndexedDB) ─────────────────────────────
+// The in-memory map above is per tab and dies on reload. The phone PWA needs
+// the copy to survive a relaunch and to cover every unfinished conversation,
+// not only the last few opened in this tab: the same payloads, the same stamp
+// rule (served only while the sidebar row is server-idle and carries the same
+// message_count / visible_message_count / last_message_at), stored in
+// IndexedDB and filled in the background by _sessionPersistPrefetchSchedule().
+// Fail-open: no IndexedDB (private mode, quota, tests) leaves the memory cache
+// behaving exactly as before.
+const _SESSION_PERSIST_CACHE_DB = 'hermes-session-cache';
+const _SESSION_PERSIST_CACHE_STORE = 'entries';
+const _SESSION_PERSIST_INDEX_STORE = 'index';
+const _SESSION_PERSIST_CACHE_MAX = 60;
+const _SESSION_PERSIST_CACHE_BYTES = 32 * 1024 * 1024;
+const _SESSION_PERSIST_PREFETCH_MAX = 40;
+const _SESSION_PERSIST_PREFETCH_CONCURRENCY = 2;
+const _SESSION_PERSIST_PREFETCH_DELAY_MS = 1500;
+let _sessionPersistDbPromise = null;
+let _sessionPersistPrefetchTimer = null;
+let _sessionPersistPrefetchRunning = false;
+let _sessionPersistPrefetchQueued = false;
+const _sessionPersistPrefetchInFlight = new Set();
+
+function _sessionPersistAvailable(){
+  try{ return typeof indexedDB !== 'undefined' && indexedDB !== null; }catch(_){ return false; }
+}
+
+function _sessionPersistOpen(){
+  if(!_sessionPersistAvailable()) return Promise.resolve(null);
+  if(_sessionPersistDbPromise) return _sessionPersistDbPromise;
+  _sessionPersistDbPromise = new Promise((resolve) => {
+    try{
+      const req = indexedDB.open(_SESSION_PERSIST_CACHE_DB, 1);
+      req.onupgradeneeded = () => {
+        try{
+          const db = req.result;
+          if(!db.objectStoreNames.contains(_SESSION_PERSIST_CACHE_STORE)) db.createObjectStore(_SESSION_PERSIST_CACHE_STORE, {keyPath:'sid'});
+          if(!db.objectStoreNames.contains(_SESSION_PERSIST_INDEX_STORE)) db.createObjectStore(_SESSION_PERSIST_INDEX_STORE, {keyPath:'sid'});
+        }catch(_){}
+      };
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    }catch(_){ resolve(null); }
+  });
+  return _sessionPersistDbPromise;
+}
+
+// One transaction over both stores; work(handle) registers requests and
+// handle.set(value) names what the promise resolves with on complete.
+function _sessionPersistTx(mode, work){
+  return _sessionPersistOpen().then((db) => {
+    if(!db) return null;
+    return new Promise((resolve) => {
+      let out = null;
+      try{
+        const tx = db.transaction([_SESSION_PERSIST_CACHE_STORE, _SESSION_PERSIST_INDEX_STORE], mode);
+        const handle = {
+          entries: tx.objectStore(_SESSION_PERSIST_CACHE_STORE),
+          index: tx.objectStore(_SESSION_PERSIST_INDEX_STORE),
+          set: (value) => { out = value; return value; },
+        };
+        try{ work(handle, tx); }catch(_){ try{ tx.abort(); }catch(_){} }
+        tx.oncomplete = () => resolve(out);
+        tx.onerror = () => resolve(null);
+        tx.onabort = () => resolve(null);
+      }catch(_){ resolve(null); }
+    });
+  }).catch(() => null);
+}
+
+function _sessionPersistSize(payload){
+  try{ return JSON.stringify(payload).length; }catch(_){ return 0; }
+}
+
+function _sessionPersistStampMatches(entryStamp, rowStamp){
+  try{
+    if(!entryStamp || !rowStamp) return false;
+    if(Number(rowStamp.last_message_at) !== Number(entryStamp.last_message_at)) return false;
+    const countMatches = Number(rowStamp.message_count) === Number(entryStamp.message_count);
+    const visibleMatches = Number.isFinite(Number(rowStamp.visible_message_count)) &&
+      Number(rowStamp.visible_message_count) === Number(entryStamp.visible_message_count);
+    return countMatches || visibleMatches;
+  }catch(_){ return false; }
+}
+
+// Stores one complete payload pair (metadata + messages tail). Never called
+// with a streaming/pending session: the same idle rule the memory cache holds.
+function _sessionPersistSavePayload(sid, meta, msgs, limit, modelResolved){
+  try{
+    if(!sid || !meta || !meta.session || meta.session.session_id !== sid) return false;
+    if(!msgs || !msgs.session || msgs.session.session_id !== sid) return false;
+    if(!_sessionSwitchCacheIdle(meta.session)) return false;
+    const metaCopy = _sessionSwitchCacheClone(meta);
+    const msgsCopy = _sessionSwitchCacheClone(msgs);
+    if(!metaCopy || !msgsCopy) return false;
+    const payload = {
+      sid,
+      meta: metaCopy,
+      msgs: msgsCopy,
+      limit: limit === undefined ? null : limit,
+      model_resolved: !!modelResolved,
+      stamp: _sessionSwitchCacheStamp(msgsCopy.session),
+    };
+    const bytes = _sessionPersistSize(payload);
+    if(!bytes || bytes > _SESSION_PERSIST_CACHE_BYTES) return false;
+    const row = {sid, savedAt: Date.now(), bytes, stamp: payload.stamp};
+    void _sessionPersistTx('readwrite', (h) => {
+      h.entries.put(payload);
+      h.index.put(row);
+    }).then(() => _sessionPersistTrim());
+    return true;
+  }catch(_){ return false; }
+}
+
+function _sessionPersistSaveFromMemory(sid){
+  try{
+    const entry = _sessionSwitchCache.get(sid);
+    if(!entry || !entry.meta || !entry.msgs) return false;
+    return _sessionPersistSavePayload(
+      sid, entry.meta, entry.msgs,
+      entry.limit === undefined ? null : entry.limit,
+      !!entry.model_resolved
+    );
+  }catch(_){ return false; }
+}
+
+function _sessionPersistDelete(sid){
+  try{
+    if(!sid) return;
+    void _sessionPersistTx('readwrite', (h) => { h.entries.delete(sid); h.index.delete(sid); });
+  }catch(_){}
+}
+
+// Keeps the newest _SESSION_PERSIST_CACHE_MAX entries under the byte cap,
+// reading only the small index rows (never the transcripts themselves).
+function _sessionPersistTrim(){
+  return _sessionPersistTx('readonly', (h) => {
+    const req = h.index.getAll();
+    req.onsuccess = () => h.set(req.result || []);
+  }).then((rows) => {
+    const list = Array.isArray(rows) ? rows.slice() : [];
+    if(!list.length) return;
+    list.sort((a,b) => Number(b.savedAt || 0) - Number(a.savedAt || 0));
+    const drop = [];
+    let total = 0;
+    for(let i = 0; i < list.length; i++){
+      const bytes = Number(list[i].bytes || 0);
+      if(i >= _SESSION_PERSIST_CACHE_MAX || (total + bytes) > _SESSION_PERSIST_CACHE_BYTES) drop.push(list[i].sid);
+      else total += bytes;
+    }
+    if(!drop.length) return;
+    return _sessionPersistTx('readwrite', (h) => {
+      drop.forEach((sid) => { h.entries.delete(sid); h.index.delete(sid); });
+    });
+  }).catch(() => null);
+}
+
+async function _sessionPersistIndexAll(){
+  try{
+    const rows = await _sessionPersistTx('readonly', (h) => {
+      const req = h.index.getAll();
+      req.onsuccess = () => h.set(req.result || []);
+    });
+    const map = {};
+    (Array.isArray(rows) ? rows : []).forEach((r) => { if(r && r.sid) map[r.sid] = r; });
+    return map;
+  }catch(_){ return {}; }
+}
+
+// Async fallback used when the memory lookup missed: returns the stored pair
+// only while the sidebar row is idle and still carries the stored stamp.
+async function _sessionPersistLookup(sid){
+  try{
+    if(!sid) return null;
+    const row = _sessionSwitchCacheRow(sid);
+    if(!_sessionSwitchCacheIdle(row)) return null;
+    const stored = await _sessionPersistTx('readonly', (h) => {
+      const req = h.entries.get(sid);
+      req.onsuccess = () => h.set(req.result || null);
+    });
+    if(!stored || stored.sid !== sid || !stored.meta || !stored.msgs) return null;
+    if(!stored.meta.session || stored.meta.session.session_id !== sid) return null;
+    if(!_sessionPersistStampMatches(stored.stamp, _sessionSwitchCacheStamp(row))) return null;
+    return stored;
+  }catch(_){ return null; }
+}
+
+// Loads a persistent hit into the memory cache and returns the entry the
+// switch-cache serve path expects.
+function _sessionPersistPromote(sid, stored){
+  try{
+    if(!sid || !stored || !stored.meta || !stored.msgs) return null;
+    const entry = {
+      meta: _sessionSwitchCacheClone(stored.meta),
+      stamp: stored.stamp || _sessionSwitchCacheStamp(stored.meta.session),
+      msgs: _sessionSwitchCacheClone(stored.msgs),
+      limit: stored.limit === undefined ? null : stored.limit,
+      model_resolved: !!stored.model_resolved,
+    };
+    if(!entry.meta || !entry.msgs) return null;
+    _sessionSwitchCacheTouch(sid, entry);
+    return entry;
+  }catch(_){ return null; }
+}
+
+// Unfinished conversations worth keeping on the phone: not archived, no done
+// mark, not cron, server-idle and with something to show — newest first.
+function _sessionPersistPrefetchCandidates(){
+  try{
+    const rows = (typeof _allSessions !== 'undefined' && Array.isArray(_allSessions)) ? _allSessions : [];
+    const activeProfile = (typeof S !== 'undefined' && S && S.activeProfile) ? String(S.activeProfile) : 'default';
+    const picked = [];
+    for(const s of rows){
+      if(!s || !s.session_id) continue;
+      if(s.archived) continue;
+      if(s.done_at !== null && s.done_at !== undefined && s.done_at !== '') continue;
+      if(typeof _isCronSessionForUnread === 'function' && _isCronSessionForUnread(s)) continue;
+      if(!_sessionSwitchCacheIdle(s)) continue;
+      if(Number(s.message_count || 0) <= 0) continue;
+      if(s.profile && activeProfile && String(s.profile) !== activeProfile) continue;
+      picked.push(s);
+    }
+    picked.sort((a,b) => Number(b.last_message_at || b.updated_at || 0) - Number(a.last_message_at || a.updated_at || 0));
+    return picked.slice(0, _SESSION_PERSIST_PREFETCH_MAX);
+  }catch(_){ return []; }
+}
+
+async function _sessionPersistPrefetchOne(session){
+  const sid = session && session.session_id;
+  if(!sid || _sessionPersistPrefetchInFlight.has(sid)) return;
+  _sessionPersistPrefetchInFlight.add(sid);
+  const quiet = {timeoutToast:false, redirect401:false, retries:0};
+  try{
+    const meta = await api(`/api/session?session_id=${encodeURIComponent(sid)}&messages=0&resolve_model=0`, quiet);
+    if(!meta || !meta.session || meta.session.session_id !== sid) return;
+    if(!_sessionSwitchCacheIdle(meta.session)) return;
+    // The row may have drained or the user may have opened it since the queue
+    // was built; the memory entry (if any) is the fresher copy then.
+    if(_sessionSwitchCache.get(sid)) { _sessionPersistSaveFromMemory(sid); return; }
+    const reloadLimit = (typeof _messageReloadLimitForSession === 'function') ? _messageReloadLimitForSession(sid) : null;
+    const msgLimitMax = (typeof _msgLimitMax === 'number') ? _msgLimitMax : 0;
+    const bounded = (reloadLimit && msgLimitMax && reloadLimit <= msgLimitMax) ? reloadLimit : null;
+    const limitParam = bounded ? `&msg_limit=${bounded}` : '';
+    const expandParam = bounded ? '&expand_renderable=1' : '';
+    const msgs = await api(
+      `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0${limitParam}${expandParam}`,
+      {...quiet, timeoutMs:120000}
+    );
+    if(!msgs || !msgs.session || msgs.session.session_id !== sid) return;
+    _sessionPersistSavePayload(sid, meta, msgs, bounded, false);
+  }catch(_){
+  }finally{
+    _sessionPersistPrefetchInFlight.delete(sid);
+  }
+}
+
+async function _sessionPersistPrefetchRun(){
+  if(_sessionPersistPrefetchRunning){ _sessionPersistPrefetchQueued = true; return; }
+  if(typeof document !== 'undefined' && document && document.hidden) return;
+  if(!_sessionPersistAvailable()) return;
+  _sessionPersistPrefetchRunning = true;
+  try{
+    const stored = await _sessionPersistIndexAll();
+    const candidates = _sessionPersistPrefetchCandidates().filter((s) => {
+      const row = stored[s.session_id];
+      if(!row || !row.stamp) return true;
+      return !_sessionPersistStampMatches(row.stamp, _sessionSwitchCacheStamp(s));
+    });
+    let next = 0;
+    const workers = [];
+    const width = Math.min(_SESSION_PERSIST_PREFETCH_CONCURRENCY, candidates.length);
+    for(let w = 0; w < width; w++){
+      workers.push((async () => {
+        while(next < candidates.length){
+          if(typeof document !== 'undefined' && document && document.hidden) return;
+          await _sessionPersistPrefetchOne(candidates[next++]);
+        }
+      })());
+    }
+    await Promise.all(workers);
+  }catch(_){
+  }finally{
+    _sessionPersistPrefetchRunning = false;
+    if(_sessionPersistPrefetchQueued){
+      _sessionPersistPrefetchQueued = false;
+      _sessionPersistPrefetchSchedule();
+    }
+  }
+}
+
+// Called after the sidebar list lands: fills the on-device copy in the
+// background, delayed so the sidebar paint wins the first slice of the main thread.
+function _sessionPersistPrefetchSchedule(){
+  try{
+    if(!_sessionPersistAvailable()) return;
+    if(_sessionPersistPrefetchTimer) return;
+    _sessionPersistPrefetchTimer = setTimeout(() => {
+      _sessionPersistPrefetchTimer = null;
+      void _sessionPersistPrefetchRun();
+    }, _SESSION_PERSIST_PREFETCH_DELAY_MS);
+  }catch(_){}
 }
 
 async function loadSession(sid){
@@ -3162,6 +3472,18 @@ async function loadSession(sid){
   let _switchCacheHit = null;
   try {
     if (!forceReload) _switchCacheHit = _sessionSwitchCacheLookup(sid);
+    if (!forceReload && !_switchCacheHit && _sessionPersistAvailable()) {
+      // Memory miss: the on-device copy of a conversation seen before a reload
+      // (phone PWA relaunch) still paints at once, then revalidates after paint.
+      // Skipped where there is no IndexedDB at all, so the load path keeps its
+      // synchronous shape there instead of paying an empty await.
+      const _persisted = await _sessionPersistLookup(sid);
+      if (!_isCurrentLoad()) {
+        _rearmActiveSessionStream();
+        return;
+      }
+      if (_persisted) _switchCacheHit = _sessionPersistPromote(sid, _persisted);
+    }
     if (_switchCacheHit) {
       data = _sessionSwitchCacheClone(_switchCacheHit.meta);
       if (!data || !data.session) _switchCacheHit = null;
@@ -7970,6 +8292,10 @@ function _applySessionListPayload(sessData, projData, opts){
     : [];
   _reconcileActiveSessionIdleStateFromList(serverSessions);
   _allSessions = _mergeOptimisticFirstTurnSessions(serverSessions);
+  // Fill the on-device transcript copy for the unfinished conversations the
+  // phone has not seen yet (and refresh the ones that moved on), in the
+  // background, after the sidebar paint.
+  if (typeof _sessionPersistPrefetchSchedule === 'function') _sessionPersistPrefetchSchedule();
   // Tag the cache with the scope it was loaded under (active profile +
   // all-profiles flag). If a later /api/sessions fails right after a profile
   // switch, the catch path checks this so it won't re-render the PRIOR

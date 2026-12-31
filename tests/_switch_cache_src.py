@@ -11,16 +11,32 @@ switch).
 The slice always declares `let _allSessions = []` because the cache helpers
 read the sidebar rows through that module global; with no rows the lookup
 always misses, which is exactly what a harness without a sidebar wants.
+
+The persistent (IndexedDB) half of the cache is left out of the default slice
+so the harness scripts stay under the argv size limit node -e imposes: the two
+persist helpers loadSession calls unguarded are shimmed to a miss here instead.
+`include_persist=True` returns the whole block, for the tests that exercise the
+persistent store itself.
 """
 from pathlib import Path
 
 SESSIONS_JS = Path(__file__).resolve().parents[1] / "static" / "sessions.js"
 _BLOCK_START = "// ── Session switch cache"
+_BLOCK_END_MEMORY = "\n// ── Persistent session switch cache"
 _BLOCK_END = "\nasync function loadSession(sid){"
 
+_HARNESS_SHIMS = (
+    "\nfunction _sessionPersistAvailable(){ return false; }\n"
+    "async function _sessionPersistLookup(){ return null; }\n"
+    "function _sessionPersistPromote(){ return null; }\n"
+)
 
-def switch_cache_source() -> str:
+
+def switch_cache_source(*, include_persist: bool = False) -> str:
     src = SESSIONS_JS.read_text(encoding="utf-8")
     start = src.index(_BLOCK_START)
-    end = src.index(_BLOCK_END, start)
-    return "let _allSessions = [];\n" + src[start:end] + "\n"
+    if include_persist:
+        end = src.index(_BLOCK_END, start)
+        return "let _allSessions = [];\n" + src[start:end] + "\n"
+    end = src.index(_BLOCK_END_MEMORY, start)
+    return "let _allSessions = [];\n" + src[start:end] + "\n" + _HARNESS_SHIMS
