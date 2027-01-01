@@ -42,15 +42,22 @@ Design constraints
   assignment, a ``Bearer`` token and the token shapes the WebUI's own
   patterns carry are masked on this handler's own output in EVERY
   dependency state — no Agent, an Agent build whose formatter does not mask
-  them, or a formatter that raises. An assignment keeps its value only
-  under a KNOWN diagnostic key (``TOKEN_LIMIT``, ``API_KEY_TTL``); the
-  value shape alone never exempts a password. The built-in mask is
+  them, or a formatter that raises. An assignment keeps its value when the
+  key names a SETTING by its words (``TOKEN_LIMIT``, ``AUTH_METHOD``,
+  ``SECRET_NAME``; an ordinary word that merely starts with a credential
+  word such as ``TOKENIZER`` or ``prompt_tokens`` is not a credential name);
+  a key that is itself a credential name (``PASSWORD``, ``OPENAI_API_KEY``)
+  is masked whatever the value looks like. The value shape alone never
+  exempts a password. The built-in mask is
   idempotent over the Agent's output, and an explicit Agent opt-out
   (``security.redact_secrets: false``) is honoured.
 * Fail closed: a record whose text still carries a credential shape AFTER
   the boundary mask is REFUSED — the line is replaced with a refusal marker
   instead of the credential. A shape the boundary cannot mask never reaches
-  the log in clear; the diagnostic line degrades, the secret does not.
+  the log in clear; the diagnostic line degrades, the secret does not. A
+  non-secret diagnostic line is never refused or rewritten: the refusal
+  marker is reserved for a line that still carries a credential shape the
+  boundary could not mask.
 * Idempotent: repeated calls (import + startup call, re-entry) install at
   most ONE handler — the handler is tagged so import ordering cannot stack a
   second copy onto the root logger.
@@ -248,72 +255,119 @@ _CREDENTIAL_FIELD_RE = re.compile(
 # the shared redactor is unreachable (or raises), this is the shape that
 # would otherwise reach the log in clear.
 _CREDENTIAL_ASSIGNMENT_RE = re.compile(
-    r"(?i)\b([A-Z0-9_]{0,50}(?:API_?KEY|TOKEN|SECRET|password|PASSWD|CREDENTIAL|AUTH)[A-Z0-9_]{0,50})"
-    r"\s*=\s*([^\s]+)"
+    r"(?i)\b([A-Z0-9_]{0,50}(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTHORIZATION|AUTH)"
+    r"(?![A-Za-z0-9])[A-Z0-9_]{0,50})\s*=\s*([^\s]+)"
 )
 
-# The assignment VALUE must look like a credential before it is masked. A
-# setting such as ``TOKEN_LIMIT=1000`` or ``HERMES_REDACT_SECRETS=false``
-# carries a credential-NAMED key but a plain value; masking it would
-# destroy a diagnostic line for no reason. A credential value is long
-# enough to carry entropy and is not a bare number or a boolean word.
-_ASSIGNMENT_MIN_VALUE_LEN = 12
-_NON_CREDENTIAL_ASSIGNMENT_VALUES = frozenset({
-    "true", "false", "yes", "no", "on", "off", "none", "null", "default",
+# A credential-NAMED assignment is classified by its WORDS, not by a
+# substring: the credential word must be a whole word segment (so
+# ``TOKENIZER``, ``AUTHOR``, ``num_tokens`` and ``REDACT_SECRETS`` carry no
+# credential word and are never treated as credential names), and a setting
+# suffix after the credential word means the key names a SETTING
+# (``TOKEN_LIMIT``, ``AUTH_METHOD``, ``SECRET_NAME``), not a credential.
+# A key that is itself a credential name (``PASSWORD``, ``OPENAI_API_KEY``,
+# ``SERVICE_PASSWORD``) is masked whatever the value looks like.
+_CREDENTIAL_KEY_WORDS = frozenset({
+    "apikey", "token", "secret", "password", "passwd", "credential",
+    "auth", "authorization",
+})
+_NON_CREDENTIAL_KEY_SUFFIX_WORDS = frozenset({
+    "limit", "ttl", "timeout", "budget", "interval", "retries", "retry",
+    "threshold", "count", "num", "number", "size", "len", "length", "ms",
+    "seconds", "minutes", "hours", "bytes", "port", "depth", "level",
+    "mode", "policy", "enabled", "disabled", "switch", "type", "kind",
+    "source", "method", "backend", "provider", "name", "header", "rotation",
+    "alg", "algorithm", "ref", "reference", "min", "max", "age", "bucket",
+    "capacity", "status", "state", "scope", "scopes", "version", "format",
+    "path", "url", "endpoint", "host", "scheme", "cache", "window", "rate",
+    "strategy", "verifier", "check", "required", "supported", "default",
+    "config",
 })
 
 
-def _looks_like_credential_value(value: str) -> bool:
-    """True when an assignment's value is worth masking as a credential."""
-    if not value:
-        return False
-    value = value.strip().strip("\"'")
-    if value.lower() in _NON_CREDENTIAL_ASSIGNMENT_VALUES:
-        return False
-    if len(value) < _ASSIGNMENT_MIN_VALUE_LEN:
-        return False
-    # A bare number (a timeout, a port, a token budget) is not a secret.
-    if value.isdigit():
-        return False
-    return True
+def _key_words(key: str) -> list[str]:
+    """Split a key into lower-case word segments (``API_KEY_TTL`` -> 3)."""
+    return [w for w in re.split(r"[^a-z0-9]+", key.lower()) if w]
 
 
-# A credential-NAMED key can still name a diagnostic SETTING rather than a
-# secret: ``TOKEN_LIMIT``, ``API_KEY_TTL``, ``AUTH_ENABLED``,
-# ``REDACT_SECRETS``, ``MAX_TOKENS``. Their values are numbers, boolean
-# words or short symbols that the log line needs, so masking them destroys
-# the diagnostic without protecting anything. Masking is therefore decided
-# by the KEY's semantics: a known diagnostic name keeps its value, every
-# other credential-named key is masked unconditionally — a short or numeric
-# value under ``PASSWORD``/``TOKEN``/``SECRET`` is still a credential
-# (#8984 review round 6).
-_DIAGNOSTIC_ASSIGNMENT_KEY_RE = re.compile(
-    r"(?i)^(?:"
-    # A setting whose suffix names a measurement or a mode, not a credential.
-    r"[A-Z0-9_]+_(?:LIMIT|TTL|TIMEOUT|BUDGET|INTERVAL|RETRIES|RETRY|"
-    r"THRESHOLD|COUNT|NUM|SIZE|LEN|MS|SECONDS|MINUTES|HOURS|BYTES|PORT|"
-    r"DEPTH|LEVEL|MODE|POLICY|ENABLED|SWITCH)"
-    # A MAX_/MIN_ budget setting (``MAX_TOKENS``, ``MIN_PASSWORD_LENGTH``).
-    r"|(?:MAX|MIN)_[A-Z0-9_]+"
-    # The redaction policy's own switch (``REDACT_SECRETS``).
-    r"|[A-Z0-9_]*REDACT_SECRETS"
-    r")$"
+def _credential_key_kind(key: str) -> str | None:
+    """Classify an assignment key by its words.
+
+    Returns ``credential`` when the key names a credential itself (the last
+    credential word ends the key: ``PASSWORD``, ``OPENAI_API_KEY``,
+    ``AUTH_TOKEN``), ``setting`` when a credential word is followed by a
+    setting suffix (``TOKEN_LIMIT``, ``AUTH_METHOD``, ``SECRET_NAME``), and
+    None when the key carries no whole credential word at all
+    (``TOKENIZER``, ``AUTHOR``, ``num_tokens``, ``REDACT_SECRETS``).
+    """
+    words = _key_words(key)
+    for index in range(len(words) - 1, -1, -1):
+        word = words[index]
+        if word == "key" and index > 0 and words[index - 1] == "api":
+            pass
+        elif word not in _CREDENTIAL_KEY_WORDS:
+            continue
+        suffix = words[index + 1:]
+        if not suffix:
+            return "credential"
+        if suffix[0] in _NON_CREDENTIAL_KEY_SUFFIX_WORDS:
+            return "setting"
+        return "credential"
+    return None
+
+
+# A value that is a credential body, not a setting value: a vendor token
+# prefix, a JWT, or a long random run with no separator. Used only to keep a
+# credential from hiding under a setting name (``TOKEN_LIMIT=<token>``); a
+# number, a boolean word, a mode name or a path is a setting.
+_OPAQUE_TOKEN_PREFIX_RE = re.compile(
+    r"(?i)(?:^|[^A-Za-z0-9_-])(?:"
+    r"sk[-_]|ghp_|github_pat_|gho_|ghu_|ghs_|ghr_|xox[baprs]-|AIza|pplx-|"
+    r"fal_|fc-|bb_live_|gAAAA|AKIA|xai-|eyJ|hf_|r8_|npm_|pypi-|tvly-|"
+    r"exa_|gsk_|syt_|mem0_|brv_"
+    r")"
 )
 
 
-def _is_diagnostic_assignment(key: str, value: str) -> bool:
-    """True when a credential-named assignment carries a plain setting.
+def _looks_like_opaque_secret(value: str) -> bool:
+    """True when a setting value is a credential body rather than a setting.
 
-    A setting value is a number, a boolean word or a short symbol under a
-    key that NAMES a setting (``TOKEN_LIMIT``, ``API_KEY_TTL``,
-    ``AUTH_ENABLED``). The value shape alone cannot decide this: a short or
-    numeric value under ``PASSWORD`` is a password, not a setting, so only
-    a key on the diagnostic allowlist keeps its value readable. A long
-    opaque value under a diagnostic key is still masked as a credential.
+    A setting key (``TOKEN_LIMIT``, ``AUTH_METHOD``, ``SECRET_NAME``)
+    carries a number, a boolean word, a mode name or a path. A value that is
+    a token shape or a long random body is still masked, so a credential
+    cannot hide under a setting name.
     """
-    if _looks_like_credential_value(value):
+    value = value.strip().strip("\"'")
+    if not value:
         return False
-    return _DIAGNOSTIC_ASSIGNMENT_KEY_RE.match(key) is not None
+    if _OPAQUE_TOKEN_PREFIX_RE.search(value):
+        return True
+    if len(value) < 16:
+        return False
+    if any(ch in value for ch in "_-:/."):
+        return False
+    classes = sum((
+        any(c.islower() for c in value),
+        any(c.isupper() for c in value),
+        any(c.isdigit() for c in value),
+    ))
+    return classes >= 2
+
+
+def _is_diagnostic_assignment(key: str, value: str) -> bool:
+    """True when an assignment key names a setting and its value is not a secret.
+
+    Decided by the key WORD semantics, never by the value shape alone: a
+    short or numeric value under a credential name (``PASSWORD``, ``TOKEN``,
+    ``SERVICE_PASSWORD``) is still a credential and stays masked. A key with
+    no whole credential word (``TOKENIZER``, ``AUTHOR``, ``REDACT_SECRETS``)
+    or with a setting suffix (``TOKEN_LIMIT``, ``AUTH_METHOD``,
+    ``SECRET_NAME``) keeps a plain value.
+    """
+    kind = _credential_key_kind(key)
+    if kind == "credential":
+        return False
+    return not _looks_like_opaque_secret(value)
 
 
 # Token shapes the shared fallback does NOT cover but the Agent does: a JWT
@@ -384,10 +438,10 @@ def _mask_bearer_tokens(text: str) -> str:
 def _mask_credential_assignments(text: str) -> str:
     """Mask a credential-named assignment's value.
 
-    A value under a KNOWN diagnostic key (``TOKEN_LIMIT``,
-    ``API_KEY_TTL``, ``AUTH_ENABLED``) keeps its value so the line stays
-    diagnostic; every other credential-named key is masked unconditionally,
-    because a short or numeric value under ``PASSWORD`` is still a password.
+    A value under a setting key (``TOKEN_LIMIT``, ``AUTH_METHOD``,
+    ``SECRET_NAME``) keeps its value so the line stays diagnostic; a key
+    that is itself a credential name (``PASSWORD``, ``TOKEN``,
+    ``OPENAI_API_KEY``) is masked whatever the value looks like.
     """
     if "=" not in text:
         return text
@@ -532,9 +586,13 @@ def _apply_boundary_mask(text: str, original: str | None = None) -> str:
     text = _mask_boundary_shapes(text)
     if original:
         try:
-            from api.helpers import _restore_non_secret_env_assignments
+            from api.helpers import (
+                _restore_non_secret_colon_assignments,
+                _restore_non_secret_env_assignments,
+            )
 
             text = _restore_non_secret_env_assignments(original, text)
+            text = _restore_non_secret_colon_assignments(original, text)
         except Exception:
             pass
     return text
