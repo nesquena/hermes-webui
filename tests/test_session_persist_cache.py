@@ -56,6 +56,7 @@ const __db = {
     const mk = (name) => ({
       put(v){ steps.push(() => { __stores[name].set(v.sid, JSON.parse(JSON.stringify(v))); }); },
       delete(sid){ steps.push(() => { __stores[name].delete(sid); }); },
+      clear(){ steps.push(() => { __stores[name].clear(); }); },
       get(sid){ const req = {}; steps.push(() => { req.result = __stores[name].get(sid); if (req.onsuccess) req.onsuccess(); }); return req; },
       getAll(){ const req = {}; steps.push(() => { req.result = Array.from(__stores[name].values()); if (req.onsuccess) req.onsuccess(); }); return req; },
     });
@@ -125,6 +126,24 @@ const tick = () => new Promise((r) => setTimeout(r, 10));
   _sessionPersistDelete('s1');
   await tick();
   RESULT.afterDelete = await _sessionPersistLookup('s1');
+
+  // Rows are keyed per profile: another profile's session copy is never
+  // adopted for this profile even when the session id is identical.
+  const metaAda = meta({profile: 'ada'});
+  _sessionSwitchCachePutMeta('s1', metaAda);
+  RESULT.savedAda = _sessionPersistSavePayload('s1', msgs({profile: 'ada'}), 30, _sessionSwitchCacheStamp(metaAda.session));
+  await tick();
+  const idxAda = await _sessionPersistIndexAll();
+  RESULT.profileKeyStored = !!idxAda['ada:s1'];
+  RESULT.profileLookupAda = !!(await _sessionPersistLookup('s1', 'ada'));
+  _sessionSwitchCachePutMeta('s1', metaPayload);
+  RESULT.profileLookupDefault = await _sessionPersistLookup('s1');
+
+  // Clear-all (sign-out, profile switch) empties memory and both stores.
+  _sessionPersistClearAll();
+  await tick();
+  RESULT.afterClearAll = Object.keys(await _sessionPersistIndexAll()).length;
+  RESULT.afterClearAllMemory = _sessionSwitchCache.size;
 
   // Trim keeps the newest rows under the entry cap and the byte cap.
   await _sessionPersistTx('readwrite', (h) => {
@@ -205,6 +224,12 @@ def test_persistent_cache_roundtrip_in_node():
     assert out["promoted"] is True
     assert out["promoteRefusesMovedStamp"] is None
     assert out["afterDelete"] is None
+    assert out["savedAda"] is True
+    assert out["profileKeyStored"] is True
+    assert out["profileLookupAda"] is True
+    assert out["profileLookupDefault"] is None
+    assert out["afterClearAll"] == 0
+    assert out["afterClearAllMemory"] == 0
     assert out["trimCount"] == 60
     assert out["trimKeptOldest"] is False
     assert out["trimKeptNewest"] is True
@@ -220,13 +245,13 @@ def test_load_session_reads_metadata_then_adopts_the_persisted_transcript():
     body = _function_body(SESSIONS_JS, "loadSession")
     fetch_at = body.find("messages=0&resolve_model=0")
     put_meta_at = body.find("_sessionSwitchCachePutMeta(sid, data);")
-    lookup_at = body.find("await _sessionPersistLookup(sid)")
+    lookup_at = body.find("await _sessionPersistLookup(sid,")
     assert fetch_at != -1 and put_meta_at != -1 and lookup_at != -1
     assert fetch_at < put_meta_at < lookup_at, (
         "the persisted transcript is adopted only after the metadata read "
         "recorded the stamp it is checked against"
     )
-    assert "_sessionPersistPromote(sid, _persisted)" in body
+    assert "_sessionPersistPromote(sid, _persisted," in body
     assert "if (!_isCurrentLoad())" in body[lookup_at:lookup_at + 400]
 
 
@@ -239,9 +264,85 @@ def test_prefetch_scheduled_after_sidebar_list():
 
 
 def test_invalidation_and_writes_reach_the_persistent_store():
-    assert "_sessionPersistDelete(sid)" in _function_body(SESSIONS_JS, "_sessionSwitchCacheInvalidate")
+    assert "_sessionPersistDelete(sid, profile)" in _function_body(SESSIONS_JS, "_sessionSwitchCacheInvalidate")
     assert "_sessionPersistSavePayload(sid, msgs, entry.limit, entry.stamp)" in _function_body(SESSIONS_JS, "_sessionSwitchCachePutMessages")
     assert "_sessionPersistSavePayload(" in _function_body(SESSIONS_JS, "_sessionPersistSaveFromMemory")
+
+
+def test_cache_is_cleared_on_session_delete_sign_out_and_profile_switch():
+    delete_body = _function_body(SESSIONS_JS, "deleteSession")
+    assert "_sessionSwitchCacheInvalidate(sid," in delete_body
+    switch_body = _function_body(SESSIONS_JS, "_switchProfileForSessionLoad")
+    assert "_sessionPersistClearAll()" in switch_body
+    panels_js = Path("static/panels.js").read_text(encoding="utf-8")
+    assert "_sessionPersistClearAll()" in _function_body(panels_js, "signOut")
+    assert "_sessionPersistClearAll()" in _function_body(panels_js, "switchToProfile")
+
+
+def test_repaired_database_reopens_at_its_bumped_version():
+    """Repairing a store-less v1 db bumps it to v2; the next page load must
+    open it without asking for version 1 (IndexedDB answers VersionError)."""
+    fake = r"""
+const __dbs = %s;
+const __mkReq = () => ({result: null, onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null});
+function __dbHandle(state){
+  return {
+    version: state.version,
+    objectStoreNames: {contains: (n) => state.stores.indexOf(n) !== -1},
+    createObjectStore: (n) => { state.stores.push(n); },
+    close(){},
+    transaction(){
+      const tx = {oncomplete: null, onerror: null, onabort: null};
+      tx.objectStore = () => ({
+        put(){}, delete(){}, clear(){}, get(){ const r = {}; if (r.onsuccess) r.onsuccess(); return r; },
+        getAll(){ const r = {}; if (r.onsuccess) r.onsuccess(); return r; },
+      });
+      setTimeout(() => { if (tx.oncomplete) tx.oncomplete(); }, 0);
+      return tx;
+    },
+  };
+}
+global.indexedDB = { open(name, ver){
+  const req = __mkReq();
+  setTimeout(() => {
+    const st = __dbs[name];
+    if(!st){ req.onerror && req.onerror(); return; }
+    if(ver !== undefined && ver < st.version){ req.onerror && req.onerror(); return; }
+    if(ver !== undefined && ver > st.version){
+      st.version = ver;
+      req.result = __dbHandle(st);
+      req.onupgradeneeded && req.onupgradeneeded();
+      req.onsuccess && req.onsuccess();
+      return;
+    }
+    req.result = __dbHandle(st);
+    req.onsuccess && req.onsuccess();
+  }, 0);
+  return req;
+} };
+const S = {activeProfile: 'default'};
+"""
+    body = r"""
+(async () => {
+  const db = await _sessionPersistOpen();
+  console.log(JSON.stringify({hasDb: !!db, version: db ? db.version : null, stores: db ? db.objectStoreNames.contains('entries') && db.objectStoreNames.contains('index') : false}));
+})();
+"""
+    cache_src = switch_cache_source(include_persist=True)
+    # First load: a stray store-less v1 database, repaired by bumping to v2.
+    first = _run_node(
+        fake % "{'hermes-session-cache': {version: 1, stores: []}}" + cache_src + body
+    )
+    assert first["hasDb"] is True and first["version"] == 2 and first["stores"] is True
+    # Reload (fresh module, same database map): now at version 2 with the
+    # stores present — the open must adopt that version, not ask for 1.
+    reload = _run_node(
+        fake % "{'hermes-session-cache': {version: 2, stores: ['entries', 'index']}}"
+        + cache_src + body
+    )
+    assert reload["hasDb"] is True and reload["version"] == 2, (
+        "the repaired v2 database must reopen on the next load without a VersionError"
+    )
 
 
 def test_service_worker_still_never_caches_api():

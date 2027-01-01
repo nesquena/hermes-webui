@@ -2720,6 +2720,9 @@ async function _switchProfileForSessionLoad(profile){
     const data=await api('/api/profile/switch',{method:'POST',body:JSON.stringify({name}),timeoutToast:false});
     S.activeProfile=data.active||name;
     S.activeProfileIsDefault=!!data.is_default;
+    // The previous profile's cached transcripts must not stay reachable from
+    // this one (ids are unique only per profile home).
+    if(typeof _sessionPersistClearAll==='function') _sessionPersistClearAll();
     if(typeof _resetCronUnreadForProfileSwitch==='function'){
       _resetCronUnreadForProfileSwitch();
     }
@@ -2816,25 +2819,41 @@ function _sessionSwitchCacheStamp(session){
   return {
     message_count: Number(s.message_count || 0),
     visible_message_count: Number(s.visible_message_count),
+    // messages=0 metadata has no transcript to read timestamps from and falls
+    // back to updated_at, while the messages tail reports the last message
+    // timestamp: after a rename or a metadata-only save the two disagree even
+    // though the transcript did not change. Carry updated_at too and let the
+    // matcher accept either one agreeing.
     last_message_at: Number(s.last_message_at || s.updated_at || 0),
+    updated_at: Number(s.updated_at || 0),
     transcript_generation: Number(s.transcript_generation || 0),
     anchor_scene_updated_at: Number(s.anchor_scene_updated_at || 0),
   };
 }
 
-// Two stamps name the same transcript when the timestamp, the generation and
-// the scene fingerprint agree and one of the two message counts does.
+// Two stamps name the same transcript when the timestamp (either the message
+// timestamp or updated_at) agrees, the generation and the scene fingerprint
+// agree and one of the two message counts does.
 function _sessionSwitchCacheStampMatches(a, b){
   try{
     if(!a || !b) return false;
-    if(Number(a.last_message_at) !== Number(b.last_message_at)) return false;
     if(Number(a.transcript_generation || 0) !== Number(b.transcript_generation || 0)) return false;
     if(Number(a.anchor_scene_updated_at || 0) !== Number(b.anchor_scene_updated_at || 0)) return false;
+    const aUpdated = Number(a.updated_at || 0);
+    const bUpdated = Number(b.updated_at || 0);
+    const timeMatches = Number(a.last_message_at) === Number(b.last_message_at) ||
+      (aUpdated > 0 && aUpdated === bUpdated);
+    if(!timeMatches) return false;
     if(Number(a.message_count) === Number(b.message_count)) return true;
     const aVisible = Number(a.visible_message_count);
     const bVisible = Number(b.visible_message_count);
     return Number.isFinite(aVisible) && Number.isFinite(bVisible) && aVisible === bVisible;
   }catch(_){ return false; }
+}
+
+function _sessionSwitchCacheKey(sid, profile){
+  const p = (typeof profile === 'string' && profile.trim()) ? profile.trim() : 'default';
+  return p + ':' + String(sid || '');
 }
 
 function _sessionSwitchCacheIdle(session){
@@ -2844,18 +2863,28 @@ function _sessionSwitchCacheIdle(session){
     !session.pending_user_message && !session.has_pending_user_message && !session.pending_started_at;
 }
 
-function _sessionSwitchCacheTouch(sid, entry){
-  _sessionSwitchCache.delete(sid);
-  _sessionSwitchCache.set(sid, entry);
+function _sessionSwitchCacheTouch(key, entry){
+  _sessionSwitchCache.delete(key);
+  _sessionSwitchCache.set(key, entry);
   while(_sessionSwitchCache.size > _SESSION_SWITCH_CACHE_MAX){
     const oldest = _sessionSwitchCache.keys().next().value;
     _sessionSwitchCache.delete(oldest);
   }
 }
 
-function _sessionSwitchCacheInvalidate(sid){
-  try{ if(sid) _sessionSwitchCache.delete(sid); }catch(_){}
-  try{ if(sid) _sessionPersistDelete(sid); }catch(_){}
+// Drops this session's copy (every profile's copy of the id, memory and
+// IndexedDB): session ids are unique only per profile home, so the cache can
+// hold two. `profile`, when known, narrows the persistent delete to one key.
+function _sessionSwitchCacheInvalidate(sid, profile){
+  try{
+    if(sid){
+      const suffix = ':' + String(sid);
+      for(const key of Array.from(_sessionSwitchCache.keys())){
+        if(String(key).endsWith(suffix)) _sessionSwitchCache.delete(key);
+      }
+    }
+  }catch(_){}
+  try{ if(sid) _sessionPersistDelete(sid, profile); }catch(_){}
 }
 
 // Called with every fresh metadata payload (loadSession's messages=0 read).
@@ -2865,23 +2894,24 @@ function _sessionSwitchCachePutMeta(sid, data){
   try{
     const session = data && data.session;
     if(!sid || !session || session.session_id !== sid) return;
+    const key = _sessionSwitchCacheKey(sid, session.profile);
     if(!_sessionSwitchCacheIdle(session)){ _sessionSwitchCacheInvalidate(sid); return; }
     const stamp = _sessionSwitchCacheStamp(session);
-    const prev = _sessionSwitchCache.get(sid);
+    const prev = _sessionSwitchCache.get(key);
     if(prev && prev.msgs && _sessionSwitchCacheStampMatches(prev.stamp, stamp)){
       prev.stamp = stamp;
-      _sessionSwitchCacheTouch(sid, prev);
+      _sessionSwitchCacheTouch(key, prev);
       return;
     }
-    _sessionSwitchCacheTouch(sid, {msgs:null, limit:null, stamp});
+    _sessionSwitchCacheTouch(key, {msgs:null, limit:null, stamp});
   }catch(_){}
 }
 
 // Drops the held transcript of an entry (its stamp stays): an explicit
 // force-reload of the session must go to the network for the tail.
-function _sessionSwitchCacheDropMessages(sid){
+function _sessionSwitchCacheDropMessages(sid, profile){
   try{
-    const entry = _sessionSwitchCache.get(sid);
+    const entry = _sessionSwitchCache.get(_sessionSwitchCacheKey(sid, profile));
     if(!entry) return;
     entry.msgs = null;
     entry.limit = null;
@@ -2894,7 +2924,8 @@ function _sessionSwitchCachePutMessages(sid, data, limit){
   try{
     const session = data && data.session;
     if(!sid || !session || session.session_id !== sid) return;
-    const entry = _sessionSwitchCache.get(sid);
+    const key = _sessionSwitchCacheKey(sid, session.profile);
+    const entry = _sessionSwitchCache.get(key);
     if(!entry) return;
     if(!_sessionSwitchCacheIdle(session)){ _sessionSwitchCacheInvalidate(sid); return; }
     if(!_sessionSwitchCacheStampMatches(entry.stamp, _sessionSwitchCacheStamp(session))) return;
@@ -2902,14 +2933,14 @@ function _sessionSwitchCachePutMessages(sid, data, limit){
     if(!msgs) return;
     entry.msgs = msgs;
     entry.limit = limit === undefined ? null : limit;
-    _sessionSwitchCacheTouch(sid, entry);
+    _sessionSwitchCacheTouch(key, entry);
     _sessionPersistSavePayload(sid, msgs, entry.limit, entry.stamp);
   }catch(_){}
 }
 
-function _sessionSwitchCacheMessages(sid, limit){
+function _sessionSwitchCacheMessages(sid, limit, profile){
   try{
-    const entry = _sessionSwitchCache.get(sid);
+    const entry = _sessionSwitchCache.get(_sessionSwitchCacheKey(sid, profile));
     if(!entry || !entry.msgs) return null;
     const entryLimit = entry.limit === undefined ? null : entry.limit;
     const wantLimit = limit === undefined ? null : limit;
@@ -2973,12 +3004,18 @@ function _sessionPersistHasStores(db){
   }catch(_){ return false; }
 }
 
-function _sessionPersistOpen(version){
+function _sessionPersistOpen(){
   if(!_sessionPersistAvailable()) return Promise.resolve(null);
-  if(!version && _sessionPersistDbPromise) return _sessionPersistDbPromise;
+  if(_sessionPersistDbPromise) return _sessionPersistDbPromise;
   const open = (ver) => new Promise((resolve) => {
     try{
-      const req = indexedDB.open(_SESSION_PERSIST_CACHE_DB, ver);
+      // No explicit version on the first open: it adopts whatever version the
+      // database is already at (a repaired one is above 1) instead of asking
+      // for a version lower than the current one, which IndexedDB refuses with
+      // a VersionError.
+      const req = ver === undefined
+        ? indexedDB.open(_SESSION_PERSIST_CACHE_DB)
+        : indexedDB.open(_SESSION_PERSIST_CACHE_DB, ver);
       req.onupgradeneeded = () => {
         try{
           const db = req.result;
@@ -2991,14 +3028,13 @@ function _sessionPersistOpen(version){
       req.onblocked = () => resolve(null);
     }catch(_){ resolve(null); }
   });
-  const p = open(version || 1).then((db) => {
+  const p = open().then((db) => {
     if(!db) return null;
     if(_sessionPersistHasStores(db)) return db;
     // A stray empty database (created without our stores) never upgrades on
     // its own: bump the version once so onupgradeneeded adds them.
     try{ const next = Number(db.version || 1) + 1; db.close(); return open(next); }catch(_){ return null; }
   });
-  if(version) return p;
   _sessionPersistDbPromise = p;
   return p;
 }
@@ -3040,15 +3076,21 @@ function _sessionPersistSavePayload(sid, msgs, limit, stamp){
     if(!stamp || !_sessionSwitchCacheStampMatches(stamp, _sessionSwitchCacheStamp(msgs.session))) return false;
     const msgsCopy = _sessionSwitchCacheClone(msgs);
     if(!msgsCopy) return false;
+    const key = _sessionSwitchCacheKey(sid, msgsCopy.session.profile);
     const payload = {
-      sid,
+      sid: key,
+      sessionId: sid,
+      profile: msgsCopy.session.profile || 'default',
       msgs: msgsCopy,
       limit: limit === undefined ? null : limit,
       stamp: _sessionSwitchCacheStamp(msgsCopy.session),
     };
     const bytes = _sessionPersistSize(payload);
     if(!bytes || bytes > _SESSION_PERSIST_CACHE_BYTES) return false;
-    const row = {sid, savedAt: Date.now(), bytes, stamp: payload.stamp};
+    const row = {
+      sid: key, sessionId: sid, profile: payload.profile,
+      savedAt: Date.now(), bytes, stamp: payload.stamp,
+    };
     _sessionPersistRequestStorage();
     void _sessionPersistTx('readwrite', (h) => {
       h.entries.put(payload);
@@ -3067,9 +3109,9 @@ function _sessionPersistSavePayload(sid, msgs, limit, stamp){
   }catch(_){ return false; }
 }
 
-function _sessionPersistSaveFromMemory(sid){
+function _sessionPersistSaveFromMemory(sid, profile){
   try{
-    const entry = _sessionSwitchCache.get(sid);
+    const entry = _sessionSwitchCache.get(_sessionSwitchCacheKey(sid, profile));
     if(!entry || !entry.msgs) return false;
     return _sessionPersistSavePayload(
       sid, entry.msgs,
@@ -3079,10 +3121,31 @@ function _sessionPersistSaveFromMemory(sid){
   }catch(_){ return false; }
 }
 
-function _sessionPersistDelete(sid){
+function _sessionPersistDelete(sid, profile){
   try{
     if(!sid) return;
-    void _sessionPersistTx('readwrite', (h) => { h.entries.delete(sid); h.index.delete(sid); });
+    if(profile === undefined){
+      // No profile at hand: drop every profile's copy of this session id.
+      void _sessionPersistIndexAll().then((rows) => {
+        const keys = Object.keys(rows || {}).filter((k) => rows[k] && rows[k].sessionId === sid);
+        if(!keys.length) return;
+        return _sessionPersistTx('readwrite', (h) => {
+          keys.forEach((k) => { h.entries.delete(k); h.index.delete(k); });
+        });
+      });
+      return;
+    }
+    const key = _sessionSwitchCacheKey(sid, profile);
+    void _sessionPersistTx('readwrite', (h) => { h.entries.delete(key); h.index.delete(key); });
+  }catch(_){}
+}
+
+// Drops the whole on-device copy (every profile): signing out or switching
+// profile must not leave another account's transcripts behind.
+function _sessionPersistClearAll(){
+  try{ _sessionSwitchCache.clear(); }catch(_){}
+  try{
+    void _sessionPersistTx('readwrite', (h) => { h.entries.clear(); h.index.clear(); });
   }catch(_){}
 }
 
@@ -3128,18 +3191,20 @@ async function _sessionPersistIndexAll(){
 
 // Async lookup used after the fresh metadata read of a switch put the entry's
 // stamp in place: returns the stored transcript only while it still carries
-// that stamp.
-async function _sessionPersistLookup(sid){
+// that stamp and belongs to the same profile.
+async function _sessionPersistLookup(sid, profile){
   try{
     if(!sid) return null;
-    const entry = _sessionSwitchCache.get(sid);
+    const key = _sessionSwitchCacheKey(sid, profile);
+    const entry = _sessionSwitchCache.get(key);
     if(!entry || !entry.stamp) return null;
     const stored = await _sessionPersistTx('readonly', (h) => {
-      const req = h.entries.get(sid);
+      const req = h.entries.get(key);
       req.onsuccess = () => h.set(req.result || null);
     });
-    if(!stored || stored.sid !== sid || !stored.msgs) return null;
+    if(!stored || stored.sid !== key || !stored.msgs) return null;
     if(!stored.msgs.session || stored.msgs.session.session_id !== sid) return null;
+    if(_sessionSwitchCacheKey(sid, stored.msgs.session.profile) !== key) return null;
     if(!_sessionSwitchCacheStampMatches(stored.stamp, entry.stamp)) return null;
     return stored;
   }catch(_){ return null; }
@@ -3147,16 +3212,17 @@ async function _sessionPersistLookup(sid){
 
 // Fills the transcript half of the entry the fresh metadata read created, and
 // returns it; anything whose stamp moved is refused.
-function _sessionPersistPromote(sid, stored){
+function _sessionPersistPromote(sid, stored, profile){
   try{
     if(!sid || !stored || !stored.msgs) return null;
-    const entry = _sessionSwitchCache.get(sid);
+    const key = _sessionSwitchCacheKey(sid, profile);
+    const entry = _sessionSwitchCache.get(key);
     if(!entry || !_sessionSwitchCacheStampMatches(stored.stamp, entry.stamp)) return null;
     const msgs = _sessionSwitchCacheClone(stored.msgs);
     if(!msgs || !msgs.session) return null;
     entry.msgs = msgs;
     entry.limit = stored.limit === undefined ? null : stored.limit;
-    _sessionSwitchCacheTouch(sid, entry);
+    _sessionSwitchCacheTouch(key, entry);
     return entry;
   }catch(_){ return null; }
 }
@@ -3185,8 +3251,9 @@ function _sessionPersistPrefetchCandidates(){
 
 async function _sessionPersistPrefetchOne(session){
   const sid = session && session.session_id;
-  if(!sid || _sessionPersistPrefetchInFlight.has(sid)) return;
-  _sessionPersistPrefetchInFlight.add(sid);
+  const key = _sessionSwitchCacheKey(sid, session && session.profile);
+  if(!sid || _sessionPersistPrefetchInFlight.has(key)) return;
+  _sessionPersistPrefetchInFlight.add(key);
   const quiet = {timeoutToast:false, redirect401:false, retries:0};
   try{
     const meta = await api(`/api/session?session_id=${encodeURIComponent(sid)}&messages=0&resolve_model=0`, quiet);
@@ -3194,7 +3261,8 @@ async function _sessionPersistPrefetchOne(session){
     if(!_sessionSwitchCacheIdle(meta.session)) return;
     // The row may have drained or the user may have opened it since the queue
     // was built; the memory entry (if any) is the fresher copy then.
-    if(_sessionSwitchCache.get(sid)) { _sessionPersistSaveFromMemory(sid); return; }
+    const metaKey = _sessionSwitchCacheKey(sid, meta.session.profile);
+    if(_sessionSwitchCache.get(metaKey)) { _sessionPersistSaveFromMemory(sid, meta.session.profile); return; }
     const reloadLimit = (typeof _messageReloadLimitForSession === 'function') ? _messageReloadLimitForSession(sid) : null;
     const msgLimitMax = (typeof _msgLimitMax === 'number') ? _msgLimitMax : 0;
     const bounded = (reloadLimit && msgLimitMax && reloadLimit <= msgLimitMax) ? reloadLimit : null;
@@ -3208,7 +3276,7 @@ async function _sessionPersistPrefetchOne(session){
     _sessionPersistSavePayload(sid, msgs, bounded, _sessionSwitchCacheStamp(meta.session));
   }catch(_){
   }finally{
-    _sessionPersistPrefetchInFlight.delete(sid);
+    _sessionPersistPrefetchInFlight.delete(key);
   }
 }
 
@@ -3221,7 +3289,7 @@ async function _sessionPersistPrefetchRun(){
   try{
     const stored = await _sessionPersistIndexAll();
     const candidates = _sessionPersistPrefetchCandidates().filter((s) => {
-      const row = stored[s.session_id];
+      const row = stored[_sessionSwitchCacheKey(s.session_id, s.profile)];
       if(!row || !row.stamp) return true;
       return !_sessionSwitchCacheStampMatches(row.stamp, _sessionSwitchCacheStamp(s));
     });
@@ -3506,18 +3574,18 @@ async function loadSession(sid){
     if (forceReload) {
       // An explicit refresh is never answered from the cache: drop the held
       // transcript (the fetch below stores the fresh one under this stamp).
-      _sessionSwitchCacheDropMessages(sid);
+      _sessionSwitchCacheDropMessages(sid, data.session && data.session.profile);
     } else if (_sessionPersistAvailable()) {
       // The on-device transcript copy of a conversation seen before a reload
       // (phone PWA relaunch) survives in IndexedDB; it is adopted only while
       // it still carries the stamp the fresh metadata just read. Skipped where
       // there is no IndexedDB at all, so that path keeps its sync shape.
-      const _persisted = await _sessionPersistLookup(sid);
+      const _persisted = await _sessionPersistLookup(sid, data.session && data.session.profile);
       if (!_isCurrentLoad()) {
         _rearmActiveSessionStream();
         return;
       }
-      if (_persisted) _sessionPersistPromote(sid, _persisted);
+      if (_persisted) _sessionPersistPromote(sid, _persisted, data.session && data.session.profile);
     }
   } catch(e) {
     const metadataErrorStatus=e.status;
@@ -4924,7 +4992,7 @@ async function _ensureMessagesLoaded(sid, opts) {
   // The metadata read of this load validated the entry's stamp; a transcript
   // still held under that stamp is served instead of fetching the tail again.
   if (!opts.force) {
-    const cachedMessages = _sessionSwitchCacheMessages(sid, boundedReloadLimit);
+    const cachedMessages = _sessionSwitchCacheMessages(sid, boundedReloadLimit, S.session && S.session.profile);
     if (cachedMessages) { data = cachedMessages; _servedFromSwitchCache = true; }
   }
   try {
@@ -13216,6 +13284,8 @@ async function deleteSession(sid, beforeDelete=null){
   const cleanupFailed=!!(response&&response.state_db_cleanup_failed);
   _forgetComposerDraftLocalFallback(sid);
   if(typeof _clearPersistedSessionQueue==='function') _clearPersistedSessionQueue(sid);
+  // A deleted session must not come back from the on-device transcript copy.
+  _sessionSwitchCacheInvalidate(sid, (session && session.profile) || (typeof S !== 'undefined' && S && S.activeProfile));
   if(!optimisticRendered){
     _pendingSessionReflowPositions=reflowPositions;
     _optimisticallyRemoveSessionFromList(sid);

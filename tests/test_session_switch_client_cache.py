@@ -55,6 +55,7 @@ _CACHE_FUNCTIONS = [
     "_sessionSwitchCacheClone",
     "_sessionSwitchCacheStamp",
     "_sessionSwitchCacheStampMatches",
+    "_sessionSwitchCacheKey",
     "_sessionSwitchCacheIdle",
     "_sessionSwitchCacheTouch",
     "_sessionSwitchCacheInvalidate",
@@ -142,6 +143,22 @@ _sessionSwitchCachePutMeta('s2', meta({session_id: 's2'}));
 _sessionSwitchCachePutMessages('s2', msgs({session_id: 's2', last_message_at: 9999}), 30);
 RESULT.mismatchedTailNotStored = _sessionSwitchCacheMessages('s2', 30);
 
+// The same session id under two profiles is two entries: a lookup for one
+// profile never answers with another profile's transcript.
+_sessionSwitchCachePutMeta('dup', meta({session_id: 'dup', profile: 'ada'}));
+_sessionSwitchCachePutMessages('dup', msgs({session_id: 'dup', profile: 'ada'}), 30);
+RESULT.profileIsolated = _sessionSwitchCacheMessages('dup', 30, 'default') === null &&
+  !!_sessionSwitchCacheMessages('dup', 30, 'ada');
+
+// After a rename the metadata read reports updated_at while the tail still
+// carries the last message timestamp: updated_at agreeing keeps the copy.
+_sessionSwitchCachePutMeta('ren', meta({session_id: 'ren', last_message_at: 2500, updated_at: 2500}));
+_sessionSwitchCachePutMessages('ren', msgs({session_id: 'ren', last_message_at: 2000, updated_at: 2500}), 30);
+RESULT.renameTimestampMatch = !!_sessionSwitchCacheMessages('ren', 30);
+// ... and a real new message moves updated_at and the counts: dropped.
+_sessionSwitchCachePutMeta('ren', meta({session_id: 'ren', message_count: 5, visible_message_count: 5, last_message_at: 3000, updated_at: 3000}));
+RESULT.renameNewMessageDropped = _sessionSwitchCacheMessages('ren', 30) === null;
+
 // A live session is never cached, and a metadata read of one evicts the entry.
 _sessionSwitchCachePutMeta('s3', meta({session_id: 's3'}));
 _sessionSwitchCachePutMessages('s3', msgs({session_id: 's3'}), 30);
@@ -159,8 +176,8 @@ for (let i = 2; i <= 12; i++) {
 }
 RESULT.size = _sessionSwitchCache.size;
 RESULT.max = _SESSION_SWITCH_CACHE_MAX;
-RESULT.oldestEvicted = _sessionSwitchCache.has('s2') === false && _sessionSwitchCache.has('s1') === false;
-RESULT.newestKept = _sessionSwitchCache.has('sx12') === true;
+RESULT.oldestEvicted = _sessionSwitchCache.has('default:s2') === false && _sessionSwitchCache.has('default:s1') === false;
+RESULT.newestKept = _sessionSwitchCache.has('default:sx12') === true;
 """
     out = _run_node(_build_node_probe(probe))
     assert out["beforeMessages"] is None
@@ -177,6 +194,9 @@ RESULT.newestKept = _sessionSwitchCache.has('sx12') === true;
     assert out["droppedOnAnchorScene"] is None
     assert out["visibleStillMatches"] is True
     assert out["mismatchedTailNotStored"] is None
+    assert out["profileIsolated"] is True
+    assert out["renameTimestampMatch"] is True
+    assert out["renameNewMessageDropped"] is True
     assert out["storedIdle"] is True
     assert out["livePutEvicts"] is None
     assert out["liveMetaEvicts"] is None
@@ -212,11 +232,11 @@ def test_load_session_always_fetches_metadata_before_serving_the_transcript():
     assert fetch_at < put_meta_at
     # The persistent copy is looked up only after the metadata read validated
     # the entry's stamp.
-    assert put_meta_at < body.find("await _sessionPersistLookup(sid)")
-    assert "if (_persisted) _sessionPersistPromote(sid, _persisted);" in body
-    assert "if (!_isCurrentLoad())" in body[body.find("await _sessionPersistLookup(sid)"):][:400]
+    assert put_meta_at < body.find("await _sessionPersistLookup(sid,")
+    assert "if (_persisted) _sessionPersistPromote(sid, _persisted," in body
+    assert "if (!_isCurrentLoad())" in body[body.find("await _sessionPersistLookup(sid,"):][:400]
     # A forced load never answers from the cache.
-    drop_at = body.find("_sessionSwitchCacheDropMessages(sid)")
+    drop_at = body.find("_sessionSwitchCacheDropMessages(sid, ")
     assert drop_at != -1 and "if (forceReload) {" in body[put_meta_at:drop_at]
 
 
@@ -232,7 +252,7 @@ def test_load_session_keeps_the_deferred_model_probe():
 
 def test_ensure_messages_loaded_serves_from_cache_and_stores_fetch():
     body = _function_body(SESSIONS_JS, "_ensureMessagesLoaded")
-    assert "_sessionSwitchCacheMessages(sid, boundedReloadLimit)" in body
+    assert "_sessionSwitchCacheMessages(sid, boundedReloadLimit, " in body
     assert "if (!opts.force) {" in body
     assert "if (!_servedFromSwitchCache) {" in body
     assert "_sessionSwitchCachePutMessages(sid, data, boundedReloadLimit);" in body

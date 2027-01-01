@@ -939,6 +939,28 @@ Session management:
     deleteSession(sid)    POST /api/session/delete, handle active/inactive cases correctly
     renderSessionList()   GET /api/sessions, rebuild #sessionList DOM
 
+Session switch cache (5.3.1):
+    loadSession() always awaits the metadata `GET /api/session?...messages=0&resolve_model=0`:
+    that read is the authority for the session on screen (the pending window of a
+    switch) and carries the stamp the transcript is checked against. The transcript
+    tail (`messages=1`) is cached twice — an in-memory LRU of 8 (_sessionSwitchCache)
+    and an IndexedDB copy (`hermes-session-cache`, stores `entries` + `index`) that
+    survives a reload or a PWA relaunch.
+      Key         profile:session_id (ids are unique only per profile home)
+      Stamp       message_count, visible_message_count, last_message_at or updated_at,
+                  transcript_generation, anchor_scene_updated_at; the tail is served
+                  only while the fresh metadata read carries the same stamp
+      Scope       server-idle sessions only; a streaming/pending row evicts the entry
+      Bounds      8 in memory; 60 entries / 32 MB on disk, trimmed from the index rows
+                  after each save (half caps after a quota refusal);
+                  navigator.storage.persist() asked once per page load
+      Prefetch    after each sidebar list payload, 1.5 s later, 2 workers (skipped
+                  while the tab is hidden), up to 40 unfinished conversations of the
+                  active profile
+      Cleanup     deleteSession() invalidates the entry; _sessionPersistClearAll()
+                  drops memory + IndexedDB on sign-out and profile switch; fail-open
+                  without IndexedDB (the memory cache alone runs)
+
 Chat:
     send()                Main action: upload files, POST /api/chat/start, open EventSource
     uploadPendingFiles()  Upload each file in S.pendingFiles, return filenames array

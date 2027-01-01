@@ -7865,6 +7865,9 @@ async function switchToProfile(name) {
     if (typeof _clearEmptyComposerModelOverride === 'function') _clearEmptyComposerModelOverride();
     S.activeProfile = data.active || name;
     S.activeProfileIsDefault = !!data.is_default;
+    // Drop the previous profile's cached transcripts (ids collide across
+    // profile homes) before the new profile's list renders.
+    if (typeof _sessionPersistClearAll === 'function') _sessionPersistClearAll();
     // The switch's optimistic chip already claims the new profile, but the
     // localStorage hidden_tabs / tab_order mirror still holds the PREVIOUS
     // profile's snapshot until _refreshProfileSwitchBackground()'s
@@ -14357,6 +14360,7 @@ async function saveSettings(andClose){
 
 async function signOut(){
   try{
+    if (typeof _sessionPersistClearAll === 'function') _sessionPersistClearAll();
     const response=await api('/api/auth/logout',{method:'POST',body:'{}'});
     window.location.href=response.trusted_logout_url||'login';
   }catch(e){
