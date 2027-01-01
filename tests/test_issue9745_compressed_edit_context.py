@@ -1,7 +1,12 @@
 """Editing before the kept tail of a compressed chat must not leave stale context (#9745)."""
 
 from api.models import Session
-from api.session_ops import truncate_context_for_display_keep, truncate_session_at_keep
+from api.session_ops import (
+    apply_regeneration_plan,
+    plan_regeneration,
+    truncate_context_for_display_keep,
+    truncate_session_at_keep,
+)
 from api.streaming import _session_context_messages
 
 
@@ -140,6 +145,45 @@ def test_edit_before_compressed_kept_tail_with_ambiguous_unkept_match():
 
     assert [m["content"] for m in session.context_messages] == ["P1", "R1"]
     assert [m["content"] for m in _session_context_messages(session)] == ["P1", "R1"]
+
+
+def test_regeneration_drops_stale_compressed_context_before_kept_tail():
+    session = Session(
+        session_id="compressed-9745-regenerate",
+        messages=[
+            {"role": "user", "content": "P1", "id": "p1", "timestamp": 1.0, "_source": "webui"},
+            {"role": "assistant", "content": "R1", "id": "r1", "timestamp": 2.0},
+            {"role": "user", "content": "P2", "id": "p2", "timestamp": 3.0, "_source": "webui"},
+            {"role": "assistant", "content": "R2", "id": "r2", "timestamp": 4.0},
+            {
+                "role": "user",
+                "content": "P3 edited",
+                "id": "p3-new",
+                "timestamp": 5.5,
+                "_source": "webui",
+            },
+            {"role": "assistant", "content": "R3", "id": "r3", "timestamp": 6.0},
+        ],
+        context_messages=[
+            {"role": "user", "content": "[CONTEXT SUMMARY]: summary of P1..R2", "id": "summary-1"},
+            {"role": "user", "content": "P3", "id": "p3", "timestamp": 5.0},
+            {"role": "assistant", "content": "R3", "id": "r3", "timestamp": 6.0},
+        ],
+    )
+    plan = plan_regeneration(session)
+
+    applied, retained_context_user = apply_regeneration_plan(
+        session,
+        plan,
+        return_context_user=True,
+    )
+
+    assert applied
+    expected = ["P1", "R1", "P2", "R2", "P3 edited"]
+    assert [m["content"] for m in session.messages] == expected
+    assert [m["content"] for m in session.context_messages] == expected
+    assert [m["content"] for m in _session_context_messages(session)] == expected
+    assert retained_context_user is session.context_messages[-1]
 
 
 def test_default_alignment_preserves_unmatched_summary_fallback():

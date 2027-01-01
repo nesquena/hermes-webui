@@ -183,8 +183,19 @@ def apply_regeneration_plan(
         rows,
         plan.truncation_boundary,
         return_boundary_index=True,
+        drop_when_only_unkept_match=True,
     )
-    session.context_messages = prepared_context if prepared_context or not context else context[: plan.truncation_boundary]
+    if context and not prepared_context and session.messages:
+        # Match truncate_session_at_keep's rebuild path: a regeneration that
+        # cuts before stale compressed context must not restore removed rows.
+        session.context_messages = copy.deepcopy(session.messages)
+        context_boundary_index = len(session.context_messages) - 1
+    else:
+        session.context_messages = (
+            prepared_context
+            if prepared_context or not context
+            else context[: plan.truncation_boundary]
+        )
     retained_context_user = None
     if context_boundary_index is not None:
         for context_row in reversed(session.context_messages[: context_boundary_index + 1]):
@@ -1036,6 +1047,16 @@ def truncate_context_for_display_keep(
             last_kept = matches[keep - 1]
         first_unkept = matches[keep]
         if first_unkept is not None:
+            if drop_when_only_unkept_match and not any(
+                matches[i] is not None or ambiguous_matches[i] is not None
+                for i in range(keep)
+            ):
+                from api.streaming import _replay_user_row_is_compaction_carrier
+                if any(
+                    not _replay_user_row_is_compaction_carrier(row)
+                    for row in ctx[:first_unkept]
+                ):
+                    return _result([])
             if (
                 last_kept is not None
                 and isinstance(msgs[keep - 1], dict)
