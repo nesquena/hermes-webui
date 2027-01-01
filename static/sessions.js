@@ -13307,7 +13307,7 @@ async function deleteSession(sid, beforeDelete=null){
   _forgetComposerDraftLocalFallback(sid);
   if(typeof _clearPersistedSessionQueue==='function') _clearPersistedSessionQueue(sid);
   // A deleted session must not come back from the on-device transcript copy.
-  _sessionSwitchCacheInvalidate(sid, (session && session.profile) || (typeof S !== 'undefined' && S && S.activeProfile));
+  if(typeof _sessionSwitchCacheInvalidate==='function') _sessionSwitchCacheInvalidate(sid, (session && session.profile) || (typeof S !== 'undefined' && S && S.activeProfile));
   if(!optimisticRendered){
     _pendingSessionReflowPositions=reflowPositions;
     _optimisticallyRemoveSessionFromList(sid);
