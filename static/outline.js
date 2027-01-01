@@ -75,6 +75,43 @@ function _ensureOutlineMessagesLoaded(sid) {
   });
 }
 
+// Last compact-outline payload, so a renderMessages() re-render while the
+// transcript is still windowed keeps showing the FULL jump-target list (the
+// server outline endpoint's indices) instead of collapsing to the loaded tail.
+let _outlineCompactCache = null;  // {sid, entries:[{rawIdx,label,excerpt}]}
+
+// Compact outline fetch (#outline-perf): returns [{rawIdx,label,excerpt}] from
+// the server's outline=1 endpoint — which reuses the merged transcript's own
+// indices — or null when the endpoint is unavailable, so the caller falls back
+// to the old blocking full-transcript load. Avoids pulling the multi-MB
+// transcript just to list user messages.
+function _fetchOutlineEntries(sid) {
+  if (!sid || typeof api !== 'function') return Promise.resolve(null);
+  return api('/api/session?session_id=' + encodeURIComponent(sid) +
+      '&messages=1&resolve_model=0&outline=1', {timeoutMs:30000})
+    .then(function(data) {
+      if (!data || !data.session || !Array.isArray(data.session.outline)) return null;
+      return data.session.outline.map(function(e) {
+        return { rawIdx: e.idx, label: e.label, excerpt: e.excerpt };
+      });
+    })
+    .catch(function() { return null; });
+}
+
+// Warms the full transcript in the BACKGROUND after the outline renders from the
+// compact endpoint, so the first jump scroll lands instantly. Produces the same
+// end state the old blocking _ensureOutlineMessagesLoaded did (full S.messages,
+// transcript DOM untouched until a jump re-renders it). Best-effort; never blocks
+// the panel. Skipped while a turn is streaming (jumps are deferred then anyway).
+function _warmFullTranscriptForOutline(sid) {
+  if (!sid || S.busy || S.activeStreamId) return;
+  if (typeof _messagesTruncated !== 'undefined' && !_messagesTruncated) return;
+  if (typeof _ensureAllMessagesLoaded !== 'function') return;
+  _ensureAllMessagesLoaded().then(function() {
+    if (S.session && S.session.session_id === sid) _expandOutlineRenderWindow();
+  }).catch(function() {});
+}
+
 // Extracts the first 60 visible characters from a message content value.
 function _excerptText(content) {
   let text = '';
@@ -315,7 +352,9 @@ function _buildEntries() {
 }
 
 // Renders the panel body.  Called every time the panel opens or session changes.
-function _renderPanel() {
+// `prebuilt` (optional) is an entry list from the compact outline=1 endpoint;
+// when absent the panel falls back to building from the loaded transcript.
+function _renderPanel(prebuilt) {
   const panel = document.getElementById('outlinePanel');
   if (!panel) return;
 
@@ -328,14 +367,28 @@ function _renderPanel() {
     return;
   }
 
-  if (!S.messages) {
-    panel.innerHTML = '<p class="outline-empty">' + t('outline_loading') + '</p>';
-    _outlineSid = sid;
-    return;
-  }
-
   _outlineSid = sid;
-  const entries = _buildEntries();
+
+  // Entry source precedence:
+  //  1. Explicitly passed entries (the open path fetched outline=1) — the
+  //     server's merged-view indices, authoritative even when empty.
+  //  2. The cached compact outline while the transcript is still windowed, so a
+  //     renderMessages() re-render keeps the FULL jump-target list instead of
+  //     collapsing to the loaded tail until the background warm fills S.messages.
+  //  3. Build from the loaded transcript (the original path; correct once the
+  //     full transcript is resident).
+  let entries;
+  if (Array.isArray(prebuilt)) {
+    entries = prebuilt;
+  } else if (_outlineCompactCache && _outlineCompactCache.sid === sid &&
+             (typeof _messagesTruncated === 'undefined' || _messagesTruncated)) {
+    entries = _outlineCompactCache.entries;
+  } else if (!S.messages) {
+    panel.innerHTML = '<p class="outline-empty">' + t('outline_loading') + '</p>';
+    return;
+  } else {
+    entries = _buildEntries();
+  }
 
   if (!entries.length) {
     panel.innerHTML = '<p class="outline-empty">' + t('outline_empty') + '</p>';
@@ -378,11 +431,25 @@ function toggleOutlinePanel() {
     const sid = _currentSid();
     const panel = document.getElementById('outlinePanel');
     if (panel) panel.innerHTML = '<p class="outline-empty">' + t('outline_loading') + '</p>';
-    _ensureOutlineMessagesLoaded(sid).then(function() {
+    // Fast path: the compact outline=1 endpoint returns every user message's
+    // index + excerpt without pulling the full transcript, so the panel renders
+    // immediately. The full transcript is then warmed in the background (same
+    // end state the old blocking load produced) so the first jump lands instantly.
+    _fetchOutlineEntries(sid).then(function(entries) {
       if (!_panelOpen || _currentSid() !== sid) return;
-      _renderPanel();
-      // Keep rendered data fresh after every renderMessages() call.
-      _outlineSid = _currentSid();
+      if (Array.isArray(entries)) {
+        _outlineCompactCache = {sid: sid, entries: entries};
+        _renderPanel(entries);
+        _warmFullTranscriptForOutline(sid);
+        return;
+      }
+      // Fallback: endpoint unavailable — old blocking full-load path.
+      _ensureOutlineMessagesLoaded(sid).then(function() {
+        if (!_panelOpen || _currentSid() !== sid) return;
+        _renderPanel();
+        // Keep rendered data fresh after every renderMessages() call.
+        _outlineSid = _currentSid();
+      });
     });
   } else {
     wrapper.hidden = true;

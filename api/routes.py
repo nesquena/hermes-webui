@@ -17689,6 +17689,15 @@ def _handle_session_get(handler, parsed) -> bool:
         msg_before = int(_msg_before) if _msg_before else None
     except (ValueError, TypeError):
         msg_before = None
+    # ?outline=1 — return a compact conversation-outline payload (each user
+    # message's index + a short redacted excerpt) instead of the full merged
+    # transcript. The floating outline panel only needs that list to render jump
+    # targets; pulling msg_limit=all for it forces a multi-MB download+parse on
+    # the panel's first open of a large session. Reuses the already-computed
+    # ``_all_msgs`` (the SAME merged view the transcript renders, so outline
+    # indices line up with jump targets exactly). Use WITHOUT msg_limit so the
+    # merged list is complete. See the outline branch near the response build.
+    _outline_mode = query.get("outline", ["0"])[0] == "1"
     msg_limit, _msg_limit_explicit_all = _resolve_effective_msg_limit(
         _raw_msg_limit,
     )
@@ -18074,6 +18083,55 @@ def _handle_session_get(handler, parsed) -> bool:
                 )
             except (TypeError, ValueError):
                 _merged_last_message_at = 0
+        # ?outline=1 — compact conversation-outline payload (see the query-parse
+        # note above). Returns one {idx, label, excerpt} per user message with
+        # content, reusing the already-computed full merged ``_all_msgs`` so the
+        # indices are exactly the transcript's (jump targets line up). Excerpts
+        # are redacted like any other surfaced text; redacting a bounded prefix
+        # is vastly cheaper than redacting the whole transcript. Skips the full
+        # transcript serialization + download entirely.
+        if _outline_mode and load_messages:
+            from api.helpers import _redact_text
+            from api.config import load_settings as _load_settings_outline
+            _outline_redact = bool(_load_settings_outline().get("api_redact_enabled", True))
+            _outline_entries = []
+            _outline_user_n = 0
+            for _oi, _om in enumerate(_all_msgs):
+                if not isinstance(_om, dict) or _om.get("role") != "user":
+                    continue
+                _oc = _om.get("content")
+                if isinstance(_oc, list):
+                    _otext = " ".join(
+                        str(_p.get("text") or _p.get("content") or "")
+                        for _p in _oc
+                        if isinstance(_p, dict) and _p.get("type") == "text"
+                    )
+                else:
+                    _otext = str(_oc or "")
+                _otext = " ".join(_otext.split())
+                if not _otext:
+                    continue
+                _outline_user_n += 1
+                # Redact a bounded prefix (excerpt window + secret margin), then
+                # trim to the panel's 60-char excerpt. Any secret landing inside
+                # the visible window is fully within the prefix, so it is scrubbed.
+                _oprefix = _redact_text(_otext[:240], _enabled=_outline_redact)
+                _oprefix = " ".join(_oprefix.split())
+                _oexcerpt = _oprefix[:60] + ("…" if len(_oprefix) > 60 else "")
+                _outline_entries.append({
+                    "idx": _oi,
+                    "label": _outline_user_n,
+                    "excerpt": _oexcerpt,
+                })
+            if _diag:
+                _diag.finish()
+            return j(handler, {
+                "session": {
+                    "session_id": sid,
+                    "outline": _outline_entries,
+                    "message_count": _merged_message_count,
+                }
+            })
         active_stream_ids = _active_stream_ids()
         try:
             compact_session = s.compact(
