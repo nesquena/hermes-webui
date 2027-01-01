@@ -107,7 +107,12 @@ function _warmFullTranscriptForOutline(sid) {
   if (!sid || S.busy || S.activeStreamId) return;
   if (typeof _messagesTruncated !== 'undefined' && !_messagesTruncated) return;
   if (typeof _ensureAllMessagesLoaded !== 'function') return;
-  _ensureAllMessagesLoaded().then(function() {
+  // rejectIfStale: if the reader sends/completes a turn while this background
+  // full-history load is in flight, a late snapshot must not overwrite the live
+  // S.messages (otherwise a just-sent prompt or newly completed reply vanishes).
+  // Mirrors the jump path's guard; a stale resolve (false) leaves the transcript alone.
+  _ensureAllMessagesLoaded({ rejectIfStale: true }).then(function(loaded) {
+    if (loaded === false) return;
     if (S.session && S.session.session_id === sid) _expandOutlineRenderWindow();
   }).catch(function() {});
 }

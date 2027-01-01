@@ -18112,12 +18112,15 @@ def _handle_session_get(handler, parsed) -> bool:
                 if not _otext:
                     continue
                 _outline_user_n += 1
-                # Redact a bounded prefix (excerpt window + secret margin), then
-                # trim to the panel's 60-char excerpt. Any secret landing inside
-                # the visible window is fully within the prefix, so it is scrubbed.
-                _oprefix = _redact_text(_otext[:240], _enabled=_outline_redact)
-                _oprefix = " ".join(_oprefix.split())
-                _oexcerpt = _oprefix[:60] + ("…" if len(_oprefix) > 60 else "")
+                # Redact the FULL message before trimming. Cutting a prefix first
+                # can sever a long secret's closing marker (e.g. a private-key
+                # block), which the block redactor needs to recognize it — that
+                # would leak the fragment into the excerpt. Redact-then-trim
+                # scrubs any secret regardless of length. Still bounded to user
+                # messages only; the full-transcript serialization is skipped.
+                _oredacted = _redact_text(_otext, _enabled=_outline_redact)
+                _oredacted = " ".join(_oredacted.split())
+                _oexcerpt = _oredacted[:60] + ("…" if len(_oredacted) > 60 else "")
                 _outline_entries.append({
                     "idx": _oi,
                     "label": _outline_user_n,

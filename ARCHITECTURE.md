@@ -1835,6 +1835,16 @@ Complete list of all HTTP endpoints as of Sprint 1 (v0.3).
                                metadata. Outline jump and jump-to-start opt in to the
                                full transcript via the explicit `msg_limit=all`
                                escape hatch. See #7310 / #7625 / #7628.
+                               The floating outline panel instead fetches a
+                               compact `outline=1` payload — one `{idx,label,
+                               excerpt}` per user message, redacted, reusing the
+                               merged transcript's own indices so jump targets
+                               line up exactly — so opening the panel no longer
+                               pulls the full transcript. It warms the full
+                               transcript in the background afterward (guarded by
+                               `rejectIfStale`) and falls back to the blocking
+                               `msg_limit=all` load only when the compact endpoint
+                               is unavailable.
                                `messages=0` returns metadata without constructing
                                canonical regeneration state or emitting
                                `regeneration_revision`. Existing summary reads
