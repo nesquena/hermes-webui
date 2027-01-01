@@ -196,7 +196,7 @@ slot so the next reader retries from scratch.
 | `invalidate_models_cache(delete_disk=False)` (`POST /api/profile/switch`) | dropped | kept |
 | `invalidate_provider_models_cache(provider_id)` | dropped | **deleted** |
 | `_get_fresh_memory_models_cache()` on fingerprint mismatch / invalid shape | dropped | untouched |
-| config-reload branch in `get_available_models()` | dropped | deleted by `_refresh_config_cache()` only when the *same* `config.yaml` path was already loaded and changed; a first load or path change (per-client switch) keeps it |
+| config-reload branch in `get_available_models()` | dropped | deleted by `_refresh_config_cache()` only when the *same* `config.yaml` target (matched via `_config_file_identity()` and `_same_config_target(_old_cfg_identity, _new_cfg_identity)`, covering symlinks, relative/`..` spellings, and hardlink aliases; `_same_config_file()` is the fallback in `_matches_cached_config_file()`) was already loaded and changed; a first load or switch to a different config file keeps it |
 
 The switch keeps the disk snapshot because it is keyed per profile and
 `_is_loadable_disk_cache()` rejects it unless every axis above matches, so any
@@ -310,5 +310,5 @@ code.
 
 ## References
 
-Issues/PRs: #2443, #7540, #7556, #7558, #7723, #8302. RCAs: `t_d127953d`,
+Issues/PRs: #2443, #7540, #7556, #7558, #7723, #8302, #9342. RCAs: `t_d127953d`,
 `t_16551f61`.
