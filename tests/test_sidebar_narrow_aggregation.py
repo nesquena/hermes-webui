@@ -71,7 +71,7 @@ def test_wide_metadata_does_not_spill_per_message(tmp_path, monkeypatch, record_
 
 
 @pytest.mark.parametrize("limit", [None, 20])
-def test_equal_activity_retains_grouped_session_id_order(tmp_path, limit):
+def test_equal_activity_has_explicit_session_id_order(tmp_path, limit):
     path = tmp_path / "state.db"
     _database(path)
     with closing(sqlite3.connect(path)) as db:
@@ -81,6 +81,6 @@ def test_equal_activity_retains_grouped_session_id_order(tmp_path, limit):
                        [("hot",), ("cold",)])
         db.commit()
     rows = agent_sessions.read_importable_agent_session_rows(path, limit=limit, exclude_sources=None)
-    # The previous GROUP BY s.id emitted equal-activity groups in id order,
-    # not candidate started_at order. Removing that group must not reorder ties.
+    # Ascending session ID is the explicit tie policy, independent of candidate
+    # started_at order. The old grouped query did not guarantee tied-row order.
     assert [row["id"] for row in rows] == ["cold", "hot"]

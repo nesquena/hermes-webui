@@ -1071,7 +1071,8 @@ def read_importable_agent_session_rows(
             last_activity_expr = "NULL"
             join_clause = ""
 
-        # GROUP BY previously emitted tied activity groups in session-id order.
+        # Make tied activity deterministic. The previous GROUP BY often emitted
+        # session-id order, but SQL did not guarantee that order without a tie-break.
         order_by_clause = "ORDER BY s.started_at DESC, s.id" if use_messages_join else "ORDER BY s.started_at DESC"
         latest_messages_cte = None
         candidate_order_clause = "ORDER BY s.started_at DESC"
