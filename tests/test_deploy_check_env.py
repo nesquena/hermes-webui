@@ -104,11 +104,17 @@ def test_last_assignment_can_reintroduce_the_conflict(tmp_path):
     assert "HERMES_WEBUI_PORT=8787" in result.stderr
 
 
-def test_export_prefix_quotes_and_trailing_comment_are_parsed(tmp_path):
+def test_export_prefix_and_quotes_are_parsed(tmp_path):
+    # `export KEY="value"` is accepted by both readers: bootstrap strips the
+    # prefix and the quotes, and the guard must read the same value.
+    # NOTE: no trailing inline comment here — bootstrap._load_repo_dotenv()
+    # does not strip them, so `KEY=8788 # note` reaches int() with the comment
+    # attached and fails at startup. The guard's own comment stripping only
+    # affects its comparison, not what the app will parse.
     path = write_env(
         tmp_path,
-        'export HERMES_WEBUI_HOST="127.0.0.1"  # loopback only\n'
-        "export HERMES_WEBUI_PORT='8788'\t# unit value\n",
+        'export HERMES_WEBUI_HOST="127.0.0.1"\n'
+        "export HERMES_WEBUI_PORT='8788'\n",
     )
     result = run_check(path)
     assert result.returncode == 0, result.stderr
