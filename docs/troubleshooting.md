@@ -479,6 +479,9 @@ them to session metadata. This keeps `model_config` and other session fields out
 of message-cardinality grouping. Bounded reads restrict that aggregation to the
 candidate IDs; unbounded source/project/ID reads restrict it to eligible IDs.
 Missing-index recency fallback and legacy-schema/NULL-role behavior are retained.
+Equal last-activity values are ordered explicitly by ascending session ID. This
+is a deterministic tie policy, not a claim that the previous grouped query
+guaranteed the same order: SQL leaves ties unspecified without a tie-break.
 
 `tests/test_sidebar_narrow_aggregation.py` forces file-backed sorting with a small
 cache and wide session metadata. Its Linux resource regression limits temporary
