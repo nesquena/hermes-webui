@@ -86,7 +86,17 @@ sudo passwd deployer
 
 # 5. Verify (the PAM gate prompts for the password; --fail surfaces
 #    HTTP errors instead of printing an error page as success)
-curl --fail --user deployer -k https://<your-host>:8787/health
+curl --fail --user deployer https://<your-host>:8787/health
+#
+#    Do NOT add -k: it disables BOTH certificate and hostname verification, so
+#    a wrong server answering on that port would be reported as success while
+#    it received the PAM password. With the self-signed certificate from step 3
+#    trust it explicitly instead, and if its subject does not match
+#    <your-host> connect by the name that is actually on the certificate:
+#      curl --fail --user deployer --cacert /etc/ssl/certs/webui.pem \
+#           https://<your-host>:8787/health
+#      curl --fail --user deployer --cacert /etc/ssl/certs/webui.pem \
+#           --resolve <name-on-cert>:8787:<server-ip> https://<name-on-cert>:8787/health
 ```
 
 ## Architecture
