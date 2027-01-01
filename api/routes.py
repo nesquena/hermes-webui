@@ -33195,6 +33195,16 @@ def _handle_chat_sync(handler, body):
     # construction through the end of run_conversation (closed in ``finally``).
     _sync_turn_scope = contextlib.ExitStack()
     try:
+        # The session platform marker for this turn, held in the context for
+        # the whole turn (released with the scope in ``finally``). The
+        # ``os.environ`` copy is shared with overlapping streamed chats, and
+        # one of those ending removes it while this turn is still running.
+        try:
+            from gateway.session_context import _SESSION_PLATFORM
+
+            _sync_turn_scope.callback(_SESSION_PLATFORM.reset, _SESSION_PLATFORM.set("webui"))
+        except Exception:
+            logger.debug("sync turn _SESSION_PLATFORM bind failed", exc_info=True)
         AIAgent = require_ai_agent_class()
 
         with CHAT_LOCK:
