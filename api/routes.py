@@ -17047,9 +17047,14 @@ def _handle_insights_traffic(handler, parsed) -> bool:
     try:
         from api.auth import ensure_trusted_auth_session
         _session_info = ensure_trusted_auth_session(handler)
+        _session_check_failed = False
     except Exception:
+        # Fail closed: if the trusted-session check itself raises we cannot
+        # tell whether this request is profile-bound, so treat it as bound and
+        # withhold the host-level inbound rankings rather than serving them.
         _session_info = None
-    inbound_suppressed = bool(
+        _session_check_failed = True
+    inbound_suppressed = _session_check_failed or bool(
         str((_session_info or {}).get("bound_profile") or "").strip()
     )
 

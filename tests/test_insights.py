@@ -3382,6 +3382,54 @@ def test_insights_traffic_suppresses_inbound_for_profile_bound_session(monkeypat
     assert data["inbound_source"] == "unavailable"
 
 
+def test_insights_traffic_suppresses_inbound_when_session_check_raises(monkeypatch, tmp_path):
+    """A raising trusted-session check must fail CLOSED, not open.
+
+    ``inbound_suppressed`` was computed from ``bound_profile`` on the session
+    info, and the broad ``except Exception`` around the check set that info to
+    ``None`` — which reads as "unbound" and serves the host-level rankings.
+    When the identity check cannot be completed we do not know whether the
+    caller is profile-bound, so the rankings must be withheld.
+    """
+    import calendar as _calendar
+    import pathlib
+    import socket as _socket
+    import types
+
+    import api.auth as auth
+    import api.models as models
+    import api.routes as routes
+
+    log_file = tmp_path / "access.log"
+    log_file.write_text(
+        "192.168.1.1 - - [28/Oct/2026:10:00:00 +0700] "
+        "\"GET / HTTP/1.1\" 200 1234 \"-\" \"curl/7.68\"\n"
+    )
+    monkeypatch.setenv("HERMES_WEBUI_ACCESS_LOG", str(log_file))
+    monkeypatch.setattr(_socket, "gethostbyaddr", lambda ip: (ip, [], [ip]))
+
+    def _boom(handler):
+        raise RuntimeError("session store unavailable")
+
+    monkeypatch.setattr(auth, "ensure_trusted_auth_session", _boom)
+    monkeypatch.setattr(
+        models, "_active_state_db_path", lambda: pathlib.Path("/nonexistent/state.db")
+    )
+
+    now_ts = _calendar.timegm((2026, 10, 28, 7, 0, 0, 0, 0, 0))
+    monkeypatch.setattr(routes.time, "time", lambda: now_ts)
+
+    handler = _FakeHandler()
+    parsed = types.SimpleNamespace(query="days=30")
+    routes._handle_insights_traffic(handler, parsed)
+
+    assert handler.status == 200
+    data = handler.json_body()
+    assert data["inbound_ips_day"] == []
+    assert data["inbound_ips_month"] == []
+    assert data["inbound_source"] == "unavailable"
+
+
 def test_insights_traffic_keeps_inbound_for_unbound_session(monkeypatch, tmp_path):
     """An unbound session (no profile binding) still gets inbound rankings.
 
