@@ -850,119 +850,16 @@ _ENV_ASSIGNMENT_RE = _re.compile(
     _re.IGNORECASE,
 )
 
-# A credential-named assignment is classified by its WORDS, not by a
-# substring. The credential word must be a whole word segment (so
-# ``TOKENIZER``, ``AUTHOR``, ``num_tokens`` and ``REDACT_SECRETS`` carry no
-# credential word and are never treated as credential names), and a setting
-# suffix after the credential word means the key names a SETTING
-# (``TOKEN_LIMIT``, ``AUTH_METHOD``, ``SECRET_NAME``), not a credential.
-_CREDENTIAL_KEY_WORDS = frozenset({
-    "apikey", "token", "secret", "password", "passwd", "credential",
-    "auth", "authorization",
-})
-_NON_CREDENTIAL_KEY_SUFFIX_WORDS = frozenset({
-    "limit", "ttl", "timeout", "budget", "interval", "retries", "retry",
-    "threshold", "count", "num", "number", "size", "len", "length", "ms",
-    "seconds", "minutes", "hours", "bytes", "port", "depth", "level",
-    "mode", "policy", "enabled", "disabled", "switch", "type", "kind",
-    "source", "method", "backend", "provider", "name", "header", "rotation",
-    "alg", "algorithm", "ref", "reference", "min", "max", "age", "bucket",
-    "capacity", "status", "state", "scope", "scopes", "version", "format",
-    "path", "url", "endpoint", "host", "scheme", "cache", "window", "rate",
-    "strategy", "verifier", "check", "required", "supported", "default",
-    "config",
-})
+# Key-word classification is shared with ``api.log_redaction`` so the restore
+# path and the boundary mask always classify a key by the same rules.
+from api.log_redaction import (
+    _credential_key_kind,
+    _is_diagnostic_assignment,
+)
 
-# The shapes a redactor leaves behind: the plain ``***`` and the local
-# fallback's ``abcdef...wxyz``.
 _MASKED_ASSIGNMENT_VALUE_RE = _re.compile(
     r"(?:\*{3,}|[A-Za-z0-9][A-Za-z0-9_.:/+@-]{0,32}\.\.\.[A-Za-z0-9_.:/+@-]{1,16})"
 )
-
-# A value that is a credential body, not a setting value: a vendor token
-# prefix, a JWT, or a long random run with no separator. Used only to keep a
-# credential from hiding under a setting name (``TOKEN_LIMIT=<token>``); a
-# number, a boolean word, a mode name or a path is a setting.
-_OPAQUE_TOKEN_PREFIX_RE = _re.compile(
-    r"(?i)(?:^|[^A-Za-z0-9_-])(?:"
-    r"sk[-_]|ghp_|github_pat_|gho_|ghu_|ghs_|ghr_|xox[baprs]-|AIza|pplx-|"
-    r"fal_|fc-|bb_live_|gAAAA|AKIA|xai-|eyJ|hf_|r8_|npm_|pypi-|tvly-|"
-    r"exa_|gsk_|syt_|mem0_|brv_"
-    r")"
-)
-
-
-def _key_words(key: str) -> list[str]:
-    """Split a key into lower-case word segments (``API_KEY_TTL`` -> 3)."""
-    return [w for w in _re.split(r"[^a-z0-9]+", key.lower()) if w]
-
-
-def _credential_key_kind(key: str) -> str | None:
-    """Classify an assignment key by its words.
-
-    Returns ``credential`` when the key names a credential itself (the last
-    credential word ends the key: ``PASSWORD``, ``OPENAI_API_KEY``,
-    ``AUTH_TOKEN``), ``setting`` when a credential word is followed by a
-    setting suffix (``TOKEN_LIMIT``, ``AUTH_METHOD``, ``SECRET_NAME``), and
-    None when the key carries no whole credential word at all
-    (``TOKENIZER``, ``AUTHOR``, ``num_tokens``, ``REDACT_SECRETS``).
-    """
-    words = _key_words(key)
-    for index in range(len(words) - 1, -1, -1):
-        word = words[index]
-        if word == "key" and index > 0 and words[index - 1] == "api":
-            pass
-        elif word not in _CREDENTIAL_KEY_WORDS:
-            continue
-        suffix = words[index + 1:]
-        if not suffix:
-            return "credential"
-        if suffix[0] in _NON_CREDENTIAL_KEY_SUFFIX_WORDS:
-            return "setting"
-        return "credential"
-    return None
-
-
-def _looks_like_opaque_secret(value: str) -> bool:
-    """True when a setting value is a credential body rather than a setting.
-
-    A setting key (``TOKEN_LIMIT``, ``AUTH_METHOD``, ``SECRET_NAME``)
-    carries a number, a boolean word, a mode name or a path. A value that is
-    a token shape or a long random body is still masked, so a credential
-    cannot hide under a setting name.
-    """
-    value = value.strip().strip("\"'")
-    if not value:
-        return False
-    if _OPAQUE_TOKEN_PREFIX_RE.search(value):
-        return True
-    if len(value) < 16:
-        return False
-    if any(ch in value for ch in "_-:/."):
-        return False
-    classes = sum((
-        any(c.islower() for c in value),
-        any(c.isupper() for c in value),
-        any(c.isdigit() for c in value),
-    ))
-    return classes >= 2
-
-
-def _is_diagnostic_assignment(key: str, value: str) -> bool:
-    """True when an assignment key names a setting and its value is not a secret.
-
-    Decided by the key WORD semantics, never by the value shape alone: a
-    short or numeric value under a credential name (``PASSWORD``, ``TOKEN``,
-    ``SERVICE_PASSWORD``) is still a credential and stays masked. A key with
-    no whole credential word (``TOKENIZER``, ``AUTHOR``, ``REDACT_SECRETS``)
-    or with a setting suffix (``TOKEN_LIMIT``, ``AUTH_METHOD``,
-    ``SECRET_NAME``) keeps a plain value.
-    """
-    kind = _credential_key_kind(key)
-    if kind == "credential":
-        return False
-    return not _looks_like_opaque_secret(value)
-
 
 def _restore_non_secret_env_assignments(original: str, redacted: str) -> str:
     """Restore credential-NAMED assignments whose value is not a secret.

@@ -147,3 +147,19 @@ def test_credential_never_reaches_the_log_in_clear(clean_root_logging, label, li
     assert "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlIn0.sig" not in out
     assert "A" * 40 not in out, f"{label}: bearer token leaked in clear: {out!r}"
     assert "xai-FAKE-PASSWORD-123456" not in out
+
+
+CAMELCASE_CREDENTIAL_CASES = (
+    ("camel-authToken", "authToken=short1", "short1"),
+    ("camel-clientSecret", "clientSecret=pw123", "pw123"),
+    ("camel-accessToken", "accessToken=1234", "1234"),
+    ("camel-apiKey", "apiKey=abc12", "abc12"),
+)
+
+
+@pytest.mark.parametrize("label,line,secret", CAMELCASE_CREDENTIAL_CASES)
+def test_camelcase_credential_names_stay_masked(clean_root_logging, label, line, secret):
+    """CamelCase credential names must not be restored as ordinary words."""
+    assert secret
+    out = _drive_server_log(clean_root_logging, line)
+    assert secret not in out, f"{label}: camelCase credential leaked in clear: {out!r}"

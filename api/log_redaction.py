@@ -255,8 +255,7 @@ _CREDENTIAL_FIELD_RE = re.compile(
 # the shared redactor is unreachable (or raises), this is the shape that
 # would otherwise reach the log in clear.
 _CREDENTIAL_ASSIGNMENT_RE = re.compile(
-    r"(?i)\b([A-Z0-9_]{0,50}(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTHORIZATION|AUTH)"
-    r"(?![A-Za-z0-9])[A-Z0-9_]{0,50})\s*=\s*([^\s]+)"
+    r"(?i)\b([A-Z0-9_]{0,50}(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTHORIZATION|AUTH)[A-Z0-9_]{0,50})\s*=\s*([^\s]+)"
 )
 
 # A credential-NAMED assignment is classified by its WORDS, not by a
@@ -286,8 +285,15 @@ _NON_CREDENTIAL_KEY_SUFFIX_WORDS = frozenset({
 
 
 def _key_words(key: str) -> list[str]:
-    """Split a key into lower-case word segments (``API_KEY_TTL`` -> 3)."""
-    return [w for w in re.split(r"[^a-z0-9]+", key.lower()) if w]
+    """Split a key into lower-case word segments.
+
+    Handles snake_case (``API_KEY_TTL``), UPPER_SNAKE and camelCase
+    (``authToken`` -> ``auth_token``; ``apiKey`` -> ``api_key``) so a
+    camelCase credential name is never mistaken for a single ordinary word.
+    """
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", key)
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s)
+    return [w for w in re.split(r"[^a-z0-9]+", s.lower()) if w]
 
 
 def _credential_key_kind(key: str) -> str | None:
