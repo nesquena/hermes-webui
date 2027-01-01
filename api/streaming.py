@@ -38,6 +38,7 @@ from api.config import (
     release_stream_owned_registries,
     LOCK, SESSIONS, SESSIONS_MAX, SESSION_DIR,
     _get_session_agent_lock, _alias_session_agent_lock,
+    _cancel_agent_prompt_cache_warming,
     _set_thread_env, _clear_thread_env,
     register_active_run, update_active_run, unregister_active_run,
     unregister_stream_owner,
@@ -4155,7 +4156,7 @@ def _set_turn_session_identity(session_id: str, workspace: str = ""):
     """Bind THIS turn's session identity to the current (task/thread-local)
     context and return an opaque token for _reset_turn_session_identity.
 
-    Binds four context-locals so every session-key / UI-owner consumer is
+    Binds five context-locals so every session-key / UI-owner consumer is
     covered without a race:
       * ``tools.approval._approval_session_key`` — checked FIRST by
         ``get_current_session_key`` (the exact call terminal_tool.py makes for
@@ -4178,12 +4179,20 @@ def _set_turn_session_identity(session_id: str, workspace: str = ""):
         already set per turn for the same purpose but is a process-global that
         concurrent turns overwrite; this contextvar is task-local, so it is
         race-immune for exactly the reason the three bindings above are.
+      * ``gateway.session_context._SESSION_PLATFORM`` — the session platform
+        marker, bound to ``'webui'``. Turn-start still writes the same value
+        to ``os.environ``, but that copy is shared: each turn puts back the
+        value it saw at its own start, so when two chats overlap the one that
+        ends first removes the marker while the other is still running. The
+        context-local keeps it for this turn alone, until this turn ends.
 
     It deliberately does NOT call ``gateway.session_context.set_session_vars``:
-    that blanket setter also zeroes the platform/chat_id/user contextvars,
-    flipping ``HERMES_SESSION_PLATFORM`` from its env fallback (``'webui'``,
-    still written to os.environ at turn-start) to an explicit ``""`` — which
-    would break the ``notify_on_complete`` watcher registration gate.
+    that blanket setter also zeroes the chat_id/user contextvars (and the
+    platform, which is bound to ``'webui'`` here instead) to an explicit
+    ``""``, masking their env fallback. The ``notify_on_complete`` watcher
+    registration gate reads ``HERMES_SESSION_PLATFORM`` and the chat id
+    through that fallback-aware reader, so it sees ``'webui'`` from the
+    context-local and the chat id from the environment.
     """
     sid = str(session_id or "")
     tokens: dict = {}
@@ -4205,6 +4214,11 @@ def _set_turn_session_identity(session_id: str, workspace: str = ""):
         tokens["ui_session_id"] = _UI_SID.set(sid)
     except Exception:
         logger.debug("per-turn _SESSION_UI_SESSION_ID bind failed", exc_info=True)
+    try:
+        from gateway.session_context import _SESSION_PLATFORM as _SP
+        tokens["platform"] = _SP.set("webui")
+    except Exception:
+        logger.debug("per-turn _SESSION_PLATFORM bind failed", exc_info=True)
     if workspace:
         # Bound via the ContextVar directly, not ``set_session_cwd``, so the
         # reset below can use reset-token semantics like every sibling above.
@@ -4236,6 +4250,13 @@ def _reset_turn_session_identity(tokens) -> None:
             _SCWD.reset(tok)
         except Exception:
             logger.debug("per-turn _SESSION_CWD reset failed", exc_info=True)
+    tok = tokens.get("platform")
+    if tok is not None:
+        try:
+            from gateway.session_context import _SESSION_PLATFORM as _SP
+            _SP.reset(tok)
+        except Exception:
+            logger.debug("per-turn _SESSION_PLATFORM reset failed", exc_info=True)
     tok = tokens.get("ui_session_id")
     if tok is not None:
         try:
@@ -14455,6 +14476,8 @@ def _close_evicted_agent_at_session_boundary(session_id: str, agent) -> bool:
     try:
         session_db = getattr(agent, '_session_db', None)
         if session_db is not None:
+            # #9706: stop the warmer's timer before its next tick reads a closed handle.
+            _cancel_agent_prompt_cache_warming(agent, "webui_eviction")
             session_db.close()
     except Exception:
         logger.debug("Failed to close evicted agent session DB for session %s", session_id, exc_info=True)
