@@ -1,100 +1,163 @@
-"""Regression coverage for the compact conversation-outline endpoint (#9789).
+"""Real session GET, merge, redaction and serialized JSON coverage (#9789).
 
-Two properties are locked in here:
-
-1. SECURITY — the outline excerpt must never leak secret material. The excerpt
-   is built by redacting the user message and then trimming to the panel's
-   60-char window. Redacting the FULL message before trimming is what makes a
-   long secret (e.g. a private-key block whose closing marker sits past the
-   trim point) get scrubbed: the block redactor needs to see the closing marker
-   to recognize the block. Truncating first would sever that marker, and the
-   block redactor keeps an unterminated block verbatim. (The higher
-   ``_redact_text`` pipeline is also backed by a hermes-agent layer that masks
-   this on some interpreters; redacting the full message is the version-
-   independent guarantee.) ``test_outline_excerpt_redacts_long_private_key``
-   exercises the real ``api.helpers._redact_text`` the endpoint calls;
-   ``test_block_redactor_requires_the_end_marker`` pins the block-redactor
-   fragility the fix removes.
-
-2. ORDER — ``test_outline_endpoint_redacts_before_trimming`` guards the endpoint
-   source so the buggy truncate-then-redact ordering cannot silently return.
-
-The background-warm stale-snapshot guard (rejectIfStale) is covered by
-``tests/test_outline_warm_reject_if_stale.py`` (Node harness).
+All sidecars, SQLite rows and settings are disposable. No excerpt algorithm or
+source grep is duplicated here; production JSON output is the oracle.
 """
 
-from pathlib import Path
+import copy
+import io
+import json
+import sqlite3
+from collections import OrderedDict
+from urllib.parse import urlencode, urlparse
 
-ROOT = Path(__file__).parent.parent
-ROUTES_PY = (ROOT / "api" / "routes.py").read_text(encoding="utf-8")
+import pytest
 
-# A realistic long OpenSSH private key: the body alone is well past the old
-# 240-char truncation window, so its END marker falls outside a truncated prefix.
-_PRIVATE_KEY_BODY = "AAAAE" + "vJ8kQ2mRbY3hN7pLwXcDeFgHiJkMnOpqrStUvWxyZ0123456789" * 8
-_PRIVATE_KEY = (
-    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
-    + _PRIVATE_KEY_BODY
-    + "\n-----END OPENSSH PRIVATE KEY-----"
-)
-_KEY_FRAGMENT = "vJ8kQ2mRbY3"  # a distinctive slice of the key body
+import api.config as config
+import api.models as models
+import api.routes as routes
 
-
-def _outline_excerpt(message: str) -> str:
-    """Reproduce the endpoint's excerpt computation exactly: redact the FULL
-    message, collapse whitespace, trim to the 60-char panel window. This mirrors
-    the ``?outline=1`` branch in ``_handle_session_get``."""
-    from api.helpers import _redact_text
-    redacted = _redact_text(message, _enabled=True)
-    redacted = " ".join(redacted.split())
-    return redacted[:60] + ("…" if len(redacted) > 60 else "")
+SID = "20261201_120000_outline"
+KEY_BODY = "outlineSyntheticKeyBody" * 24
+TOKEN = "ghp_OutlineSyntheticCredential0123456789"
 
 
-def test_outline_excerpt_redacts_long_private_key():
-    """The endpoint's redact-then-trim excerpt must not leak the key.
+class _Response:
+    """HTTP output boundary only; production j() serializes the response."""
 
-    A private key longer than any trim window is fully scrubbed because the
-    redactor sees the whole block (BEGIN + END markers) before trimming.
-    """
-    excerpt = _outline_excerpt(_PRIVATE_KEY)
-    assert "BEGIN OPENSSH" not in excerpt, excerpt
-    assert _KEY_FRAGMENT not in excerpt, excerpt
-    # The redactor replaces the whole block, so the excerpt is just the marker.
-    assert "PRIVATE KEY" in excerpt  # i.e. "[REDACTED PRIVATE KEY]"
+    def __init__(self):
+        self.wfile = io.BytesIO()
+        self.headers = {}
+        self.response_headers = {}
+        self.status = None
 
+    def send_response(self, status):
+        self.status = status
 
-def test_block_redactor_requires_the_end_marker():
-    """The fragility the fix removes, pinned at the layer that causes it.
+    def send_header(self, name, value):
+        self.response_headers[name] = value
 
-    The private-key BLOCK redactor (``_redact_private_key_blocks``) only scrubs
-    a key when it can see the closing END marker; an unterminated block — what
-    truncating to a fixed width produces — is kept verbatim. That is why the
-    endpoint must redact the FULL message before trimming. Stable across Python
-    versions: the higher ``_redact_text`` pipeline is additionally backed by a
-    hermes-agent layer that happens to mask the truncation on some interpreters,
-    but the block redactor's contract (and the endpoint's safety requirement) is
-    version-independent.
-    """
-    from api.helpers import _redact_private_key_blocks
-    truncated = _PRIVATE_KEY[:240]  # END marker is beyond char 240
-    assert "-----END" not in truncated
-    kept = _redact_private_key_blocks(truncated)
-    # Unterminated block is KEPT — the fragment survives; that is the leak.
-    assert _KEY_FRAGMENT in kept
-    assert "BEGIN OPENSSH" in kept
-    # The full block, END marker intact, is scrubbed.
-    assert _redact_private_key_blocks(_PRIVATE_KEY) == "[REDACTED PRIVATE KEY]"
-    # And the endpoint's redact-then-trim excerpt is therefore safe.
-    assert _KEY_FRAGMENT not in _outline_excerpt(_PRIVATE_KEY)
+    def end_headers(self):
+        pass
 
 
-def test_outline_endpoint_redacts_before_trimming():
-    """Source-order guard: the ?outline=1 branch must redact the full message
-    (``_redact_text(_otext, …)``), never a truncated prefix
-    (``_redact_text(_otext[:…])``). Prevents the truncation bug from returning.
-    """
-    assert "_redact_text(_otext, _enabled=_outline_redact)" in ROUTES_PY, (
-        "outline excerpt must redact the full message text"
-    )
-    assert "_redact_text(_otext[" not in ROUTES_PY, (
-        "outline excerpt must not truncate before redacting (leaks long secrets)"
-    )
+@pytest.fixture
+def session_get(monkeypatch, tmp_path):
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    for module in (config, models, routes):
+        monkeypatch.setattr(module, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", session_dir / "_index.json")
+    sessions = OrderedDict()
+    monkeypatch.setattr(models, "SESSIONS", sessions)
+    monkeypatch.setattr(routes, "SESSIONS", sessions)
+    monkeypatch.setattr(routes, "_display_merge_cache", OrderedDict())
+    monkeypatch.setattr(routes, "_lookup_cli_session_metadata", lambda *_a, **_k: {})
+    settings_file = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_FILE", settings_file)
+    db_path = tmp_path / "state.db"
+    monkeypatch.setattr(models, "_active_state_db_path", lambda: db_path)
+    monkeypatch.setattr(models, "_get_profile_home", lambda _profile: tmp_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, "
+                     "model TEXT, started_at REAL, message_count INTEGER)")
+        conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, "
+                     "content TEXT, timestamp REAL, tool_call_id TEXT, tool_calls TEXT, tool_name TEXT)")
+        conn.execute("INSERT INTO sessions VALUES (?, 'webui', 'outline', 'test-model', 1, 0)", (SID,))
+
+    def get(rows, *, redact=True, outline=True, db_rows=(), **query):
+        settings = {} if redact is None else {"api_redact_enabled": redact}
+        settings_file.write_text(json.dumps(settings), encoding="utf-8")
+        session = models.Session(
+            session_id=SID, profile="default", model="test-model", context_length=128_000,
+            messages=copy.deepcopy(rows), context_messages=copy.deepcopy(rows),
+        )
+        session.save(skip_index=True)
+        sessions.clear()  # real cold get_session + sidecar load
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("DELETE FROM messages")
+            for i, row in enumerate(db_rows, 1):
+                conn.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL)",
+                             (i, SID, row["role"], row["content"], row["timestamp"]))
+        params = {"session_id": SID, "messages": "1", "resolve_model": "0", **query}
+        if outline:
+            params["outline"] = "1"
+        handler = _Response()
+        routes._handle_session_get(handler, urlparse("/api/session?" + urlencode(params)))
+        assert handler.status == 200, handler.wfile.getvalue()
+        assert handler.response_headers["Content-Type"] == "application/json; charset=utf-8"
+        body = handler.wfile.getvalue()
+        assert int(handler.response_headers["Content-Length"]) == len(body)
+        return json.loads(body)
+
+    return get
+
+
+@pytest.mark.parametrize("redact", [None, True, False], ids=["default-on", "enabled", "disabled"])
+@pytest.mark.parametrize("key_type", ["OPENSSH", "RSA", "EC"])
+def test_outline_get_redacts_complete_long_blocks_before_excerpt(session_get, redact, key_type):
+    key = f"-----BEGIN {key_type} PRIVATE KEY-----\n{KEY_BODY}\n-----END {key_type} PRIVATE KEY-----"
+    payload = session_get([
+        {"role": "user", "content": key, "timestamp": 1},
+        {"role": "assistant", "content": "not an outline entry", "timestamp": 2},
+        {"role": "user", "content": TOKEN, "timestamp": 3},
+    ], redact=redact)
+    entries = payload["session"]["outline"]
+    assert [(e["idx"], e["label"]) for e in entries] == [(0, 1), (2, 2)]
+    if redact is False:
+        assert entries[0]["excerpt"] == key.replace("\n", " ")[:60] + "…"
+        assert entries[1]["excerpt"] == TOKEN
+    else:
+        assert entries[0]["excerpt"] == "[REDACTED PRIVATE KEY]"
+        assert TOKEN not in entries[1]["excerpt"]
+        assert "SyntheticCredential" not in entries[1]["excerpt"]
+        assert KEY_BODY[:20] not in json.dumps(payload)
+        assert "BEGIN" not in entries[0]["excerpt"]
+    assert payload["session"]["message_count"] == 3
+    assert set(payload) == {"session"}
+    assert set(payload["session"]) == {"session_id", "outline", "message_count"}
+
+
+def test_outline_json_uses_full_merged_transcript_indices_not_tail_or_sidecar(session_get):
+    rows = [
+        {"role": "system", "content": "system", "timestamp": 1},
+        {"role": "user", "content": "  first\n question\t here  ", "timestamp": 2},
+        {"role": "assistant", "content": "answer", "timestamp": 3},
+        {"role": "tool", "content": "hidden result", "timestamp": 4},
+        {"role": "user", "content": "\n\t ", "timestamp": 5},
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "ignored"}}], "timestamp": 6},
+        {"role": "user", "content": [
+            {"type": "text", "text": "  multi\npart "},
+            {"type": "image_url", "image_url": {"url": "not excerpt text"}},
+            {"type": "text", "content": "question"},
+        ], "timestamp": 7},
+        {"role": "assistant", "content": "large tool history " * 500, "timestamp": 8},
+        {"role": "user", "content": "x" * 60, "timestamp": 9},
+        {"role": "user", "content": "y" * 61, "timestamp": 10},
+    ]
+    appended = [
+        {"role": "user", "content": "database question", "timestamp": 11},
+    ]
+    expected = [
+        {"idx": 1, "label": 1, "excerpt": "first question here"},
+        {"idx": 6, "label": 2, "excerpt": "multi part question"},
+        {"idx": 8, "label": 3, "excerpt": "x" * 60},
+        {"idx": 9, "label": 4, "excerpt": "y" * 60 + "…"},
+        {"idx": 10, "label": 5, "excerpt": "database question"},
+    ]
+    # A small requested tail must not truncate the full outline's jump targets.
+    compact = session_get(rows, db_rows=appended, msg_limit="2")
+    assert compact == {"session": {"session_id": SID, "outline": expected, "message_count": 11}}
+    full = session_get(rows, db_rows=appended, outline=False, msg_limit="all")["session"]
+    assert len(full["messages"]) == 11
+    assert [full["messages"][e["idx"]]["content"] for e in expected] == [
+        rows[1]["content"], rows[6]["content"], rows[8]["content"], rows[9]["content"], appended[0]["content"],
+    ]
+    assert len(json.dumps(compact)) < len(json.dumps(full)) / 5
+
+
+@pytest.mark.parametrize("rows", [[], [{"role": "assistant", "content": "answer", "timestamp": 1}]])
+def test_outline_empty_is_a_valid_compact_response(session_get, rows):
+    assert session_get(rows) == {"session": {
+        "session_id": SID, "outline": [], "message_count": len(rows),
+    }}
