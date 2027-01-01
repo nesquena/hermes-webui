@@ -286,6 +286,7 @@ def test_maintenance_skips_indexes_an_older_schema_cannot_hold(tmp_path, mainten
     assert result == {
         "idx_messages_session": "created",
         "idx_messages_session_role": "created",
+        "idx_messages_session_timestamp_role": "created",
         "idx_sessions_webui_fingerprint": "skipped",
     }
     with closing(sqlite3.connect(str(path))) as conn:
