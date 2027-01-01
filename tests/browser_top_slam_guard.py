@@ -8,6 +8,13 @@ candidate in desktop, narrow and touch-enabled Chromium contexts. A normal
 above-viewport growth control also exercises the browser's native anchor layer.
 Touch emulation is not physical Android/iOS verification.
 
+The child server runs from this checkout, whose boot script fire-and-forget
+POSTs /api/updates/check; that handler runs ``git fetch origin --tags --force``
+in the checkout, and a worktree shares refs with the operator's real checkout.
+The gate therefore pins ``check_for_updates: false`` in its disposable settings
+file (the handler then answers ``{"disabled": true}`` without touching Git) and
+fails the run if any page still requests the endpoint.
+
 Usage: python tests/browser_top_slam_guard.py --baseline-ref <pre-fix-commit> \
     --artifacts <directory>
 Requires Playwright and its Chromium browser, like the other browser gates.
@@ -122,6 +129,16 @@ def main() -> int:
             # Don't inherit the invoking Hermes Python dependency graph.
             env.pop('PYTHONPATH', None)
             env.pop('PYTHONHOME', None)
+            # Pin the boot's fire-and-forget update check OFF. Its handler runs
+            # `git fetch origin --tags --force` in the checkout this server runs
+            # from; a worktree shares refs with the operator's real checkout, so
+            # that write would land outside the disposable state. With the pin,
+            # the handler answers {"disabled": true} without touching Git. The
+            # tripwire below fails the run if a page requests the endpoint anyway.
+            settings_file = Path(env['HERMES_WEBUI_SETTINGS_FILE'])
+            settings_file.parent.mkdir(parents=True, exist_ok=True)
+            settings_file.write_text(json.dumps({'check_for_updates': False}), encoding='utf-8')
+            update_check_requests = []
             proc, log, _, base = _start_webui_server(root, env, artifacts)
             with sync_playwright() as pw:
                 browser = pw.chromium.launch(headless=True, args=['--no-sandbox','--disable-dev-shm-usage'])
@@ -136,6 +153,11 @@ def main() -> int:
                                 context.route('**/static/ui.js*', lambda route, request, data=source: route.fulfill(
                                     status=200,content_type='application/javascript',body=data))
                                 page = context.new_page()
+                                # Tripwire: if the boot's update check fires anyway, its
+                                # handler would run `git fetch` in this checkout (see the
+                                # settings pin above). Record it and fail the run.
+                                page.on('request', lambda request, bucket=update_check_requests:
+                                    bucket.append(request.url) if '/api/updates/check' in request.url else None)
                                 errors = []
                                 page.on('pageerror', lambda error, bucket=errors: bucket.append(str(error)))
                                 page.goto(base,wait_until='domcontentloaded')
@@ -162,6 +184,12 @@ def main() -> int:
                                 context.close()
                 finally:
                     browser.close()
+            # The settings pin above keeps the boot update check from firing;
+            # if it fired anyway the handler would run `git fetch` in this
+            # checkout, so treat any recorded request as a hard failure.
+            assert not update_check_requests, (
+                'boot update check reached the server despite the settings pin: '
+                f'{update_check_requests}')
     finally:
         _terminate_process(proc)
         if log is not None:

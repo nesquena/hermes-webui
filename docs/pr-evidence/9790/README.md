@@ -56,7 +56,10 @@ virtualenv:
 ```
 
 The gate starts/stops its own server, sanitizes the child environment through
-`browser_child_env`, and writes screenshots plus `results.json`. It requires
+`browser_child_env`, and writes screenshots plus `results.json`. It pins
+`check_for_updates: false` in the disposable settings and fails the run if any
+`/api/updates/check` request fires, so the boot-time update check can never run
+`git fetch` against the checkout's refs. It requires
 local Git history containing the baseline commit. It performs no inference.
 
 The Node coverage is complementary: it executes both production scroll-write
