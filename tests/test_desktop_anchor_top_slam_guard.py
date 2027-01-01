@@ -8,10 +8,11 @@ that reader to the top of the transcript. The fix drops the userUnpinned gate: t
 invariant is "a reader who is not already at the top must not be driven to the top by a
 stale anchor realign", independent of the flag.
 
-The relative-realign guard in ``_restoreMessageViewportAnchor`` was already broad (no
-userUnpinned gate) and is unchanged, so it keeps a source-presence check; the fixed
-desktop fallback gets real behavioral coverage that drives the extracted function in
-Node with a mocked messages element and a controlled stale-delta source.
+The relative-realign guard in ``_restoreMessageViewportAnchor`` and the desktop
+fallback in ``_restoreMessageScrollSnapshotSameFrame`` both get behavioral
+coverage. The Node harness drives the extracted production functions with
+mocked messages geometry and controlled stale deltas; it does not merely look
+for guard source strings.
 """
 
 from pathlib import Path
@@ -93,12 +94,12 @@ console.log(JSON.stringify({
 """
 
 
-def _run_node():
+def _run_node(driver=DRIVER):
     node = shutil.which("node")
     if not node:
         return None
     with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
-        fh.write(DRIVER)
+        fh.write(driver)
         driver = fh.name
     try:
         proc = subprocess.run(
@@ -140,35 +141,159 @@ def test_legitimate_realign_still_writes():
     assert result["legitimateRealign"]["scrollTop"] == 5100
 
 
-# ---- guard in _restoreMessageViewportAnchor (relative-realign leg, unchanged) ----
+# ---- behavioral coverage for _restoreMessageViewportAnchor ----
+ANCHOR_DRIVER = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[2], 'utf8');
 
-def _extract_function(src: str, name: str) -> str:
-    marker = f"function {name}("
-    idx = src.find(marker)
-    assert idx != -1, f"{name} not found"
-    depth = 0
-    for i, ch in enumerate(src[idx:], idx):
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return src[idx:i + 1]
-    raise AssertionError(f"Could not extract {name}")
+// Extract real top-level functions without evaluating the rest of ui.js. The
+// lexer skips comments and quoted strings so template literals in the lookup
+// selectors cannot corrupt the brace count.
+function extractFunc(name) {
+  const start = src.search(new RegExp('function\\s+' + name + '\\s*\\('));
+  if (start < 0) throw new Error(name + ' not found');
+  let i = src.indexOf('{', start);
+  let depth = 1, str = null, inLine = false, inBlock = false, inRegex = false, prev = '';
+  i++;
+  while (depth > 0 && i < src.length) {
+    const c = src[i], n = src[i + 1];
+    if (inLine) { if (c === '\n') inLine = false; i++; continue; }
+    if (inBlock) { if (c === '*' && n === '/') { inBlock = false; i += 2; } else i++; continue; }
+    if (str) { if (c === '\\') i += 2; else { if (c === str) str = null; i++; } continue; }
+    if (inRegex) { if (c === '\\') i += 2; else { if (c === '/') inRegex = false; i++; } continue; }
+    if (c === '/' && n === '/') { inLine = true; i += 2; continue; }
+    if (c === '/' && n === '*') { inBlock = true; i += 2; continue; }
+    if (c === '"' || c === "'" || c === '`') { str = c; i++; continue; }
+    if (c === '/' && !'})]0123456789'.includes(prev) && !/[A-Za-z_$]/.test(prev)) { inRegex = true; i++; continue; }
+    if (c === '{') depth++;
+    else if (c === '}') depth--;
+    if (c.trim()) prev = c;
+    i++;
+  }
+  if (depth !== 0) throw new Error('unbalanced braces in ' + name);
+  return src.slice(start, i);
+}
+
+const helpers = [
+  '_browserOverflowAnchorActive',
+  '_isIOSWebKit',
+  '_isTouchLikeMessageViewport',
+].map(extractFunc).join('\n');
+eval(helpers);
+eval(extractFunc('_restoreMessageViewportAnchor'));
+
+let stTop = 5000;
+let writes = [];
+let rowContentPos = 1000;
+let viewportWidth = 1280;
+let pointerCoarse = false;
+let computedOverflowAnchor = 'none';
+const row = {
+  dataset: { messageAnchorKey: 'k1' },
+  getClientRects() { return [{}]; },
+  getBoundingClientRect() { return { top: rowContentPos - stTop }; },
+};
+const container = {
+  get scrollTop() { return stTop; },
+  set scrollTop(value) { writes.push(Math.round(value)); stTop = value; },
+  scrollHeight: 20000,
+  clientHeight: 800,
+  get clientWidth() { return viewportWidth; },
+  style: { overflowAnchor: '' },
+  getBoundingClientRect() { return { top: 0 }; },
+  querySelectorAll() { return [row]; },
+  querySelector() { return row; },
+};
+function $(id) { return id === 'messages' ? container : null; }
+function _recentMessageScrollIntent() { return false; }
+function _recentMessageTouchScrollIntent() { return false; }
+function _suppressBrowserOverflowAnchor() { return null; }
+function _deferClearProgrammaticScroll() {}
+const performance = { now() { return 1; } };
+globalThis.getComputedStyle = function (node) {
+  const inline = node && node.style && node.style.overflowAnchor;
+  return { overflowAnchor: inline || computedOverflowAnchor };
+};
+
+function scenario(cfg) {
+  stTop = 5000;
+  writes = [];
+  pointerCoarse = !!cfg.pointerCoarse;
+  computedOverflowAnchor = cfg.computedOverflowAnchor || 'none';
+  rowContentPos = stTop + 1000 + cfg.delta;
+  viewportWidth = cfg.viewportWidth || 1280;
+  container.scrollHeight = 20000;
+  container.style.overflowAnchor = '';
+  globalThis.matchMedia = (query) => ({
+    matches: query === '(pointer:coarse)' && pointerCoarse,
+  });
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      userAgent: cfg.ua || 'desktop',
+      platform: cfg.platform || 'Linux x86_64',
+      maxTouchPoints: cfg.maxTouchPoints || 0,
+    },
+  });
+  const anchor = {
+    key: 'k1', sessionIdx: 1, rawIdx: 1, topOffset: 1000,
+    scrollHeightAtCapture: 20000,
+  };
+  const returned = _restoreMessageViewportAnchor(anchor, 0);
+  return {
+    returned,
+    writes: writes.slice(),
+    finalScrollTop: stTop,
+    viewportWidth,
+    touchLike: _isTouchLikeMessageViewport(container),
+  };
+}
+
+const desktopUa = 'Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0';
+const androidUa = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) Chrome/120.0 Mobile';
+const iosUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148';
+console.log(JSON.stringify({
+  desktopTopSlam: scenario({ delta: -5000, ua: desktopUa }),
+  narrowDesktopTopSlam: scenario({ delta: -5000, viewportWidth: 390, ua: desktopUa }),
+  androidTouchTopSlam: scenario({
+    delta: -5000, pointerCoarse: true, computedOverflowAnchor: 'auto',
+    ua: androidUa, platform: 'Linux armv8l', maxTouchPoints: 5,
+  }),
+  iosTouchTopSlam: scenario({
+    delta: -5000, pointerCoarse: true, computedOverflowAnchor: 'auto',
+    ua: iosUa, platform: 'iPhone', maxTouchPoints: 5,
+  }),
+  legitimateDesktopRealign: scenario({ delta: 100, ua: desktopUa }),
+}));
+"""
 
 
-def test_viewport_anchor_refuses_top_slam():
-    """The relative-realign guard stays broad: no userUnpinned gate, before the write."""
-    src = UI_JS.read_text(encoding="utf-8")
-    fn = _extract_function(src, "_restoreMessageViewportAnchor")
-    guard_idx = fn.find("container.scrollTop>2&&container.scrollTop+_realignDelta<=2")
-    assert guard_idx != -1, (
-        "_restoreMessageViewportAnchor must refuse a realign that would slam a "
-        "scrolled-in reader (scrollTop > 2) to the top (proposed scrollTop <= 2)."
-    )
-    write_idx = fn.find(
-        "container.scrollTop+=(rect.top-containerRect.top)-targetTop")
-    assert write_idx != -1, "relative realign write not found"
-    assert guard_idx < write_idx, (
-        "the top-slam guard must precede the relative realign write it protects"
-    )
+@pytest.mark.parametrize(("case_name", "expected_touch_like"), [
+    ("desktopTopSlam", False),
+    ("narrowDesktopTopSlam", False),
+    ("androidTouchTopSlam", True),
+    ("iosTouchTopSlam", False),
+])
+def test_viewport_anchor_refuses_top_slam_across_viewports(case_name, expected_touch_like):
+    """A non-top reader is held at 5000, not written to the top, in every viewport class."""
+    result = _run_node(ANCHOR_DRIVER)
+    if result is None:
+        pytest.skip("node unavailable")
+    case = result[case_name]
+    if case_name == "narrowDesktopTopSlam":
+        assert case["viewportWidth"] == 390
+    assert case["touchLike"] is expected_touch_like
+    assert case["returned"] is False
+    assert case["writes"] == []
+    assert case["finalScrollTop"] == 5000
+
+
+def test_viewport_anchor_legitimate_realign_still_writes():
+    """A real above-viewport compensation is not mistaken for a top slam."""
+    result = _run_node(ANCHOR_DRIVER)
+    if result is None:
+        pytest.skip("node unavailable")
+    case = result["legitimateDesktopRealign"]
+    assert case["returned"] is True
+    assert case["writes"] == [5100]
+    assert case["finalScrollTop"] == 5100

@@ -1,0 +1,207 @@
+{
+  "baseline_ref": "17be6646e^",
+  "candidate_commit": "591d191ed29abefca3f71a8d87211d7f7a4163e1",
+  "baseline_ui_sha256": "2b61f3b1f7bd41a15018edf5845aeefd09a0c41da3fafd07c97363675c4880df",
+  "candidate_ui_sha256": "08e932c29b2070a3f7f616c041430a2314d7e79704876f360f2a7b83ea982067",
+  "scope": "Controlled stale captured anchor, real WebUI/DOM/CSS; touch is Chromium emulation, not a physical device.",
+  "cases": [
+    {
+      "viewport": "desktop",
+      "version": "before",
+      "setup": {
+        "top": 11371,
+        "height": 23586,
+        "client": 845,
+        "anchor": {
+          "rawIdx": 0,
+          "sessionIdx": 90,
+          "key": "user||0|Question%201%3A%20context%20line%20for%20a%20tall%20user%20row.%20context%20line%20for%20a%20tall%20user%20row.%20context%20line%20for%20a%20tall%20user%20row.%20context%20line%20for%20a%20tall%20user%20row.%20context%20line",
+          "topOffset": 70,
+          "topPadBefore": 0,
+          "scrollHeightAtCapture": 23586,
+          "inputGeneration": 0
+        },
+        "follow": false,
+        "native": "none",
+        "coarse": false,
+        "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/161.0.8219.4 Safari/537.36"
+      },
+      "stale_restore": {
+        "before": 11371,
+        "after": 0,
+        "restored": true
+      },
+      "growth_control": {
+        "before": -95.1875,
+        "after": -95.1875,
+        "growth": 120,
+        "top": 11491
+      }
+    },
+    {
+      "viewport": "desktop",
+      "version": "after",
+      "setup": {
+        "top": 11371,
+        "height": 23586,
+        "client": 845,
+        "anchor": {
+          "rawIdx": 0,
+          "sessionIdx": 90,
+          "key": "user||0|Question%201%3A%20context%20line%20for%20a%20tall%20user%20row.%20context%20line%20for%20a%20tall%20user%20row.%20context%20line%20for%20a%20tall%20user%20row.%20context%20line%20for%20a%20tall%20user%20row.%20context%20line",
+          "topOffset": 70,
+          "topPadBefore": 0,
+          "scrollHeightAtCapture": 23586,
+          "inputGeneration": 0
+        },
+        "follow": false,
+        "native": "none",
+        "coarse": false,
+        "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/161.0.8219.4 Safari/537.36"
+      },
+      "stale_restore": {
+        "before": 11371,
+        "after": 11371,
+        "restored": false
+      },
+      "growth_control": {
+        "before": -95.1875,
+        "after": -95.1875,
+        "growth": 120,
+        "top": 11491
+      }
+    },
+    {
+      "viewport": "narrow",
+      "version": "before",
+      "setup": {
+        "top": 17343,
+        "height": 35352,
+        "client": 667,
+        "anchor": {
+          "rawIdx": 0,
+          "sessionIdx": 90,
+          "key": "user||0|Question%201%3A%20context%20line%20for%20a%20tall%20user%20row.%20context%20line%20for%20a%20tall%20user%20row.%20context%20line%20for%20a%20tall%20user%20row.%20context%20line%20for%20a%20tall%20user%20row.%20context%20line",
+          "topOffset": 62,
+          "topPadBefore": 0,
+          "scrollHeightAtCapture": 35352,
+          "inputGeneration": 0
+        },
+        "follow": false,
+        "native": "none",
+        "coarse": false,
+        "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/161.0.8219.4 Safari/537.36"
+      },
+      "stale_restore": {
+        "before": 17343,
+        "after": 0,
+        "restored": true
+      },
+      "growth_control": {
+        "before": -176,
+        "after": -176,
+        "growth": 120,
+        "top": 17463
+      }
+    },
+    {
+      "viewport": "narrow",
+      "version": "after",
+      "setup": {
+        "top": 17343,
+        "height": 35352,
+        "client": 667,
+        "anchor": {
+          "rawIdx": 0,
+          "sessionIdx": 90,
+          "key": "user||0|Question%201%3A%20context%20line%20for%20a%20tall%20user%20row.%20context%20line%20for%20a%20tall%20user%20row.%20context%20line%20for%20a%20tall%20user%20row.%20context%20line%20for%20a%20tall%20user%20row.%20context%20line",
+          "topOffset": 62,
+          "topPadBefore": 0,
+          "scrollHeightAtCapture": 35352,
+          "inputGeneration": 0
+        },
+        "follow": false,
+        "native": "none",
+        "coarse": false,
+        "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/161.0.8219.4 Safari/537.36"
+      },
+      "stale_restore": {
+        "before": 17343,
+        "after": 17343,
+        "restored": false
+      },
+      "growth_control": {
+        "before": -176,
+        "after": -176,
+        "growth": 120,
+        "top": 17463
+      }
+    },
+    {
+      "viewport": "mobile",
+      "version": "before",
+      "setup": {
+        "top": 16280,
+        "height": 33015,
+        "client": 667,
+        "anchor": {
+          "rawIdx": 0,
+          "sessionIdx": 90,
+          "key": "user||0|Question%201%3A%20context%20line%20for%20a%20tall%20user%20row.%20context%20line%20for%20a%20tall%20user%20row.%20context%20line%20for%20a%20tall%20user%20row.%20context%20line%20for%20a%20tall%20user%20row.%20context%20line",
+          "topOffset": 62,
+          "topPadBefore": 0,
+          "scrollHeightAtCapture": 33015,
+          "inputGeneration": 0
+        },
+        "follow": false,
+        "native": "auto",
+        "coarse": true,
+        "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/161.0.8219.4 Safari/537.36"
+      },
+      "stale_restore": {
+        "before": 16280,
+        "after": 0,
+        "restored": true
+      },
+      "growth_control": {
+        "before": -72,
+        "after": -72,
+        "growth": 120,
+        "top": 16294
+      }
+    },
+    {
+      "viewport": "mobile",
+      "version": "after",
+      "setup": {
+        "top": 16280,
+        "height": 33015,
+        "client": 667,
+        "anchor": {
+          "rawIdx": 0,
+          "sessionIdx": 90,
+          "key": "user||0|Question%201%3A%20context%20line%20for%20a%20tall%20user%20row.%20context%20line%20for%20a%20tall%20user%20row.%20context%20line%20for%20a%20tall%20user%20row.%20context%20line%20for%20a%20tall%20user%20row.%20context%20line",
+          "topOffset": 62,
+          "topPadBefore": 0,
+          "scrollHeightAtCapture": 33015,
+          "inputGeneration": 0
+        },
+        "follow": false,
+        "native": "auto",
+        "coarse": true,
+        "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/161.0.8219.4 Safari/537.36"
+      },
+      "stale_restore": {
+        "before": 16280,
+        "after": 16280,
+        "restored": false
+      },
+      "growth_control": {
+        "before": -72,
+        "after": -72,
+        "growth": 120,
+        "top": 16294
+      }
+    }
+  ]
+}
