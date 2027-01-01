@@ -22060,11 +22060,16 @@ function _restoreMessageScrollSnapshotSameFrame(snapshot){
         // else: no measurable anchor and no topPad geometry -> keep raw target.
       }
     }
-    // Top-slam guard (mirrors _restoreMessageViewportAnchor): the anchor realign
-    // can carry a stale delta when the anchor row misresolved after a live rebuild;
-    // never drive an unpinned, mid-transcript reader to the top of the transcript
-    // on it — hold the live scrollTop instead.
-    const _topSlamHold=_fbFromAnchorRealign&&snapshot.pinned!==true&&snapshot.userUnpinned===true
+    // Top-slam guard (mirrors the relative-realign guard in
+    // _restoreMessageViewportAnchor): the anchor realign can carry a stale delta
+    // when the anchor row misresolved after a live rebuild. A reader who is not
+    // already at the top must never be driven to the top of the transcript on it
+    // — hold the live scrollTop instead. This deliberately does NOT gate on
+    // snapshot.userUnpinned: _captureMessageScrollSnapshot records userUnpinned:false
+    // for a reader near the tail who has not explicitly unpinned, and that reader
+    // must be protected just the same. The invariant is "non-top reader + stale
+    // top-targeting realign", independent of the userUnpinned flag.
+    const _topSlamHold=_fbFromAnchorRealign&&snapshot.pinned!==true
       &&el.scrollTop>2&&_fbTarget<=2;
     if(!_topSlamHold){
       _programmaticScroll=true;_programmaticScrollSetAt=performance.now();
