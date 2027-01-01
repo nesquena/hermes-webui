@@ -658,7 +658,7 @@ python3 -c "import hermes_constants; print(hasattr(hermes_constants, 'pin_proces
 | Log text | Cause | Effect |
 |---|---|---|
 | `has no context-local home override (older than v0.18.0)` | Hermes Agent older than v0.18.0 | All memory (external and built-in) is off for every agent. |
-| `no claim_instance; older than 2026-10-17` | Agent without `claim_instance`, and this WebUI serves several profiles (a named profile directory exists, or two profile homes were used) | External providers are off for every agent; built-in memory still works. A single-profile install keeps them. |
+| `claim_instance seam was not found (Agents older than 2026-10-17 have none)` | No callable `claim_instance` in the module that defines the Agent's `MemoryManager` (`agent.memory_manager`, or `agent.memory_manager.manager` on Agents where it is a package), and this WebUI serves several profiles (a named profile directory exists, or two profile homes were used) | External providers are off for every agent; built-in memory still works. A single-profile install keeps them. |
 | `returned the same shared provider instance that already serves profile home` | The provider plugin hands every agent one shared instance | The first profile that used it keeps it until the WebUI restarts; the others run without it. |
 
 If Hermes Agent declines to claim an external provider while building a session agent, WebUI includes that provider in the session memory status. Built-in memory remains available when otherwise enabled. This status reports the refusal; recording it does not change whether the constructed agent is cached.
@@ -669,7 +669,7 @@ Session boundaries (cache eviction, a new chat, shutdown) commit memory as the s
 ```bash
 grep -E '\[webui\] #(8517|8613|8804)' <webui-server-log>
 python3 -c "import hermes_constants as h; print('v0.18.0 home override:', callable(getattr(h, 'set_hermes_home_override', None)))"
-python3 -c "import agent.memory_manager as m; print('claim_instance:', callable(getattr(m, 'claim_instance', None)))"
+python3 -c "import sys, agent.memory_manager as m; s = sys.modules[m.MemoryManager.__module__]; print('claim_instance:', callable(getattr(s, 'claim_instance', None)))"
 ```
 
 **Fix.** Upgrade Hermes Agent and restart the WebUI. For the shared-instance warning, the provider plugin must return a new instance per agent (the documented provider contract); until it does, only the first profile keeps it.
@@ -702,7 +702,7 @@ The other `#8804` DEBUG lines (`could not record the build home`, `could not mar
 ```bash
 grep -E '\[webui\] #8804' <webui-server-log>
 python3 -c "import agent.memory_manager as m; print('release_soft:', callable(getattr(m.MemoryManager, 'release_soft', None)))"
-python3 -c "import agent.memory_manager as m; print('claim_instance:', callable(getattr(m, 'claim_instance', None)))"
+python3 -c "import sys, agent.memory_manager as m; s = sys.modules[m.MemoryManager.__module__]; print('claim_instance:', callable(getattr(s, 'claim_instance', None)))"
 ```
 
 **Fix.** Upgrade Hermes Agent and restart the WebUI. From 2026-10-19 on, the Agent's own soft release takes over and no construction waits. Leave `compression.prepare_ahead` off unless you use it; with it on, an eviction whose owner can't be resolved can cost one unused background model call.
