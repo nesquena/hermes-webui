@@ -201,8 +201,9 @@ renders the labels as buttons directly below the reply that offered them
   has a known gap: the canonical session protocol's `prompt.submit` carries only
   the session id, input id and user text - there is no field for an ephemeral
   system prompt - so the suggestion paragraph never reaches the model on those
-  chats. In-process turns and the Runs API / chat-completions gateway paths do
-  send it (`prefill_messages`); closing the session-transport gap needs an
+  chats. In-process turns, the non-streaming `POST /api/chat` fallback (via the
+  agent's ephemeral slot) and the Runs API / chat-completions gateway paths
+  (`prefill_messages`) do send it; closing the session-transport gap needs an
   Agent-side protocol extension.
 
 ### Composer sizing

@@ -180,3 +180,110 @@ def test_suggestions_prompt_reaches_the_agent_ephemerally_not_as_history(
     assert persisted, "worker handed no system message"
     assert "WebUI suggestion buttons" not in persisted
     assert "`suggestions`" not in persisted
+
+
+def test_sync_chat_carries_suggestions_prompt_ephemerally(tmp_path, monkeypatch):
+    """POST /api/chat (non-streaming fallback) must hand the paragraph too.
+
+    ``_handle_chat_sync`` builds its own persisted system message and never
+    calls ``_webui_ephemeral_system_prompt()``, so it sets the agent's
+    ephemeral slot explicitly. The persisted ``system_message`` must stay free
+    of the block.
+    """
+    import copy
+
+    import api.config as config
+    import api.models as models
+    import api.routes as routes
+
+    monkeypatch.delenv("HERMES_WEBUI_SUGGESTIONS", raising=False)
+    state_dir = tmp_path / "state"
+    session_dir = state_dir / "sessions"
+    session_dir.mkdir(parents=True)
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", state_dir / "session_index.json")
+    monkeypatch.setattr(routes, "SESSION_INDEX_FILE", state_dir / "session_index.json")
+    monkeypatch.setattr(routes, "get_session", models.get_session)
+    monkeypatch.setattr(routes, "title_from", models.title_from)
+    monkeypatch.setattr(
+        config, "get_config", lambda: {"model": "test-model", "provider": "test-provider"}
+    )
+    monkeypatch.setattr(
+        routes, "get_config", lambda: {"model": "test-model", "provider": "test-provider"}
+    )
+    monkeypatch.setattr(routes, "resolve_trusted_workspace", lambda value, **_kw: tmp_path)
+    monkeypatch.setattr(routes, "load_settings", lambda: {})
+    monkeypatch.setattr(routes, "_resolve_cli_toolsets", lambda: [])
+
+    raw = [
+        {"role": "user", "content": "first question"},
+        {"role": "assistant", "content": "first answer"},
+    ]
+    session = models.Session(
+        session_id="sync_suggestions_prompt",
+        workspace=str(tmp_path),
+        messages=list(raw),
+        context_messages=list(raw),
+        model="test-model",
+        model_provider="test-provider",
+    )
+    session.save(touch_updated_at=False)
+
+    seen = {}
+
+    class FakeAgent:
+        ephemeral_system_prompt = None
+
+        def __init__(self, session_id=None, **_kwargs):
+            self.session_id = session_id or "sync_suggestions_prompt"
+
+        def run_conversation(self, **kwargs):
+            seen["ephemeral"] = self.ephemeral_system_prompt
+            seen["system_message"] = kwargs.get("system_message") or ""
+            return {
+                "messages": [copy.deepcopy(m) for m in raw]
+                + [
+                    {"role": "user", "content": kwargs.get("persist_user_message") or "next"},
+                    {"role": "assistant", "content": "ok"},
+                ]
+            }
+
+    monkeypatch.setitem(sys.modules, "run_agent", types.SimpleNamespace(AIAgent=FakeAgent))
+
+    class _Handler:
+        status = None
+        headers = {}
+        body = bytearray()
+
+        def __init__(self):
+            self.wfile = self
+
+        def send_response(self, status):
+            self.status = status
+
+        def send_header(self, name, value):
+            self.headers[name] = value
+
+        def end_headers(self):
+            pass
+
+        def write(self, data):
+            self.body.extend(data)
+
+    handler = _Handler()
+    routes._handle_chat_sync(
+        handler,
+        {
+            "session_id": session.session_id,
+            "message": "follow-up",
+            "workspace": str(tmp_path),
+        },
+    )
+    assert handler.status == 200, (handler.status, bytes(handler.body))
+    assert seen["ephemeral"], "sync route handed the agent no ephemeral prompt"
+    assert _WEBUI_SUGGESTIONS_PROMPT in seen["ephemeral"]
+    assert "WebUI suggestion buttons" in seen["ephemeral"]
+    persisted = seen["system_message"]
+    assert persisted, "sync route handed no system message"
+    assert "WebUI suggestion buttons" not in persisted
+    assert "`suggestions`" not in persisted
