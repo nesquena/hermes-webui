@@ -2722,7 +2722,7 @@ async function _switchProfileForSessionLoad(profile){
     S.activeProfileIsDefault=!!data.is_default;
     // The previous profile's cached transcripts must not stay reachable from
     // this one (ids are unique only per profile home).
-    if(typeof _sessionPersistClearAll==='function') _sessionPersistClearAll();
+    if(typeof _sessionPersistClearAll==='function') await _sessionPersistClearAll();
     if(typeof _resetCronUnreadForProfileSwitch==='function'){
       _resetCronUnreadForProfileSwitch();
     }
@@ -2858,9 +2858,7 @@ function _sessionSwitchCacheKey(sid, profile){
 
 function _sessionSwitchCacheIdle(session){
   if(!session || !session.session_id) return false;
-  if(typeof _isServerIdleSessionRow === 'function') return _isServerIdleSessionRow(session);
-  return !session.is_streaming && !session.active_stream_id &&
-    !session.pending_user_message && !session.has_pending_user_message && !session.pending_started_at;
+  return Boolean(_isServerIdleSessionRow(session));
 }
 
 function _sessionSwitchCacheTouch(key, entry){
@@ -2973,6 +2971,9 @@ let _sessionPersistPrefetchTimer = null;
 let _sessionPersistPrefetchRunning = false;
 let _sessionPersistPrefetchQueued = false;
 const _sessionPersistPrefetchInFlight = new Set();
+// Bumped by _sessionPersistClearAll(): a save or prefetch started under an
+// older epoch must not repopulate the store after the clear.
+let _sessionPersistEpoch = 0;
 
 function _sessionPersistAvailable(){
   try{ return typeof indexedDB !== 'undefined' && indexedDB !== null; }catch(_){ return false; }
@@ -3076,6 +3077,7 @@ function _sessionPersistSavePayload(sid, msgs, limit, stamp){
     if(!stamp || !_sessionSwitchCacheStampMatches(stamp, _sessionSwitchCacheStamp(msgs.session))) return false;
     const msgsCopy = _sessionSwitchCacheClone(msgs);
     if(!msgsCopy) return false;
+    const epoch = _sessionPersistEpoch;
     const key = _sessionSwitchCacheKey(sid, msgsCopy.session.profile);
     const payload = {
       sid: key,
@@ -3093,6 +3095,7 @@ function _sessionPersistSavePayload(sid, msgs, limit, stamp){
     };
     _sessionPersistRequestStorage();
     void _sessionPersistTx('readwrite', (h) => {
+      if(epoch !== _sessionPersistEpoch) return;
       h.entries.put(payload);
       h.index.put(row);
       h.set(true);
@@ -3141,12 +3144,21 @@ function _sessionPersistDelete(sid, profile){
 }
 
 // Drops the whole on-device copy (every profile): signing out or switching
-// profile must not leave another account's transcripts behind.
+// profile must not leave another account's transcripts behind. The epoch bump
+// retires every in-flight save/prefetch; the returned promise settles once the
+// IndexedDB clear has committed, so callers can await it before leaving.
 function _sessionPersistClearAll(){
+  _sessionPersistEpoch++;
   try{ _sessionSwitchCache.clear(); }catch(_){}
   try{
-    void _sessionPersistTx('readwrite', (h) => { h.entries.clear(); h.index.clear(); });
+    if(_sessionPersistPrefetchTimer){
+      clearTimeout(_sessionPersistPrefetchTimer);
+      _sessionPersistPrefetchTimer = null;
+    }
   }catch(_){}
+  try{
+    return _sessionPersistTx('readwrite', (h) => { h.entries.clear(); h.index.clear(); });
+  }catch(_){ return Promise.resolve(null); }
 }
 
 // Keeps the newest maxEntries entries under maxBytes, reading only the small
@@ -3254,9 +3266,11 @@ async function _sessionPersistPrefetchOne(session){
   const key = _sessionSwitchCacheKey(sid, session && session.profile);
   if(!sid || _sessionPersistPrefetchInFlight.has(key)) return;
   _sessionPersistPrefetchInFlight.add(key);
+  const epoch = _sessionPersistEpoch;
   const quiet = {timeoutToast:false, redirect401:false, retries:0};
   try{
     const meta = await api(`/api/session?session_id=${encodeURIComponent(sid)}&messages=0&resolve_model=0`, quiet);
+    if(epoch !== _sessionPersistEpoch) return;
     if(!meta || !meta.session || meta.session.session_id !== sid) return;
     if(!_sessionSwitchCacheIdle(meta.session)) return;
     // The row may have drained or the user may have opened it since the queue
@@ -3272,6 +3286,7 @@ async function _sessionPersistPrefetchOne(session){
       `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0${limitParam}${expandParam}`,
       {...quiet, timeoutMs:120000}
     );
+    if(epoch !== _sessionPersistEpoch) return;
     if(!msgs || !msgs.session || msgs.session.session_id !== sid) return;
     _sessionPersistSavePayload(sid, msgs, bounded, _sessionSwitchCacheStamp(meta.session));
   }catch(_){
@@ -3286,8 +3301,10 @@ async function _sessionPersistPrefetchRun(){
   if(!_sessionPersistAvailable()) return;
   _sessionPersistRequestStorage();
   _sessionPersistPrefetchRunning = true;
+  const epoch = _sessionPersistEpoch;
   try{
     const stored = await _sessionPersistIndexAll();
+    if(epoch !== _sessionPersistEpoch) return;
     const candidates = _sessionPersistPrefetchCandidates().filter((s) => {
       const row = stored[_sessionSwitchCacheKey(s.session_id, s.profile)];
       if(!row || !row.stamp) return true;
@@ -3299,6 +3316,7 @@ async function _sessionPersistPrefetchRun(){
     for(let w = 0; w < width; w++){
       workers.push((async () => {
         while(next < candidates.length){
+          if(epoch !== _sessionPersistEpoch) return;
           if(typeof document !== 'undefined' && document && document.hidden) return;
           await _sessionPersistPrefetchOne(candidates[next++]);
         }
@@ -3308,9 +3326,11 @@ async function _sessionPersistPrefetchRun(){
   }catch(_){
   }finally{
     _sessionPersistPrefetchRunning = false;
-    if(_sessionPersistPrefetchQueued){
+    if(_sessionPersistPrefetchQueued && epoch === _sessionPersistEpoch){
       _sessionPersistPrefetchQueued = false;
       _sessionPersistPrefetchSchedule();
+    } else if(_sessionPersistPrefetchQueued){
+      _sessionPersistPrefetchQueued = false;
     }
   }
 }
@@ -3574,18 +3594,20 @@ async function loadSession(sid){
     if (forceReload) {
       // An explicit refresh is never answered from the cache: drop the held
       // transcript (the fetch below stores the fresh one under this stamp).
-      _sessionSwitchCacheDropMessages(sid, data.session && data.session.profile);
+      _sessionSwitchCacheDropMessages(sid, data && data.session && data.session.profile);
     } else if (_sessionPersistAvailable()) {
       // The on-device transcript copy of a conversation seen before a reload
       // (phone PWA relaunch) survives in IndexedDB; it is adopted only while
       // it still carries the stamp the fresh metadata just read. Skipped where
       // there is no IndexedDB at all, so that path keeps its sync shape.
-      const _persisted = await _sessionPersistLookup(sid, data.session && data.session.profile);
+      // `data` can be undefined here when api() redirected on a 401: the
+      // `if (!data)` guard below owns that case, so read nothing off it.
+      const _persisted = await _sessionPersistLookup(sid, data && data.session && data.session.profile);
       if (!_isCurrentLoad()) {
         _rearmActiveSessionStream();
         return;
       }
-      if (_persisted) _sessionPersistPromote(sid, _persisted, data.session && data.session.profile);
+      if (_persisted) _sessionPersistPromote(sid, _persisted, data && data.session && data.session.profile);
     }
   } catch(e) {
     const metadataErrorStatus=e.status;

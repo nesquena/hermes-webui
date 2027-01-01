@@ -139,11 +139,19 @@ const tick = () => new Promise((r) => setTimeout(r, 10));
   _sessionSwitchCachePutMeta('s1', metaPayload);
   RESULT.profileLookupDefault = await _sessionPersistLookup('s1');
 
-  // Clear-all (sign-out, profile switch) empties memory and both stores.
+  // Clear-all (sign-out, profile switch) empties memory and both stores ...
   _sessionPersistClearAll();
   await tick();
   RESULT.afterClearAll = Object.keys(await _sessionPersistIndexAll()).length;
   RESULT.afterClearAllMemory = _sessionSwitchCache.size;
+
+  // ... and a save already in flight when the clear runs must not repopulate
+  // the store (the epoch bump retires it).
+  _sessionSwitchCachePutMeta('late', meta({session_id: 'late'}));
+  _sessionPersistSavePayload('late', msgs({session_id: 'late'}), 30, _sessionSwitchCacheStamp(meta({session_id: 'late'}).session));
+  _sessionPersistClearAll();
+  await tick();
+  RESULT.lateWriteAfterClear = Object.keys(await _sessionPersistIndexAll()).length;
 
   // Trim keeps the newest rows under the entry cap and the byte cap.
   await _sessionPersistTx('readwrite', (h) => {
@@ -230,6 +238,7 @@ def test_persistent_cache_roundtrip_in_node():
     assert out["profileLookupDefault"] is None
     assert out["afterClearAll"] == 0
     assert out["afterClearAllMemory"] == 0
+    assert out["lateWriteAfterClear"] == 0
     assert out["trimCount"] == 60
     assert out["trimKeptOldest"] is False
     assert out["trimKeptNewest"] is True
@@ -273,10 +282,13 @@ def test_cache_is_cleared_on_session_delete_sign_out_and_profile_switch():
     delete_body = _function_body(SESSIONS_JS, "deleteSession")
     assert "_sessionSwitchCacheInvalidate(sid," in delete_body
     switch_body = _function_body(SESSIONS_JS, "_switchProfileForSessionLoad")
-    assert "_sessionPersistClearAll()" in switch_body
+    assert "await _sessionPersistClearAll()" in switch_body
     panels_js = Path("static/panels.js").read_text(encoding="utf-8")
-    assert "_sessionPersistClearAll()" in _function_body(panels_js, "signOut")
-    assert "_sessionPersistClearAll()" in _function_body(panels_js, "switchToProfile")
+    # Sign-out and profile switch wait for the clear to commit before leaving.
+    assert "await _sessionPersistClearAll()" in _function_body(panels_js, "signOut")
+    assert "await _sessionPersistClearAll()" in _function_body(panels_js, "switchToProfile")
+    # Clearing a conversation drops its cached transcript too.
+    assert "_sessionSwitchCacheInvalidate(session.session_id" in _function_body(panels_js, "clearConversation")
 
 
 def test_repaired_database_reopens_at_its_bumped_version():

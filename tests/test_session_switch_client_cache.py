@@ -259,3 +259,29 @@ def test_ensure_messages_loaded_serves_from_cache_and_stores_fetch():
     # The cached transcript is only adopted when it exists; the network call
     # keeps its pinned shape (tests/test_api_timeout.py greps the same text).
     assert "data = data || await api(" in body
+
+
+def test_load_session_never_reads_data_before_the_401_guard():
+    """api() returns undefined after a 401 redirect; the cache reads inside the
+    try must not dereference data.session, or an expired login shows a load
+    error before the `if (!data)` guard can handle it."""
+    body = _function_body(SESSIONS_JS, "loadSession")
+    try_start = body.find("messages=0&resolve_model=0")
+    try_end = body.find("} catch(e) {", try_start)
+    assert try_start != -1 and try_end != -1
+    meta_part = body[try_start:try_end]
+    assert meta_part.count("data && data.session && data.session.profile") >= 3
+    stripped = meta_part.replace("data && data.session && data.session.profile", "")
+    assert "data.session" not in stripped, (
+        "a bare data.session read inside the try throws when api() returned "
+        "undefined on a 401 redirect"
+    )
+
+
+def test_switch_cache_idle_delegates_to_the_shared_helper():
+    idle_src = _function_body(SESSIONS_JS, "_sessionSwitchCacheIdle")
+    assert "_isServerIdleSessionRow(session)" in idle_src
+    assert "is_streaming" not in idle_src, (
+        "the idle rule lives in _isServerIdleSessionRow only; a second copy "
+        "drifts when idle fields change"
+    )

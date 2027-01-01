@@ -19,6 +19,7 @@ persist helpers loadSession calls unguarded are shimmed to a miss here instead.
 persistent store itself.
 """
 from pathlib import Path
+import re
 
 SESSIONS_JS = Path(__file__).resolve().parents[1] / "static" / "sessions.js"
 _BLOCK_START = "// ── Session switch cache"
@@ -34,11 +35,20 @@ _HARNESS_SHIMS = (
 )
 
 
+def _idle_helper_source(src: str) -> str:
+    """The cache block's idle test delegates to the real _isServerIdleSessionRow;
+    the slice has to carry that function too."""
+    m = re.search(r"function _isServerIdleSessionRow\(s\) \{.*?\n\}", src, re.S)
+    assert m, "function _isServerIdleSessionRow not found"
+    return m.group(0)
+
+
 def switch_cache_source(*, include_persist: bool = False) -> str:
     src = SESSIONS_JS.read_text(encoding="utf-8")
     start = src.index(_BLOCK_START)
+    helper = "let _allSessions = [];\n" + _idle_helper_source(src) + "\n"
     if include_persist:
         end = src.index(_BLOCK_END, start)
-        return "let _allSessions = [];\n" + src[start:end] + "\n"
+        return helper + src[start:end] + "\n"
     end = src.index(_BLOCK_END_MEMORY, start)
-    return "let _allSessions = [];\n" + src[start:end] + "\n" + _HARNESS_SHIMS
+    return helper + src[start:end] + "\n" + _HARNESS_SHIMS
