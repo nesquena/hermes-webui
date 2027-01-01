@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -335,3 +336,64 @@ def test_hardlink_alias_then_atomic_replacement_preserves_in_memory_override(
     cfg_c.write_text("model:\n  default: disk-c\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_CONFIG_PATH", str(cfg_c))
     assert config.get_config().get("model", {}).get("default") == "disk-c"
+
+
+def test_concurrent_refresh_isolates_accepted_alias_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Adding an accepted alias to an older snapshot must not leak into a newer load."""
+    cfg_a = tmp_path / "a.yaml"
+    cfg_b = tmp_path / "b.yaml"
+    cfg_c = tmp_path / "c.yaml"
+    cfg_a.write_text("model:\n  default: disk-a\n", encoding="utf-8")
+    cfg_c.write_text("model:\n  default: disk-c\n", encoding="utf-8")
+    os.link(cfg_a, cfg_b)
+
+    monkeypatch.setenv("HERMES_CONFIG_PATH", str(cfg_a))
+    config.reload_config()
+
+    entered_match = threading.Event()
+    release_match = threading.Event()
+    orig_same_target = config._same_config_target
+
+    def _paused_same_target(a, b):
+        res = orig_same_target(a, b)
+        if res and not entered_match.is_set():
+            entered_match.set()
+            assert release_match.wait(timeout=5.0), "timed out waiting for concurrent reload"
+        return res
+
+    results: list[bool] = []
+    errors: list[BaseException] = []
+
+    def _reader() -> None:
+        try:
+            results.append(config._matches_cached_config_file(cfg_b))
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    with patch.object(config, "_same_config_target", side_effect=_paused_same_target):
+        t = threading.Thread(target=_reader)
+        t.start()
+        assert entered_match.wait(timeout=5.0), "reader did not reach _same_config_target"
+
+        # Concurrently load unrelated config C (replaces _cfg_identity_state with a new tuple)
+        # and set an in-memory override on C before the reader finishes adding B to its old set.
+        monkeypatch.setenv("HERMES_CONFIG_PATH", str(cfg_c))
+        config.reload_config()
+        loaded_c = config.get_config()
+        loaded_c["model"]["default"] = "override-c"
+
+        release_match.set()
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+    assert not errors
+    assert results == [True]
+
+    # The new _cfg_identity_state for C must NOT contain B in its accepted_targets,
+    # so reading B must load disk-a instead of returning C's in-memory override.
+    _, _, current_accepted = config._cfg_identity_state
+    assert cfg_b.resolve() not in current_accepted
+    monkeypatch.setenv("HERMES_CONFIG_PATH", str(cfg_b))
+    assert config.get_config().get("model", {}).get("default") == "disk-a"
