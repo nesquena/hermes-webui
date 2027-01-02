@@ -139,6 +139,8 @@ For self-hosted VM or homelab installs, `ctl.sh` wraps the common daemon lifecyc
 
 `ctl.sh start` runs the bootstrap in foreground/no-browser mode behind the daemon wrapper, writes logs to `~/.hermes/webui.log`, and respects `.env` plus inline overrides such as `HERMES_WEBUI_HOST=0.0.0.0 ./ctl.sh start`.
 
+For all `ctl.sh` commands, an explicit shell `HERMES_HOME` takes priority over the WebUI repository’s `.env`, followed by the default `~/.hermes`. Use an absolute path or a leading `~/` in `.env`. Stop the daemon before changing homes so `ctl.sh` can still find its PID file.
+
 > **Stopping the server.** Each launch method has its own stop path because only `ctl.sh start` writes a PID file (`~/.hermes/webui.pid`):
 >
 > | Launch method | How to stop |

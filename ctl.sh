@@ -4,11 +4,6 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/health_probe.sh
 . "${REPO_ROOT}/scripts/lib/health_probe.sh"
-HERMES_HOME="${HERMES_HOME:-${HOME}/.hermes}"
-PID_FILE="${HERMES_WEBUI_PID_FILE:-${HERMES_HOME}/webui.pid}"
-LOG_FILE="${HERMES_WEBUI_LOG_FILE:-${HERMES_HOME}/webui.log}"
-STATE_FILE="${HERMES_WEBUI_CTL_STATE_FILE:-${HERMES_HOME}/webui.ctl.env}"
-DEFAULT_STATE_DIR="${HERMES_WEBUI_STATE_DIR:-${HERMES_HOME}/webui}"
 DEFAULT_LAUNCHD_LABEL="${HERMES_WEBUI_LAUNCHD_LABEL:-com.parantoux.hermes-webui}"
 # Stop drain (#7293). The server answers the first SIGTERM with a bounded drain
 # of HERMES_WEBUI_SHUTDOWN_DRAIN_SECONDS (default 90, capped at 3600), then
@@ -37,7 +32,7 @@ ensure_home() {
 }
 
 _apply_env_file_safely() {
-  local env_file="$1"
+  local env_file="$1" only_key="${2:-}"
   local line key value
   while IFS= read -r line || [[ -n "${line}" ]]; do
     line="${line#${line%%[![:space:]]*}}"
@@ -52,6 +47,7 @@ _apply_env_file_safely() {
     value="${line#*=}"
     key="${key//[[:space:]]/}"
     [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    [[ -z "${only_key}" || "${key}" == "${only_key}" ]] || continue
     case "${key}" in
       UID | GID | EUID | EGID | PPID) continue ;;
     esac
@@ -89,6 +85,20 @@ _apply_env_file_safely() {
     export "${key}=${value}"
   done < "${env_file}"
 }
+
+# Resolve the home before deriving paths, including for logs and the stop
+# half of restart. Those commands need no other repo dotenv settings here.
+if [[ -z "${HERMES_HOME:-}" && "${HERMES_WEBUI_NO_DOTENV:-0}" != "1" && -f "${REPO_ROOT}/.env" ]]; then
+  _apply_env_file_safely "${REPO_ROOT}/.env" HERMES_HOME
+  if [[ "${HERMES_HOME:-}" == "~/"* ]]; then
+    HERMES_HOME="${HOME}/${HERMES_HOME#\~/}"
+  fi
+fi
+HERMES_HOME="${HERMES_HOME:-${HOME}/.hermes}"
+PID_FILE="${HERMES_WEBUI_PID_FILE:-${HERMES_HOME}/webui.pid}"
+LOG_FILE="${HERMES_WEBUI_LOG_FILE:-${HERMES_HOME}/webui.log}"
+STATE_FILE="${HERMES_WEBUI_CTL_STATE_FILE:-${HERMES_HOME}/webui.ctl.env}"
+DEFAULT_STATE_DIR="${HERMES_WEBUI_STATE_DIR:-${HERMES_HOME}/webui}"
 
 _load_repo_dotenv_preserving_env() {
   [[ "${HERMES_WEBUI_NO_DOTENV:-0}" == "1" ]] && return 0
