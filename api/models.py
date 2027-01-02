@@ -2922,6 +2922,11 @@ class Session:
             'last_message_at': last_message_at,
             'transcript_generation': self.transcript_generation,
             'transcript_generation_baseline': self.transcript_generation_baseline,
+            # Freshest persisted Anchor-scene write on this transcript: an
+            # anchor scene is stored onto its message without moving any
+            # message count or timestamp, so a client cache that holds a
+            # transcript needs this to notice the scene it predates.
+            'anchor_scene_updated_at': _session_scene_updated_at(self),
             # A capped-out sidebar row cannot afford the reconciled walk, so
             # the overlay needs the sidecar's own shrink authority from the
             # metadata prefix: a truncated sidecar plus append-only state.db

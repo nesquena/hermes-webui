@@ -39,6 +39,7 @@ SESSIONS_JS = (ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
 # default; import it the same way the other node-harness tests do.
 sys.path.insert(0, str(ROOT / "tests"))
 import _unread_store_helpers as unread_store_helpers  # noqa: E402
+from tests._switch_cache_src import switch_cache_source  # noqa: E402
 
 
 def _load_session_block() -> str:
@@ -364,6 +365,7 @@ def _hidden_completion_script(*, hidden: bool) -> str:
     get_counts = _extract("_getSessionViewedCounts")
     save_counts = _extract("_saveSessionViewedCounts")
     actively_viewed = _extract("_isSessionActivelyViewedForList")
+    cache = switch_cache_source()
 
     visibility = "'hidden'" if hidden else "'visible'"
     has_focus = "false" if hidden else "true"
@@ -421,6 +423,7 @@ async function api(url) {{ _apiCalled = true; return _apiResult; }}
 {mark_unread}
 {set_viewed}
 {actively_viewed}
+{cache}
 {ensure}
 {unread_store_helpers.BLOCK}
 

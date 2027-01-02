@@ -29,6 +29,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from tests._switch_cache_src import switch_cache_source
+
 ROOT = Path(__file__).resolve().parents[1]
 SESSIONS_JS_PATH = ROOT / "static" / "sessions.js"
 UI_JS_PATH = ROOT / "static" / "ui.js"
@@ -41,7 +43,7 @@ def _helper_src() -> str:
     start = src.find("function _messageComparableText")
     end = src.find("// Load older messages", start)
     assert start != -1 and end != -1, "sessions.js helper slice markers not found"
-    return src[start:end]
+    return switch_cache_source() + src[start:end]
 
 
 def _function(src: str, name: str) -> str:

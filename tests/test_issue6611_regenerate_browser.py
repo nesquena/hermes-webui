@@ -3,6 +3,7 @@ import subprocess
 from pathlib import Path
 
 from tests._issue6611_fixture import load_issue6611_fixture
+from tests._switch_cache_src import switch_cache_source
 from tests.js_source_extract import extract_function
 
 
@@ -150,6 +151,7 @@ def test_metadata_without_revision_loads_messages_before_regenerating():
     sessions = (ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
     ui = (ROOT / "static" / "ui.js").read_text(encoding="utf-8")
     functions = "\n".join([
+        switch_cache_source(),
         extract_function(sessions, "_adoptRegenerationRevision"),
         extract_function(sessions, "_ensureMessagesLoaded", "async function"),
         extract_function(sessions, "_ensureAllMessagesLoaded", "async function"),

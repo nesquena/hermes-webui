@@ -5462,6 +5462,8 @@ async function clearConversation() {
     const data = await api('/api/session/clear', {method:'POST',
       body: JSON.stringify({session_id: session.session_id})});
     if(_sessionLeftScreen(session)) return;
+    // The cleared transcript must not come back from the switch cache.
+    if(typeof _sessionSwitchCacheInvalidate==='function') _sessionSwitchCacheInvalidate(session.session_id, session.profile);
     S.session = data.session;
     S.messages = [];
     S.toolCalls = [];
@@ -7865,6 +7867,9 @@ async function switchToProfile(name) {
     if (typeof _clearEmptyComposerModelOverride === 'function') _clearEmptyComposerModelOverride();
     S.activeProfile = data.active || name;
     S.activeProfileIsDefault = !!data.is_default;
+    // Drop the previous profile's cached transcripts (ids collide across
+    // profile homes) before the new profile's list renders.
+    if (typeof _sessionPersistClearAll === 'function') await _sessionPersistClearAll();
     // The switch's optimistic chip already claims the new profile, but the
     // localStorage hidden_tabs / tab_order mirror still holds the PREVIOUS
     // profile's snapshot until _refreshProfileSwitchBackground()'s
@@ -14357,6 +14362,9 @@ async function saveSettings(andClose){
 
 async function signOut(){
   try{
+    // Wait for the cache clear to commit before navigating: unloading the
+    // page mid-clear could abort the transaction and leave transcripts behind.
+    if (typeof _sessionPersistClearAll === 'function') await _sessionPersistClearAll();
     const response=await api('/api/auth/logout',{method:'POST',body:'{}'});
     window.location.href=response.trusted_logout_url||'login';
   }catch(e){

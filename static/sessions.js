@@ -2720,6 +2720,9 @@ async function _switchProfileForSessionLoad(profile){
     const data=await api('/api/profile/switch',{method:'POST',body:JSON.stringify({name}),timeoutToast:false});
     S.activeProfile=data.active||name;
     S.activeProfileIsDefault=!!data.is_default;
+    // The previous profile's cached transcripts must not stay reachable from
+    // this one (ids are unique only per profile home).
+    if(typeof _sessionPersistClearAll==='function') await _sessionPersistClearAll();
     if(typeof _resetCronUnreadForProfileSwitch==='function'){
       _resetCronUnreadForProfileSwitch();
     }
@@ -2786,6 +2789,563 @@ async function _switchProfileForSessionLoad(profile){
   }finally{
     if(reasoningSwitchHeld) _endReasoningProfileSwitch();
   }
+}
+
+// ── Session switch cache ────────────────────────────────────────────────────
+// Opening a conversation costs two awaited GET /api/session calls: the session
+// metadata, then the messages tail. The metadata read always happens: it is
+// the authority for which session is on screen (the pending window every
+// switch shows) and it carries the stamp the transcript is checked against.
+// The transcript tail is the expensive half, so the last few payloads are kept
+// in memory and served while the fresh metadata still carries the stamp they
+// were stored under — message count, visible count, last message timestamp,
+// transcript generation and the anchor-scene fingerprint (a settled worklog is
+// persisted onto the message without moving any count). Anything else falls
+// back to the normal network fetch. Payloads are cloned on serve so
+// render-path mutations never leak back in.
+const _SESSION_SWITCH_CACHE_MAX = 8;
+const _sessionSwitchCache = new Map();
+
+function _sessionSwitchCacheClone(value){
+  if(value == null) return value;
+  try{
+    if(typeof structuredClone === 'function') return structuredClone(value);
+  }catch(_){}
+  try{ return JSON.parse(JSON.stringify(value)); }catch(_){ return null; }
+}
+
+function _sessionSwitchCacheStamp(session){
+  const s = session || {};
+  return {
+    message_count: Number(s.message_count || 0),
+    visible_message_count: Number(s.visible_message_count),
+    // messages=0 metadata has no transcript to read timestamps from and falls
+    // back to updated_at, while the messages tail reports the last message
+    // timestamp: after a rename or a metadata-only save the two disagree even
+    // though the transcript did not change. Carry updated_at too and let the
+    // matcher accept either one agreeing.
+    last_message_at: Number(s.last_message_at || s.updated_at || 0),
+    updated_at: Number(s.updated_at || 0),
+    transcript_generation: Number(s.transcript_generation || 0),
+    anchor_scene_updated_at: Number(s.anchor_scene_updated_at || 0),
+  };
+}
+
+// Two stamps name the same transcript when the timestamp (either the message
+// timestamp or updated_at) agrees, the generation and the scene fingerprint
+// agree and one of the two message counts does.
+function _sessionSwitchCacheStampMatches(a, b){
+  try{
+    if(!a || !b) return false;
+    if(Number(a.transcript_generation || 0) !== Number(b.transcript_generation || 0)) return false;
+    if(Number(a.anchor_scene_updated_at || 0) !== Number(b.anchor_scene_updated_at || 0)) return false;
+    const aUpdated = Number(a.updated_at || 0);
+    const bUpdated = Number(b.updated_at || 0);
+    const timeMatches = Number(a.last_message_at) === Number(b.last_message_at) ||
+      (aUpdated > 0 && aUpdated === bUpdated);
+    if(!timeMatches) return false;
+    if(Number(a.message_count) === Number(b.message_count)) return true;
+    const aVisible = Number(a.visible_message_count);
+    const bVisible = Number(b.visible_message_count);
+    return Number.isFinite(aVisible) && Number.isFinite(bVisible) && aVisible === bVisible;
+  }catch(_){ return false; }
+}
+
+function _sessionSwitchCacheKey(sid, profile){
+  const p = (typeof profile === 'string' && profile.trim()) ? profile.trim() : 'default';
+  return p + ':' + String(sid || '');
+}
+
+function _sessionSwitchCacheIdle(session){
+  if(!session || !session.session_id) return false;
+  return Boolean(_isServerIdleSessionRow(session));
+}
+
+function _sessionSwitchCacheTouch(key, entry){
+  _sessionSwitchCache.delete(key);
+  _sessionSwitchCache.set(key, entry);
+  while(_sessionSwitchCache.size > _SESSION_SWITCH_CACHE_MAX){
+    const oldest = _sessionSwitchCache.keys().next().value;
+    _sessionSwitchCache.delete(oldest);
+  }
+}
+
+// Drops this session's copy (every profile's copy of the id, memory and
+// IndexedDB): session ids are unique only per profile home, so the cache can
+// hold two. `profile`, when known, narrows the persistent delete to one key.
+function _sessionSwitchCacheInvalidate(sid, profile){
+  try{
+    if(sid){
+      const suffix = ':' + String(sid);
+      for(const key of Array.from(_sessionSwitchCache.keys())){
+        if(String(key).endsWith(suffix)) _sessionSwitchCache.delete(key);
+      }
+    }
+  }catch(_){}
+  try{ if(sid) _sessionPersistDelete(sid, profile); }catch(_){}
+}
+
+// Called with every fresh metadata payload (loadSession's messages=0 read).
+// The entry keeps its transcript only while the new metadata still carries
+// the stamp that transcript was fetched under; any moved field drops it.
+function _sessionSwitchCachePutMeta(sid, data){
+  try{
+    const session = data && data.session;
+    if(!sid || !session || session.session_id !== sid) return;
+    const key = _sessionSwitchCacheKey(sid, session.profile);
+    if(!_sessionSwitchCacheIdle(session)){ _sessionSwitchCacheInvalidate(sid); return; }
+    const stamp = _sessionSwitchCacheStamp(session);
+    const prev = _sessionSwitchCache.get(key);
+    if(prev && prev.msgs && _sessionSwitchCacheStampMatches(prev.stamp, stamp)){
+      prev.stamp = stamp;
+      _sessionSwitchCacheTouch(key, prev);
+      return;
+    }
+    _sessionSwitchCacheTouch(key, {msgs:null, limit:null, stamp});
+  }catch(_){}
+}
+
+// Drops the held transcript of an entry (its stamp stays): an explicit
+// force-reload of the session must go to the network for the tail.
+function _sessionSwitchCacheDropMessages(sid, profile){
+  try{
+    const entry = _sessionSwitchCache.get(_sessionSwitchCacheKey(sid, profile));
+    if(!entry) return;
+    entry.msgs = null;
+    entry.limit = null;
+  }catch(_){}
+}
+
+// Called with every network messages tail. Stored on the entry the metadata
+// read created for this sid, and only while it still carries that stamp.
+function _sessionSwitchCachePutMessages(sid, data, limit){
+  try{
+    const session = data && data.session;
+    if(!sid || !session || session.session_id !== sid) return;
+    const key = _sessionSwitchCacheKey(sid, session.profile);
+    const entry = _sessionSwitchCache.get(key);
+    if(!entry) return;
+    if(!_sessionSwitchCacheIdle(session)){ _sessionSwitchCacheInvalidate(sid); return; }
+    if(!_sessionSwitchCacheStampMatches(entry.stamp, _sessionSwitchCacheStamp(session))) return;
+    const msgs = _sessionSwitchCacheClone(data);
+    if(!msgs) return;
+    entry.msgs = msgs;
+    entry.limit = limit === undefined ? null : limit;
+    _sessionSwitchCacheTouch(key, entry);
+    _sessionPersistSavePayload(sid, msgs, entry.limit, entry.stamp);
+  }catch(_){}
+}
+
+function _sessionSwitchCacheMessages(sid, limit, profile){
+  try{
+    const entry = _sessionSwitchCache.get(_sessionSwitchCacheKey(sid, profile));
+    if(!entry || !entry.msgs) return null;
+    const entryLimit = entry.limit === undefined ? null : entry.limit;
+    const wantLimit = limit === undefined ? null : limit;
+    if(entryLimit !== wantLimit) return null;
+    const copy = _sessionSwitchCacheClone(entry.msgs);
+    return (copy && copy.session) ? copy : null;
+  }catch(_){ return null; }
+}
+
+// ── Persistent session switch cache (IndexedDB) ─────────────────────────────
+// The in-memory map above is per tab and dies on reload. The phone PWA needs
+// the copy to survive a relaunch and to cover every unfinished conversation,
+// not only the last few opened in this tab: the same transcript payloads, under
+// the same stamp rule (served only while the fresh metadata read of the switch
+// carries the same message_count / visible_message_count / last_message_at /
+// transcript_generation / anchor_scene_updated_at), stored in IndexedDB and
+// filled in the background by _sessionPersistPrefetchSchedule().
+// Fail-open: no IndexedDB (private mode, quota, tests) leaves the memory cache
+// behaving exactly as before.
+const _SESSION_PERSIST_CACHE_DB = 'hermes-session-cache';
+const _SESSION_PERSIST_CACHE_STORE = 'entries';
+const _SESSION_PERSIST_INDEX_STORE = 'index';
+const _SESSION_PERSIST_CACHE_MAX = 60;
+const _SESSION_PERSIST_CACHE_BYTES = 32 * 1024 * 1024;
+const _SESSION_PERSIST_PREFETCH_MAX = 40;
+const _SESSION_PERSIST_PREFETCH_CONCURRENCY = 2;
+const _SESSION_PERSIST_PREFETCH_DELAY_MS = 1500;
+let _sessionPersistDbPromise = null;
+let _sessionPersistPrefetchTimer = null;
+let _sessionPersistPrefetchRunning = false;
+let _sessionPersistPrefetchQueued = false;
+const _sessionPersistPrefetchInFlight = new Set();
+// Bumped by _sessionPersistClearAll(): a save or prefetch started under an
+// older epoch must not repopulate the store after the clear.
+let _sessionPersistEpoch = 0;
+
+function _sessionPersistAvailable(){
+  try{ return typeof indexedDB !== 'undefined' && indexedDB !== null; }catch(_){ return false; }
+}
+
+// Ask the browser to keep this origin's storage out of the eviction pool, so
+// the phone does not drop the copy under pressure. The caps and the trim below
+// still bound it (the cache empties itself as entries age out or the quota
+// bites); a refusal is fine — best effort, asked once per page load.
+let _sessionPersistStorageAsked = false;
+function _sessionPersistRequestStorage(){
+  try{
+    if(_sessionPersistStorageAsked) return;
+    _sessionPersistStorageAsked = true;
+    const storage = (typeof navigator !== 'undefined' && navigator && navigator.storage) ? navigator.storage : null;
+    if(!storage || typeof storage.persist !== 'function') return;
+    const asked = (typeof storage.persisted === 'function') ? storage.persisted() : Promise.resolve(false);
+    Promise.resolve(asked)
+      .then((already) => (already ? true : storage.persist()))
+      .catch(() => null);
+  }catch(_){}
+}
+
+function _sessionPersistHasStores(db){
+  try{
+    return !!(db && db.objectStoreNames &&
+      db.objectStoreNames.contains(_SESSION_PERSIST_CACHE_STORE) &&
+      db.objectStoreNames.contains(_SESSION_PERSIST_INDEX_STORE));
+  }catch(_){ return false; }
+}
+
+function _sessionPersistOpen(){
+  if(!_sessionPersistAvailable()) return Promise.resolve(null);
+  if(_sessionPersistDbPromise) return _sessionPersistDbPromise;
+  const open = (ver) => new Promise((resolve) => {
+    try{
+      // No explicit version on the first open: it adopts whatever version the
+      // database is already at (a repaired one is above 1) instead of asking
+      // for a version lower than the current one, which IndexedDB refuses with
+      // a VersionError.
+      const req = ver === undefined
+        ? indexedDB.open(_SESSION_PERSIST_CACHE_DB)
+        : indexedDB.open(_SESSION_PERSIST_CACHE_DB, ver);
+      req.onupgradeneeded = () => {
+        try{
+          const db = req.result;
+          if(!db.objectStoreNames.contains(_SESSION_PERSIST_CACHE_STORE)) db.createObjectStore(_SESSION_PERSIST_CACHE_STORE, {keyPath:'sid'});
+          if(!db.objectStoreNames.contains(_SESSION_PERSIST_INDEX_STORE)) db.createObjectStore(_SESSION_PERSIST_INDEX_STORE, {keyPath:'sid'});
+        }catch(_){}
+      };
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    }catch(_){ resolve(null); }
+  });
+  const p = open().then((db) => {
+    if(!db) return null;
+    if(_sessionPersistHasStores(db)) return db;
+    // A stray empty database (created without our stores) never upgrades on
+    // its own: bump the version once so onupgradeneeded adds them.
+    try{ const next = Number(db.version || 1) + 1; db.close(); return open(next); }catch(_){ return null; }
+  });
+  _sessionPersistDbPromise = p;
+  return p;
+}
+
+// One transaction over both stores; work(handle) registers requests and
+// handle.set(value) names what the promise resolves with on complete.
+function _sessionPersistTx(mode, work){
+  return _sessionPersistOpen().then((db) => {
+    if(!db) return null;
+    return new Promise((resolve) => {
+      let out = null;
+      try{
+        const tx = db.transaction([_SESSION_PERSIST_CACHE_STORE, _SESSION_PERSIST_INDEX_STORE], mode);
+        const handle = {
+          entries: tx.objectStore(_SESSION_PERSIST_CACHE_STORE),
+          index: tx.objectStore(_SESSION_PERSIST_INDEX_STORE),
+          set: (value) => { out = value; return value; },
+        };
+        try{ work(handle, tx); }catch(_){ try{ tx.abort(); }catch(_){} }
+        tx.oncomplete = () => resolve(out);
+        tx.onerror = () => resolve(null);
+        tx.onabort = () => resolve(null);
+      }catch(_){ resolve(null); }
+    });
+  }).catch(() => null);
+}
+
+function _sessionPersistSize(payload){
+  try{ return JSON.stringify(payload).length; }catch(_){ return 0; }
+}
+
+// Stores one transcript tail against the stamp of the metadata read that
+// produced it. Never called with a streaming/pending session: the same idle
+// rule the memory cache holds.
+function _sessionPersistSavePayload(sid, msgs, limit, stamp){
+  try{
+    if(!sid || !msgs || !msgs.session || msgs.session.session_id !== sid) return false;
+    if(!_sessionSwitchCacheIdle(msgs.session)) return false;
+    if(!stamp || !_sessionSwitchCacheStampMatches(stamp, _sessionSwitchCacheStamp(msgs.session))) return false;
+    const msgsCopy = _sessionSwitchCacheClone(msgs);
+    if(!msgsCopy) return false;
+    const epoch = _sessionPersistEpoch;
+    const key = _sessionSwitchCacheKey(sid, msgsCopy.session.profile);
+    const payload = {
+      sid: key,
+      sessionId: sid,
+      profile: msgsCopy.session.profile || 'default',
+      msgs: msgsCopy,
+      limit: limit === undefined ? null : limit,
+      stamp: _sessionSwitchCacheStamp(msgsCopy.session),
+    };
+    const bytes = _sessionPersistSize(payload);
+    if(!bytes || bytes > _SESSION_PERSIST_CACHE_BYTES) return false;
+    const row = {
+      sid: key, sessionId: sid, profile: payload.profile,
+      savedAt: Date.now(), bytes, stamp: payload.stamp,
+    };
+    _sessionPersistRequestStorage();
+    void _sessionPersistTx('readwrite', (h) => {
+      if(epoch !== _sessionPersistEpoch) return;
+      h.entries.put(payload);
+      h.index.put(row);
+      h.set(true);
+    }).then((ok) => {
+      // A failed write is usually the quota: halve the copy and carry on, so
+      // the next send has room instead of failing the same way.
+      if(ok === true) return _sessionPersistTrim();
+      return _sessionPersistTrim(
+        Math.floor(_SESSION_PERSIST_CACHE_MAX / 2),
+        Math.floor(_SESSION_PERSIST_CACHE_BYTES / 2)
+      );
+    });
+    return true;
+  }catch(_){ return false; }
+}
+
+function _sessionPersistSaveFromMemory(sid, profile){
+  try{
+    const entry = _sessionSwitchCache.get(_sessionSwitchCacheKey(sid, profile));
+    if(!entry || !entry.msgs) return false;
+    return _sessionPersistSavePayload(
+      sid, entry.msgs,
+      entry.limit === undefined ? null : entry.limit,
+      entry.stamp
+    );
+  }catch(_){ return false; }
+}
+
+function _sessionPersistDelete(sid, profile){
+  try{
+    if(!sid) return;
+    if(profile === undefined){
+      // No profile at hand: drop every profile's copy of this session id.
+      void _sessionPersistIndexAll().then((rows) => {
+        const keys = Object.keys(rows || {}).filter((k) => rows[k] && rows[k].sessionId === sid);
+        if(!keys.length) return;
+        return _sessionPersistTx('readwrite', (h) => {
+          keys.forEach((k) => { h.entries.delete(k); h.index.delete(k); });
+        });
+      });
+      return;
+    }
+    const key = _sessionSwitchCacheKey(sid, profile);
+    void _sessionPersistTx('readwrite', (h) => { h.entries.delete(key); h.index.delete(key); });
+  }catch(_){}
+}
+
+// Drops the whole on-device copy (every profile): signing out or switching
+// profile must not leave another account's transcripts behind. The epoch bump
+// retires every in-flight save/prefetch; the returned promise settles once the
+// IndexedDB clear has committed, so callers can await it before leaving.
+function _sessionPersistClearAll(){
+  _sessionPersistEpoch++;
+  try{ _sessionSwitchCache.clear(); }catch(_){}
+  try{
+    if(_sessionPersistPrefetchTimer){
+      clearTimeout(_sessionPersistPrefetchTimer);
+      _sessionPersistPrefetchTimer = null;
+    }
+  }catch(_){}
+  try{
+    return _sessionPersistTx('readwrite', (h) => { h.entries.clear(); h.index.clear(); });
+  }catch(_){ return Promise.resolve(null); }
+}
+
+// Keeps the newest maxEntries entries under maxBytes, reading only the small
+// index rows (never the transcripts themselves). Called after every save with
+// the module defaults, and with half of them when a write was refused (quota).
+function _sessionPersistTrim(
+  maxEntries = _SESSION_PERSIST_CACHE_MAX,
+  maxBytes = _SESSION_PERSIST_CACHE_BYTES
+){
+  return _sessionPersistTx('readonly', (h) => {
+    const req = h.index.getAll();
+    req.onsuccess = () => h.set(req.result || []);
+  }).then((rows) => {
+    const list = Array.isArray(rows) ? rows.slice() : [];
+    if(!list.length) return;
+    list.sort((a,b) => Number(b.savedAt || 0) - Number(a.savedAt || 0));
+    const drop = [];
+    let total = 0;
+    for(let i = 0; i < list.length; i++){
+      const bytes = Number(list[i].bytes || 0);
+      if(i >= maxEntries || (total + bytes) > maxBytes) drop.push(list[i].sid);
+      else total += bytes;
+    }
+    if(!drop.length) return;
+    return _sessionPersistTx('readwrite', (h) => {
+      drop.forEach((sid) => { h.entries.delete(sid); h.index.delete(sid); });
+    });
+  }).catch(() => null);
+}
+
+async function _sessionPersistIndexAll(){
+  try{
+    const rows = await _sessionPersistTx('readonly', (h) => {
+      const req = h.index.getAll();
+      req.onsuccess = () => h.set(req.result || []);
+    });
+    const map = {};
+    (Array.isArray(rows) ? rows : []).forEach((r) => { if(r && r.sid) map[r.sid] = r; });
+    return map;
+  }catch(_){ return {}; }
+}
+
+// Async lookup used after the fresh metadata read of a switch put the entry's
+// stamp in place: returns the stored transcript only while it still carries
+// that stamp and belongs to the same profile.
+async function _sessionPersistLookup(sid, profile){
+  try{
+    if(!sid) return null;
+    const key = _sessionSwitchCacheKey(sid, profile);
+    const entry = _sessionSwitchCache.get(key);
+    if(!entry || !entry.stamp) return null;
+    const stored = await _sessionPersistTx('readonly', (h) => {
+      const req = h.entries.get(key);
+      req.onsuccess = () => h.set(req.result || null);
+    });
+    if(!stored || stored.sid !== key || !stored.msgs) return null;
+    if(!stored.msgs.session || stored.msgs.session.session_id !== sid) return null;
+    if(_sessionSwitchCacheKey(sid, stored.msgs.session.profile) !== key) return null;
+    if(!_sessionSwitchCacheStampMatches(stored.stamp, entry.stamp)) return null;
+    return stored;
+  }catch(_){ return null; }
+}
+
+// Fills the transcript half of the entry the fresh metadata read created, and
+// returns it; anything whose stamp moved is refused.
+function _sessionPersistPromote(sid, stored, profile){
+  try{
+    if(!sid || !stored || !stored.msgs) return null;
+    const key = _sessionSwitchCacheKey(sid, profile);
+    const entry = _sessionSwitchCache.get(key);
+    if(!entry || !_sessionSwitchCacheStampMatches(stored.stamp, entry.stamp)) return null;
+    const msgs = _sessionSwitchCacheClone(stored.msgs);
+    if(!msgs || !msgs.session) return null;
+    entry.msgs = msgs;
+    entry.limit = stored.limit === undefined ? null : stored.limit;
+    _sessionSwitchCacheTouch(key, entry);
+    return entry;
+  }catch(_){ return null; }
+}
+
+// Unfinished conversations worth keeping on the phone: not archived, no done
+// mark, not cron, server-idle and with something to show — newest first.
+function _sessionPersistPrefetchCandidates(){
+  try{
+    const rows = (typeof _allSessions !== 'undefined' && Array.isArray(_allSessions)) ? _allSessions : [];
+    const activeProfile = (typeof S !== 'undefined' && S && S.activeProfile) ? String(S.activeProfile) : 'default';
+    const picked = [];
+    for(const s of rows){
+      if(!s || !s.session_id) continue;
+      if(s.archived) continue;
+      if(s.done_at !== null && s.done_at !== undefined && s.done_at !== '') continue;
+      if(typeof _isCronSessionForUnread === 'function' && _isCronSessionForUnread(s)) continue;
+      if(!_sessionSwitchCacheIdle(s)) continue;
+      if(Number(s.message_count || 0) <= 0) continue;
+      if(s.profile && activeProfile && String(s.profile) !== activeProfile) continue;
+      picked.push(s);
+    }
+    picked.sort((a,b) => Number(b.last_message_at || b.updated_at || 0) - Number(a.last_message_at || a.updated_at || 0));
+    return picked.slice(0, _SESSION_PERSIST_PREFETCH_MAX);
+  }catch(_){ return []; }
+}
+
+async function _sessionPersistPrefetchOne(session){
+  const sid = session && session.session_id;
+  const key = _sessionSwitchCacheKey(sid, session && session.profile);
+  if(!sid || _sessionPersistPrefetchInFlight.has(key)) return;
+  _sessionPersistPrefetchInFlight.add(key);
+  const epoch = _sessionPersistEpoch;
+  const quiet = {timeoutToast:false, redirect401:false, retries:0};
+  try{
+    const meta = await api(`/api/session?session_id=${encodeURIComponent(sid)}&messages=0&resolve_model=0`, quiet);
+    if(epoch !== _sessionPersistEpoch) return;
+    if(!meta || !meta.session || meta.session.session_id !== sid) return;
+    if(!_sessionSwitchCacheIdle(meta.session)) return;
+    // The row may have drained or the user may have opened it since the queue
+    // was built; the memory entry (if any) is the fresher copy then.
+    const metaKey = _sessionSwitchCacheKey(sid, meta.session.profile);
+    if(_sessionSwitchCache.get(metaKey)) { _sessionPersistSaveFromMemory(sid, meta.session.profile); return; }
+    const reloadLimit = (typeof _messageReloadLimitForSession === 'function') ? _messageReloadLimitForSession(sid) : null;
+    const msgLimitMax = (typeof _msgLimitMax === 'number') ? _msgLimitMax : 0;
+    const bounded = (reloadLimit && msgLimitMax && reloadLimit <= msgLimitMax) ? reloadLimit : null;
+    const limitParam = bounded ? `&msg_limit=${bounded}` : '';
+    const expandParam = bounded ? '&expand_renderable=1' : '';
+    const msgs = await api(
+      `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0${limitParam}${expandParam}`,
+      {...quiet, timeoutMs:120000}
+    );
+    if(epoch !== _sessionPersistEpoch) return;
+    if(!msgs || !msgs.session || msgs.session.session_id !== sid) return;
+    _sessionPersistSavePayload(sid, msgs, bounded, _sessionSwitchCacheStamp(meta.session));
+  }catch(_){
+  }finally{
+    _sessionPersistPrefetchInFlight.delete(key);
+  }
+}
+
+async function _sessionPersistPrefetchRun(){
+  if(_sessionPersistPrefetchRunning){ _sessionPersistPrefetchQueued = true; return; }
+  if(typeof document !== 'undefined' && document && document.hidden) return;
+  if(!_sessionPersistAvailable()) return;
+  _sessionPersistRequestStorage();
+  _sessionPersistPrefetchRunning = true;
+  const epoch = _sessionPersistEpoch;
+  try{
+    const stored = await _sessionPersistIndexAll();
+    if(epoch !== _sessionPersistEpoch) return;
+    const candidates = _sessionPersistPrefetchCandidates().filter((s) => {
+      const row = stored[_sessionSwitchCacheKey(s.session_id, s.profile)];
+      if(!row || !row.stamp) return true;
+      return !_sessionSwitchCacheStampMatches(row.stamp, _sessionSwitchCacheStamp(s));
+    });
+    let next = 0;
+    const workers = [];
+    const width = Math.min(_SESSION_PERSIST_PREFETCH_CONCURRENCY, candidates.length);
+    for(let w = 0; w < width; w++){
+      workers.push((async () => {
+        while(next < candidates.length){
+          if(epoch !== _sessionPersistEpoch) return;
+          if(typeof document !== 'undefined' && document && document.hidden) return;
+          await _sessionPersistPrefetchOne(candidates[next++]);
+        }
+      })());
+    }
+    await Promise.all(workers);
+  }catch(_){
+  }finally{
+    _sessionPersistPrefetchRunning = false;
+    if(_sessionPersistPrefetchQueued && epoch === _sessionPersistEpoch){
+      _sessionPersistPrefetchQueued = false;
+      _sessionPersistPrefetchSchedule();
+    } else if(_sessionPersistPrefetchQueued){
+      _sessionPersistPrefetchQueued = false;
+    }
+  }
+}
+
+// Called after the sidebar list lands: fills the on-device copy in the
+// background, delayed so the sidebar paint wins the first slice of the main thread.
+function _sessionPersistPrefetchSchedule(){
+  try{
+    if(!_sessionPersistAvailable()) return;
+    if(_sessionPersistPrefetchTimer) return;
+    _sessionPersistPrefetchTimer = setTimeout(() => {
+      _sessionPersistPrefetchTimer = null;
+      void _sessionPersistPrefetchRun();
+    }, _SESSION_PERSIST_PREFETCH_DELAY_MS);
+  }catch(_){}
 }
 
 async function loadSession(sid){
@@ -3028,6 +3588,27 @@ async function loadSession(sid){
   let data;
   try {
     data = await api(`/api/session?session_id=${encodeURIComponent(sid)}&messages=0&resolve_model=0`);
+    // The metadata read above is the authority for this switch: it records the
+    // stamp the cached transcript is held against (and drops one that moved).
+    _sessionSwitchCachePutMeta(sid, data);
+    if (forceReload) {
+      // An explicit refresh is never answered from the cache: drop the held
+      // transcript (the fetch below stores the fresh one under this stamp).
+      _sessionSwitchCacheDropMessages(sid, data && data.session && data.session.profile);
+    } else if (_sessionPersistAvailable()) {
+      // The on-device transcript copy of a conversation seen before a reload
+      // (phone PWA relaunch) survives in IndexedDB; it is adopted only while
+      // it still carries the stamp the fresh metadata just read. Skipped where
+      // there is no IndexedDB at all, so that path keeps its sync shape.
+      // `data` can be undefined here when api() redirected on a 401: the
+      // `if (!data)` guard below owns that case, so read nothing off it.
+      const _persisted = await _sessionPersistLookup(sid, data && data.session && data.session.profile);
+      if (!_isCurrentLoad()) {
+        _rearmActiveSessionStream();
+        return;
+      }
+      if (_persisted) _sessionPersistPromote(sid, _persisted, data && data.session && data.session.profile);
+    }
   } catch(e) {
     const metadataErrorStatus=e.status;
     const profileMismatch=_sessionProfileMismatchFromError(e);
@@ -4429,8 +5010,15 @@ async function _ensureMessagesLoaded(sid, opts) {
   // the flag for compatibility with mixed-version deployments.
   const expandParam = boundedReloadLimit ? '&expand_renderable=1' : '';
   let data;
+  let _servedFromSwitchCache = false;
+  // The metadata read of this load validated the entry's stamp; a transcript
+  // still held under that stamp is served instead of fetching the tail again.
+  if (!opts.force) {
+    const cachedMessages = _sessionSwitchCacheMessages(sid, boundedReloadLimit, S.session && S.session.profile);
+    if (cachedMessages) { data = cachedMessages; _servedFromSwitchCache = true; }
+  }
   try {
-    data = await api(
+    data = data || await api(
       `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0${reloadLimitParam}${expandParam}`,
       {timeoutMs:120000}
     );
@@ -4548,6 +5136,9 @@ async function _ensureMessagesLoaded(sid, opts) {
       _setSessionViewedCount(sid, Number(S.session.message_count || msgs.length));
     }
     if(typeof syncTopbar==='function') syncTopbar();
+  }
+  if (!_servedFromSwitchCache) {
+    _sessionSwitchCachePutMessages(sid, data, boundedReloadLimit);
   }
 }
 
@@ -7808,6 +8399,10 @@ function _applySessionListPayload(sessData, projData, opts){
     : [];
   _reconcileActiveSessionIdleStateFromList(serverSessions);
   _allSessions = _mergeOptimisticFirstTurnSessions(serverSessions);
+  // Fill the on-device transcript copy for the unfinished conversations the
+  // phone has not seen yet (and refresh the ones that moved on), in the
+  // background, after the sidebar paint.
+  if (typeof _sessionPersistPrefetchSchedule === 'function') _sessionPersistPrefetchSchedule();
   // Tag the cache with the scope it was loaded under (active profile +
   // all-profiles flag). If a later /api/sessions fails right after a profile
   // switch, the catch path checks this so it won't re-render the PRIOR
@@ -12711,6 +13306,8 @@ async function deleteSession(sid, beforeDelete=null){
   const cleanupFailed=!!(response&&response.state_db_cleanup_failed);
   _forgetComposerDraftLocalFallback(sid);
   if(typeof _clearPersistedSessionQueue==='function') _clearPersistedSessionQueue(sid);
+  // A deleted session must not come back from the on-device transcript copy.
+  if(typeof _sessionSwitchCacheInvalidate==='function') _sessionSwitchCacheInvalidate(sid, (session && session.profile) || (typeof S !== 'undefined' && S && S.activeProfile));
   if(!optimisticRendered){
     _pendingSessionReflowPositions=reflowPositions;
     _optimisticallyRemoveSessionFromList(sid);
