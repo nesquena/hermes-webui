@@ -24,6 +24,7 @@ import unicodedata
 import copy
 import inspect
 from collections.abc import Mapping
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Optional
 
@@ -7455,7 +7456,92 @@ def _human_title_failure_reason(status) -> str:
 _TITLE_RECOVERY_MAX_EXCHANGES = 3
 
 
-def _run_background_title_update(session_id: str, user_text: str, assistant_text: str, placeholder_title: str, put_event, agent=None, stream_owner_id: str = None):
+def _agent_title_snapshot(session):
+    """Capture ownership identity for a settled turn's late Agent title."""
+    messages = getattr(session, 'messages', None) or []
+    first_user = None
+    for msg in messages:
+        if isinstance(msg, dict) and msg.get('role') == 'user':
+            first_user = (_message_text(msg.get('content', '')), msg.get('timestamp'))
+            break
+    return {
+        'session_id': getattr(session, 'session_id', None),
+        'profile': getattr(session, 'profile', None) or 'default',
+        'clear_generation': getattr(session, 'clear_generation', None),
+        'created_at': getattr(session, 'created_at', None),
+        'truncation_boundary': getattr(session, 'truncation_boundary', None),
+        'intentional_shrink_generation': getattr(session, 'intentional_shrink_generation', None),
+        'transcript_generation': getattr(session, 'transcript_generation', 0) or 0,
+        'first_user': first_user,
+    }
+
+
+def _agent_title_callback(session_id, profile, settled, title_state, *, clear_generation):
+    """Mirror an Agent model title after its WebUI turn has settled."""
+    from api import routes as _routes
+    installed_deleted_gen = _routes._DELETED_SESSION_GENERATION.get(session_id, 0)
+
+    def on_title(title, source):
+        if source != 'llm' or not isinstance(title, str):
+            return
+        title = title.strip()
+        if _is_bad_new_title(title) or _looks_like_leaked_reasoning(title):
+            return
+
+        def apply_after_settle(turn):
+            if turn.cancelled():
+                return
+            expected_deleted_gen = title_state.get('deleted_generation', installed_deleted_gen)
+            expected = title_state.get('settled_snapshot')
+            expected_clear_gen = expected['clear_generation'] if expected is not None else clear_generation
+
+            def should_update(session, normalized_title):
+                if _routes._DELETED_SESSION_GENERATION.get(session_id, 0) != expected_deleted_gen:
+                    return False
+                if (
+                    session.session_id != session_id
+                    or (session.profile or 'default') != profile
+                    or session.clear_generation != expected_clear_gen
+                    or not session.path.is_file()
+                    or session_has_manual_title(session)
+                    or not session.messages
+                    or session.pre_compression_snapshot
+                    or session.title == normalized_title
+                ):
+                    return False
+                if expected is not None:
+                    current_snap = _agent_title_snapshot(session)
+                    if (
+                        current_snap['created_at'] != expected['created_at']
+                        or current_snap['truncation_boundary'] != expected['truncation_boundary']
+                        or current_snap['intentional_shrink_generation'] != expected['intentional_shrink_generation']
+                        or current_snap['transcript_generation'] != expected['transcript_generation']
+                        or current_snap['first_user'] != expected['first_user']
+                    ):
+                        return False
+                if (
+                    not _background_title_generation_eligible(session)
+                    and session.title != title_state['fallback_title']
+                ):
+                    return False
+                return True
+
+            try:
+                _routes._persist_generated_session_title(
+                    session_id,
+                    title,
+                    event_reason='agent_title',
+                    should_update=should_update,
+                )
+            except (KeyError, PermissionError, RuntimeError):
+                logger.debug('Agent title target is no longer writable', exc_info=True)
+
+        settled.add_done_callback(apply_after_settle)
+
+    return on_title
+
+
+def _run_background_title_update(session_id: str, user_text: str, assistant_text: str, placeholder_title: str, put_event, agent=None, stream_owner_id: str = None, *, agent_title_state=None):
     """Generate and publish a better title after `done`, then end the stream.
 
     ``session_id`` is the title target (the canonical/continuation session the
@@ -7587,6 +7673,8 @@ def _run_background_title_update(session_id: str, user_text: str, assistant_text
                     s.save(touch_updated_at=False)
                     effective_title = s.title
                     wrote_title = True
+                    if source == 'fallback' and agent_title_state is not None:
+                        agent_title_state['fallback_title'] = effective_title
 
         if wrote_title:
             if source == 'fallback':
@@ -14661,6 +14749,8 @@ def _run_agent_streaming(
     """
     _turn_route_model = model
     _turn_route_provider = model_provider
+    agent_title_settled = Future()
+    agent_title_state = {'fallback_title': None}
     cancel_event = threading.Event()
     q = peek_stream(stream_id)
     if q is not None:
@@ -17145,7 +17235,19 @@ def _run_agent_streaming(
             _run_conversation_projected_history = _agent_replay_settle_projection(
                 _run_conversation_kwargs.get("conversation_history") or []
             )
-            result = agent.run_conversation(**_run_conversation_kwargs)
+            install_title_callback = not ephemeral and getattr(agent, 'session_id', None) == session_id
+            if install_title_callback:
+                prior_title_callback = getattr(agent, '_on_session_title', None)
+                agent._on_session_title = _agent_title_callback(
+                    session_id, getattr(s, 'profile', None) or 'default',
+                    agent_title_settled, agent_title_state,
+                    clear_generation=getattr(s, 'clear_generation', None),
+                )
+            try:
+                result = agent.run_conversation(**_run_conversation_kwargs)
+            finally:
+                if install_title_callback:
+                    agent._on_session_title = prior_title_callback
             _remember_pending_steer_result(result)
             # #7237 review round-N+1 residual (nesquena-hermes, 2026-09-28):
             # wholesale-replacement authority for the settle must come from the
@@ -18933,11 +19035,14 @@ def _run_agent_streaming(
                 # misbehaving log handler here would otherwise skip the
                 # background-title thread spawn below. (#4923 gate hardening)
                 pass
+            if not ephemeral and s.session_id == session_id:
+                agent_title_state['settled_snapshot'] = _agent_title_snapshot(s)
+                agent_title_settled.set_result(None)
             if _bg_title_inputs:
                 threading.Thread(
                     target=_run_background_title_update,
                     args=(s.session_id, *_bg_title_inputs, str(s.title or '').strip(), put, agent),
-                    kwargs={'stream_owner_id': session_id},
+                    kwargs={'stream_owner_id': session_id, 'agent_title_state': agent_title_state},
                     daemon=True,
                 ).start()
             else:
@@ -18960,6 +19065,7 @@ def _run_agent_streaming(
                 _flush_reasoning_buffer()
             except Exception:
                 pass
+            agent_title_settled.cancel()
             # Stop the live metering ticker
             _metering_stop.set()
             # Unregister the gateway approval callback and unblock any threads

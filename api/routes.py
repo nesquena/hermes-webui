@@ -33,6 +33,7 @@ import socket as _socket
 from collections import defaultdict, deque, OrderedDict
 from pathlib import Path
 from contextlib import closing, nullcontext
+from typing import Callable
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
@@ -144,15 +145,18 @@ def _sync_session_title_to_insights(session, *, rename: bool = False) -> None:
 
 
 def _persist_generated_session_title(
-    session,
+    session_or_id: "Session | str",
     next_title: str,
     *,
     event_reason: str,
     require_default_title: bool = False,
+    should_update: Callable[["Session", str], bool] | None = None,
 ) -> str:
+    """Save a title on the current session, evaluating eligibility under its lock."""
     normalized_title = str(next_title or "").strip()[:80] or "Untitled"
-    sid = str(getattr(session, "session_id", "") or "")
-    loaded_from = getattr(session, "_sidecar_names_other_session", None)
+    original_session = None if isinstance(session_or_id, str) else session_or_id
+    sid = session_or_id if original_session is None else str(original_session.session_id or "")
+    loaded_from = getattr(original_session, "_sidecar_names_other_session", None)
     if loaded_from:
         # #8852: this writer reloads and saves the session the object's id
         # names; the id came from a file whose body names another session.
@@ -160,22 +164,16 @@ def _persist_generated_session_title(
             f"Refusing to write a title for session {sid!r}: it was loaded from "
             f"{loaded_from}.json, whose body names a different session. See #8852."
         )
-    original_session = session
     with _get_session_agent_lock(sid):
-        with LOCK:
-            latest = SESSIONS.get(sid)
-            if latest is not None and str(getattr(latest, "session_id", "") or "") != sid:
-                SESSIONS.pop(sid, None)
-                latest = None
-            elif latest is not None:
-                SESSIONS.move_to_end(sid)
-        if latest is None:
-            latest = Session.load(sid)
-            if latest is None:
-                raise KeyError(sid)
-        session = _ensure_full_session_before_mutation(sid, latest)
+        session = _resolve_session_under_lock(sid)
+        if session is None:
+            raise KeyError(sid)
         if getattr(session, "read_only", False):
             raise PermissionError(f"Session {sid} is read-only")
+        if getattr(session, "_sidecar_names_other_session", None):
+            raise RuntimeError(f"Refusing to write a title from a foreign session sidecar: {sid!r}. See #8852.")
+        if should_update is not None and not should_update(session, normalized_title):
+            return session.title
         if require_default_title:
             latest_meta = {
                 "title": getattr(session, "title", None),
@@ -192,17 +190,14 @@ def _persist_generated_session_title(
         # mark_session_title_generated sets s.llm_title_generated = True and clears manual_title.
         mark_session_title_generated(session)
         session.save(touch_updated_at=False)
-        with LOCK:
-            SESSIONS[sid] = session
-            SESSIONS.move_to_end(sid)
-            _evict_sessions_over_cap()  # #4765: safe LRU eviction (never active/unsaved)
+        _publish_saved_session(sid, session)
     _sync_session_title_to_insights(session)
     _publish_session_list_changed(
         event_reason,
         profile=getattr(session, "profile", None),
         session_id=sid,
     )
-    if original_session is not session:
+    if original_session is not None and original_session is not session:
         original_session.title = session.title
         original_session.llm_title_generated = session.llm_title_generated
         original_session.manual_title = session.manual_title
