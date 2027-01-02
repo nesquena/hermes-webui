@@ -4072,7 +4072,11 @@ def _get_cached_session_list_payload(
         timeout = _SESSIONS_CACHE_STALE_WAIT_SECONDS
     else:
         timeout = _SESSIONS_CACHE_WAIT_SECONDS
-    event.wait(timeout)
+    finished = event.wait(timeout)
+    if stale is None and not finished:
+        # A slow cold scan is not a dead owner. Keep stale hits on the short
+        # path and bound this extra wait for a hung or abandoned flight.
+        event.wait(2.0)
 
     # Re-probe without evicting. A strict probe pops a source-stale entry, and
     # under state.db churn that entry is what every later request during this
@@ -4095,7 +4099,16 @@ def _get_cached_session_list_payload(
                 pass
         return stale
 
-    # Safety path if the owner died before storing anything.
+    # One fallback per flight at a time, even if the owner failed or stalled.
+    # A previous waiter may have published while we waited for this lock.
+    with event.fallback_lock:
+        latest, status = _session_list_cache_probe(key, allow_stale=True)
+        if status == _SESSION_LIST_CACHE_FRESH:
+            return latest
+        return _session_list_fallback_build(key, builder, diag)
+
+
+def _session_list_fallback_build(key, builder, diag):
     if diag is not None:
         try:
             diag.stage("session_list_cache_fallback_rebuild")

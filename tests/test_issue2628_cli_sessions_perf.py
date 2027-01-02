@@ -458,3 +458,37 @@ def test_first_candidate_window_alone_cannot_anchor_the_subagent_parent(tmp_path
     assert ids == ["lina_seg11", "linb_seg11"]
     assert "hot_leaf" not in ids
     assert "quiet_orch" not in ids
+
+def test_sidebar_reads_large_config_per_session_not_per_message(tmp_path, monkeypatch):
+    path = tmp_path / "state.db"
+    _make_state_db(path, sessions=4, messages_per_session=64)
+    db = _REAL_SQLITE_CONNECT(path)
+    try:
+        db.execute('ALTER TABLE sessions ADD COLUMN model_config TEXT')
+        db.execute('UPDATE sessions SET model_config = ?', (' ' * 32768 + '{}',))
+        db.commit()
+    finally:
+        db.close()
+    statements = []
+    original = agent_sessions.open_state_db_readonly
+
+    def connect(*args, **kwargs):
+        conn = original(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        def metadata_only(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ and table == 'messages' and column == 'content':
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        conn.set_authorizer(metadata_only)
+        return conn
+
+    monkeypatch.setattr(agent_sessions, 'open_state_db_readonly', connect)
+    rows = agent_sessions.read_importable_agent_session_rows(path, limit=4)
+    assert len(rows) == 4
+    assert all('model_config' not in row for row in rows)
+    # Pin the SQL shape, not SQLite's version-specific plan or wall clock.
+    query = next(q for q in statements if 'JOIN candidates' in q)
+    assert 's.model_config' not in query
+    assert 'FROM sessions mc WHERE mc.id=s.id' in query
+    assert 'm.content' not in query

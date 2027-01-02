@@ -991,6 +991,10 @@ def read_importable_agent_session_rows(
         parent_expr = _optional_col('parent_session_id', session_cols)
         session_source_expr = _optional_col('session_source', session_cols)
         model_config_expr = _optional_col('model_config', session_cols)
+        # Keep large configs out of the per-message GROUP BY sorter. Fetch the
+        # lineage metadata by primary key only after collapsing the message join.
+        if 'model_config' in session_cols:
+            model_config_expr = '(SELECT mc.model_config FROM sessions mc WHERE mc.id=s.id) AS model_config'
         ended_expr = _optional_col('ended_at', session_cols)
         end_reason_expr = _optional_col('end_reason', session_cols)
         user_id_expr = _optional_col('user_id', session_cols)
