@@ -18,6 +18,7 @@ import weakref
 from collections.abc import Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal, NamedTuple, cast, overload
 
@@ -653,6 +654,69 @@ def _index_entry_exists(session_id: str, in_memory_ids=None) -> bool:
     return p.exists()
 
 
+_SESSION_INDEX_FORMAT_VERSION = "2"
+
+
+def _session_index_format_marker_path(session_index_file: Path | None = None) -> Path:
+    target = session_index_file or SESSION_INDEX_FILE
+    return target.with_name(f"{target.stem}.format")
+
+
+def _session_index_format_is_current(session_index_file: Path | None = None) -> bool:
+    marker = _session_index_format_marker_path(session_index_file)
+    try:
+        return marker.read_text(encoding='utf-8').strip() == _SESSION_INDEX_FORMAT_VERSION
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def _replace_index_text(target: Path, payload: str) -> None:
+    tmp = target.with_suffix(f'.tmp.{os.getpid()}.{threading.current_thread().ident}')
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        _safe_replace(tmp, target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _write_session_index_format_marker(session_index_file: Path | None = None) -> None:
+    try:
+        _replace_index_text(_session_index_format_marker_path(session_index_file), _SESSION_INDEX_FORMAT_VERSION)
+    except OSError:
+        logger.debug("Failed to write session index format marker", exc_info=True)
+
+
+def _upgrade_index_owners():
+    """Recheck only ambiguous owners, preserving concurrent index updates (#9012)."""
+    with _INDEX_WRITE_LOCK:
+        rows = json.loads(SESSION_INDEX_FILE.read_bytes())
+        if _session_index_format_is_current():
+            return rows, set()
+        changed = False
+        unverified = set()
+        for row in rows:
+            if 'profile' not in row or row['profile'] is not None:
+                continue
+            try:
+                owner = _listing_profile(row.get('session_id'))
+            except (KeyError, OSError, ValueError):
+                # A partial restore must not mark an unverified owner as current.
+                unverified.add(row.get('session_id'))
+                continue
+            if owner is not None:
+                row['profile'] = owner
+                changed = True
+        if changed:
+            _replace_index_text(SESSION_INDEX_FILE, json.dumps(rows, ensure_ascii=False, indent=2))
+        if not unverified:
+            _write_session_index_format_marker()
+        return rows, unverified
+
+
 def _write_session_index(updates=None, *, session_dir: Path | None = None, session_index_file: Path | None = None):
     """Update the session index file.
 
@@ -715,6 +779,7 @@ def _write_session_index(updates=None, *, session_dir: Path | None = None, sessi
                     f.flush()
                     os.fsync(f.fileno())
                 _safe_replace(_tmp, session_index_file)
+                _write_session_index_format_marker(session_index_file)
             except Exception:
                 # Best-effort cleanup of stale tmp on failure
                 try:
@@ -1536,6 +1601,7 @@ def _load_session_for_listing(sid) -> "Session | None":
                 sid,
                 len(session.messages or []),
                 _anchor_scene_index_from_records(getattr(session, 'anchor_activity_scenes', None)),
+                profile=UNVERIFIABLE_SESSION_OWNER if names_other_session else session.profile,
                 expected_sig=pre_read_sig,
             )
         except Exception:
@@ -2699,6 +2765,7 @@ class Session:
                         sid,
                         len(getattr(session, 'messages', None) or []),
                         _anchor_scene_index_from_records(getattr(session, 'anchor_activity_scenes', None)),
+                        profile=UNVERIFIABLE_SESSION_OWNER if _names_other_session else session.profile,
                         expected_sig=_pre_read_sig,
                     )
                 except Exception:
@@ -2729,6 +2796,7 @@ class Session:
             needed = {'session_id', 'title', 'created_at', 'updated_at'}
             if not needed.issubset(parsed.keys()):
                 return cls.load(sid)
+            _metadata_profile_present = 'profile' in parsed
             # #8852: mark a stub whose body names another session, as
             # Session.load does, so writers that bypass save() refuse it too.
             _names_other_session = parsed.get('session_id') != sid
@@ -2777,6 +2845,11 @@ class Session:
                     session = cls(**parsed)
                     session._metadata_message_count = _parse_nonnegative_int(_facts.get('message_count'))
                     session._loaded_metadata_only = True
+                    if not _metadata_profile_present:
+                        if _facts["profile"] is UNVERIFIABLE_SESSION_OWNER:
+                            session._metadata_profile_present = False
+                        else:
+                            session.profile = _facts["profile"]
                     if _names_other_session:
                         session._sidecar_names_other_session = sid
                     return session
@@ -2808,6 +2881,7 @@ class Session:
             # session must reload it with metadata_only=False first.
             # See #1558 — v0.50.279 _clear_stale_stream_state() data-loss bug.
             session._loaded_metadata_only = True
+            session._metadata_profile_present = _metadata_profile_present
             if _names_other_session:
                 session._sidecar_names_other_session = sid
             return session
@@ -6838,7 +6912,7 @@ def _legacy_sidecar_facts_get(sid):
     return None
 
 
-def _legacy_sidecar_facts_put(sid, message_count, scene_index, *, expected_sig):
+def _legacy_sidecar_facts_put(sid, message_count, scene_index, *, profile, expected_sig):
     """Cache authoritative facts for a legacy sidecar keyed by its stat signature.
 
     #5854 TOCTOU guard: ``expected_sig`` (MANDATORY) is the signature captured
@@ -6859,7 +6933,9 @@ def _legacy_sidecar_facts_put(sid, message_count, scene_index, *, expected_sig):
     if sig != expected_sig:
         # File changed under us during the parse — do not cache stale facts.
         return
-    entry = {"message_count": message_count,
+    if profile is not None and not isinstance(profile, str):
+        profile = UNVERIFIABLE_SESSION_OWNER
+    entry = {"message_count": message_count, "profile": profile,
              "scene_index": dict(scene_index) if isinstance(scene_index, dict) else {}}
     with _LEGACY_SIDECAR_FACTS_LOCK:
         _LEGACY_SIDECAR_FACTS[sig] = entry
@@ -8487,6 +8563,28 @@ def _stale_snapshot_metadata_refresh_ids(sessions: list[dict]) -> set[str]:
     return refresh_ids
 
 
+def _listing_profile(sid):
+    if not is_safe_session_id(sid):
+        raise KeyError(sid)
+    signature = _sidecar_stat_signature(SESSION_DIR / f'{sid}.json')
+    if signature is None:
+        return get_sidecar_session_profile_readonly(sid)
+    return _cached_listing_profile(sid, signature)
+
+
+@lru_cache(maxsize=_LEGACY_SIDECAR_FACTS_MAX)
+def _cached_listing_profile(sid, signature):
+    """Cache only a verified owner, never the transcript or a failed read."""
+    facts = _legacy_sidecar_facts_get(sid)
+    if facts is not None and facts["profile"] is not UNVERIFIABLE_SESSION_OWNER:
+        owner = facts["profile"]
+    else:
+        owner = get_sidecar_session_profile_readonly(sid)
+    if _sidecar_stat_signature(SESSION_DIR / f'{sid}.json') != signature:
+        raise OSError("Session changed during owner lookup")
+    return owner
+
+
 def _refresh_index_rows_from_sidecar_metadata(
     sessions: list[dict],
     *,
@@ -8519,6 +8617,14 @@ def _refresh_index_rows_from_sidecar_metadata(
         if not sidecar:
             out.append(session)
             continue
+        # Outside writers can put the owner after messages. Resolve it once
+        # per file version without replacing the stub or saving repairs (#9007).
+        if not getattr(sidecar, '_metadata_profile_present', True):
+            try:
+                sidecar.profile = _listing_profile(sid)
+            except (KeyError, ValueError, OSError):
+                # Omit this row for this poll. The cached owner may be stale.
+                continue
         compact = sidecar.compact(include_runtime=True)
         refreshed = dict(session)
         # #7882 re-gate finding 2: the checkpoint fact must come from the
@@ -8534,7 +8640,7 @@ def _refresh_index_rows_from_sidecar_metadata(
         for key in (
             'message_count', 'updated_at', 'last_message_at', 'title', 'workspace',
             'model', 'model_provider', 'created_at', 'pinned', 'archived', 'project_id',
-            'profile', 'pre_compression_snapshot', 'parent_session_id', 'source_tag',
+            'pre_compression_snapshot', 'parent_session_id', 'source_tag',
             'raw_source', 'session_source', 'source_label', 'active_stream_id',
             'has_pending_user_message', 'pending_user_message',
             'visible_message_count',
@@ -8542,6 +8648,9 @@ def _refresh_index_rows_from_sidecar_metadata(
             value = compact.get(key)
             if value is not None:
                 refreshed[key] = value
+        # #9012: None is a real owner value (the root profile's legacy owner),
+        # so the current sidecar's profile always replaces the index row's.
+        refreshed['profile'] = compact.get('profile')
         # #7882 re-gate (round-5): the pending turn's provenance is ONE unit and
         # the CURRENT sidecar owns it. ``compact()`` deliberately omits the
         # default ``webui``/``fork`` source and emits ``pending_started_at``
@@ -9949,7 +10058,17 @@ def all_sessions(
     if SESSION_INDEX_FILE.exists():
         try:
             _diag_stage(diag, "all_sessions.read_index")
+            unverified_owners = set()
             index = json.loads(SESSION_INDEX_FILE.read_bytes())
+            if (
+                not _session_index_format_is_current()
+                and any(
+                    isinstance(row, dict) and 'profile' in row and row['profile'] is None
+                    for row in index
+                )
+            ):
+                _diag_stage(diag, "all_sessions.upgrade_index_owners")
+                index, unverified_owners = _upgrade_index_owners()
             _diag_stage(diag, "all_sessions.prune_index")
             with LOCK:
                 in_memory_ids = set(SESSIONS.keys())
@@ -10030,6 +10149,13 @@ def all_sessions(
                         sidecar = None
                     if not sidecar:
                         continue
+                    # A current format marker skips the upgrade pass. Verify
+                    # owners beyond the metadata prefix before indexing them.
+                    if not getattr(sidecar, '_metadata_profile_present', True):
+                        try:
+                            sidecar.profile = _listing_profile(sid)
+                        except (KeyError, ValueError, OSError):
+                            continue
                     index_map[sidecar.session_id] = sidecar.compact(
                         include_runtime=True,
                         active_stream_ids=active_stream_ids,
@@ -10042,6 +10168,11 @@ def all_sessions(
                         _write_session_index(updates=recovered_sidecars)
                     except Exception:
                         logger.debug("Failed to persist recovered sidebar index rows")
+            # Keep unresolved rows on disk for retry. Filter after recovery so
+            # a partial sidecar cannot be rediscovered as a default session.
+            for sid in unverified_owners:
+                if sid not in in_memory_ids:
+                    index_map.pop(sid, None)
             _diag_stage(diag, "all_sessions.refresh_sidecar_metadata")
             index_message_counts = _index_message_count_map(index)
             refreshed_index_rows = _refresh_index_rows_from_sidecar_metadata(
