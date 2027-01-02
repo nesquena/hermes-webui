@@ -422,11 +422,16 @@ class _OldAgentDB:
         raise AssertionError("must not lease rows without the Agent's lease API")
 
 
-def test_poller_inert_on_agent_without_reserve_commit(monkeypatch):
+def test_poller_uses_sidecar_mode_on_agent_without_reserve_commit(monkeypatch):
     monkeypatch.setattr("api.gateway_chat.webui_gateway_chat_enabled", lambda _cfg: True)
     monkeypatch.setattr(gdw, "_session_db_cls", lambda: _OldAgentDB)
+    monkeypatch.setattr(gdw, "_loop", lambda: gdw._STOP.wait(5))
     assert gdw._claim_api_available() is False
-    assert gdw.start_gateway_delegation_poller() is False
+    assert gdw._delivery_rows_api_available() is True
+    try:
+        assert gdw.start_gateway_delegation_poller() is True
+    finally:
+        gdw.stop_gateway_delegation_poller()
 
 
 def _install_fake_storage_interface(monkeypatch, *, with_lease_api, open_persistence=None, profile_scope=None):
