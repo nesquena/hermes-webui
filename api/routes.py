@@ -33197,58 +33197,85 @@ def _handle_chat_sync(handler, body):
 
         with CHAT_LOCK:
             from api.config import resolve_model_provider
+            from api.profiles import get_active_profile_name, profile_route_scope_for_thread
 
-            _model, _provider, _base_url = resolve_model_provider(
-                model_with_provider_context(s.model, getattr(s, "model_provider", None))
+            # #8517: this agent uses memory, so it is built inside the session's own
+            # profile home (fails closed to no memory if that cannot be set). The
+            # agent is not cached, so the cacheable flag is unused.
+            # all-r1 finding 4: the home stays held for the whole synchronous turn,
+            # not just construction. The Agent's providers check the caller's home on
+            # every hook and the built-in MEMORY.md store resolves the home on every
+            # write, so a turn run after the scope is restored follows the shared env
+            # mirror (another profile after a UI switch). If the home cannot be held
+            # for the turn, the agent is built without memory.
+            # It is held from before the route resolution below, so the Agent's
+            # config and credential-pool reads resolve this home too.
+            _sync_profile_home = session_profile_home_or_empty(s)
+            _sync_turn_scope_reason = _sync_turn_scope.enter_context(
+                profile_home_turn_scope(_sync_profile_home)
             )
-            # Resolve API key via Hermes runtime provider (matches gateway behaviour)
-            _api_key = None
-            _rt = None
-            try:
-                from api.oauth import resolve_runtime_provider_with_anthropic_env_lock
-                from hermes_cli.runtime_provider import resolve_runtime_provider
+            # The model, runtime key and connection bundle resolve inside ONE scope
+            # for the session's profile: request-profile thread-local, thread-local
+            # env (fail-closed; root uses the launcher snapshot plus root .env) and
+            # Agent secret scope, with the home held above. It never writes
+            # os.environ, which concurrent streaming turns mirror their own env into.
+            _sync_route_profile = getattr(s, "profile", None) or get_active_profile_name()
+            with profile_route_scope_for_thread(
+                _sync_route_profile, "sync chat route", logger_override=logger,
+            ):
+                # Refresh the shared config cache for this profile before reading it.
+                api_config.get_config()
+                _model, _provider, _base_url = resolve_model_provider(
+                    model_with_provider_context(s.model, getattr(s, "model_provider", None))
+                )
+                # Resolve API key via Hermes runtime provider (matches gateway behaviour)
+                _api_key = None
+                _rt = None
+                try:
+                    from api.oauth import resolve_runtime_provider_with_anthropic_env_lock
+                    from hermes_cli.runtime_provider import resolve_runtime_provider
 
-                _rt = resolve_runtime_provider_with_anthropic_env_lock(
-                    resolve_runtime_provider,
-                    requested=_provider,
-                )
-                _api_key = _rt.get("api_key")
-                # Also use runtime provider/base_url if the webui config didn't resolve them
-                if not _provider:
-                    _provider = _rt.get("provider")
-                if not _base_url:
-                    _base_url = _rt.get("base_url")
-            except Exception as _e:
-                print(
-                    f"[webui] WARNING: resolve_runtime_provider failed: {_e}",
-                    flush=True,
-                )
-            # Apply the named custom provider's OWN record atomically, as one
-            # COMPLETE bundle. The fill-only form this replaced kept a truthy
-            # runtime value, so a slug present in BOTH custom_providers[] and
-            # providers: sent the list row's URL with the keyed row's API key;
-            # the connection-only view that followed still truncated the record's
-            # api_mode / credential_pool / ACP transport before the constructor.
-            try:
-                _bundle = _resolve_agent_connection_bundle(
-                    _provider, _api_key, _base_url, _rt
-                )
-            except api_config.CustomProviderRouteError as _route_err:
-                # The named route resolved no usable connection. Constructing
-                # AIAgent with the incomplete pair would send this turn through
-                # ``_routed_client_kwargs()`` to whatever provider init resolves
-                # next, so answer with the actionable cause instead. 400, not
-                # 500: it is a user-fixable provider misconfiguration, exactly
-                # like the ambiguous-slug collision.
-                logger.warning(
-                    "Chat blocked by unroutable custom provider: %s", _route_err.message
-                )
-                return j(handler, {
-                    "error": _route_err.message,
-                    "type": "custom_provider_unroutable",
-                    "reason": _route_err.reason,
-                    "hint": _route_err.hint,
-                }, status=400)
+                    _rt = resolve_runtime_provider_with_anthropic_env_lock(
+                        resolve_runtime_provider,
+                        requested=_provider,
+                    )
+                    _api_key = _rt.get("api_key")
+                    # Also use runtime provider/base_url if the webui config didn't resolve them
+                    if not _provider:
+                        _provider = _rt.get("provider")
+                    if not _base_url:
+                        _base_url = _rt.get("base_url")
+                except Exception as _e:
+                    print(
+                        f"[webui] WARNING: resolve_runtime_provider failed: {_e}",
+                        flush=True,
+                    )
+                # Apply the named custom provider's OWN record atomically, as one
+                # COMPLETE bundle. The fill-only form this replaced kept a truthy
+                # runtime value, so a slug present in BOTH custom_providers[] and
+                # providers: sent the list row's URL with the keyed row's API key;
+                # the connection-only view that followed still truncated the record's
+                # api_mode / credential_pool / ACP transport before the constructor.
+                try:
+                    _bundle = _resolve_agent_connection_bundle(
+                        _provider, _api_key, _base_url, _rt
+                    )
+                except api_config.CustomProviderRouteError as _route_err:
+                    # The named route resolved no usable connection. Constructing
+                    # AIAgent with the incomplete pair would send this turn through
+                    # ``_routed_client_kwargs()`` to whatever provider init resolves
+                    # next, so answer with the actionable cause instead. 400, not
+                    # 500: it is a user-fixable provider misconfiguration, exactly
+                    # like the ambiguous-slug collision.
+                    logger.warning(
+                        "Chat blocked by unroutable custom provider: %s", _route_err.message
+                    )
+                    return j(handler, {
+                        "error": _route_err.message,
+                        "type": "custom_provider_unroutable",
+                        "reason": _route_err.reason,
+                        "hint": _route_err.hint,
+                    }, status=400)
             _provider = _bundle["provider"]
             _api_key = _bundle["api_key"]
             _base_url = _bundle["base_url"]
@@ -33267,8 +33294,9 @@ def _handle_chat_sync(handler, body):
             # request body. Falls back to the active profile's config for
             # profile-less sessions.
             # The expansion must run with this session's profile env bound:
-            # the HTTP handler thread for POST /api/chat has no profile-
-            # scoped thread-local env, so an unbound _expand_env_vars() would
+            # outside the route scope above, the HTTP handler thread for
+            # POST /api/chat has no profile-scoped thread-local env, so an
+            # unbound _expand_env_vars() would
             # resolve ${VAR} against the server process env (the process-
             # wide profile's .env). A different process value would apply the
             # wrong provider routing, while the streaming path (which binds
@@ -33303,19 +33331,6 @@ def _handle_chat_sync(handler, body):
             # rotation (agent.session_id advancing to a fresh continuation) is
             # visible to the settle below.
             _sync_session_id = s.session_id
-            # #8517: this agent uses memory, so it is built inside the session's own
-            # profile home (fails closed to no memory if that cannot be set). The
-            # agent is not cached, so the cacheable flag is unused.
-            # all-r1 finding 4: the home stays held for the whole synchronous turn,
-            # not just construction. The Agent's providers check the caller's home on
-            # every hook and the built-in MEMORY.md store resolves the home on every
-            # write, so a turn run after the scope is restored follows the shared env
-            # mirror (another profile after a UI switch). If the home cannot be held
-            # for the turn, the agent is built without memory.
-            _sync_profile_home = session_profile_home_or_empty(s)
-            _sync_turn_scope_reason = _sync_turn_scope.enter_context(
-                profile_home_turn_scope(_sync_profile_home)
-            )
             agent, _ = construct_profile_scoped_agent(
                 AIAgent,
                 dict(
