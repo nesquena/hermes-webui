@@ -78,6 +78,10 @@ class _Producer:
         self.event = threading.Event()
         self.result = None
         self.reason = None
+        # Newer Agents read ``entry.ended`` when listing live entries (``approval.gateway_wait``,
+        # ``e.ended is None or not e.ended()``); None means nobody has stopped waiting, as for a
+        # freshly queued real entry. Older Agents never read it.
+        self.ended = None
 
 
 def _card(key="recursive delete", **flags):
