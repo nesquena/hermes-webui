@@ -6,9 +6,9 @@ let _kanbanPollTimer = null;
 let _kanbanCurrentTaskId = null;
 let _kanbanLanesByProfile = true;
 // Multi-board state. _kanbanCurrentBoard is the slug of the active board
-// the UI is currently viewing. null means "use whatever the server reports
-// as active" (i.e. don't pin a specific board in API calls). The UI
-// persists the last-viewed slug to localStorage so refresh stays put.
+// the UI is currently viewing, including the explicit slug "default".
+// null means the tab has not resolved its initial selection yet. Shared
+// localStorage/server pointers seed that selection, not subsequent refreshes.
 let _kanbanCurrentBoard = null;
 let _kanbanBoardsList = null;
 let _kanbanBoardMenuOpen = false;
@@ -3347,9 +3347,8 @@ function _scheduleKanbanRefresh(events){
 }
 
 // Build a "?board=<slug>" or "?since=N&board=<slug>" query string fragment
-// based on the active board. Empty when the user is on the default board
-// AND nobody has explicitly switched (so we don't pin to "default" and
-// override a hypothetical server-side switch).
+// based on the tab's active board. Once resolved, even "default" is pinned
+// so another tab or CLI changing the server pointer cannot retarget requests.
 function _kanbanBoardQuery(extra){
   const params = new URLSearchParams();
   if (extra) {
@@ -4404,18 +4403,17 @@ async function loadKanbanBoards(){
   const boards = (data && data.boards) || [];
   const serverCurrent = (data && data.current) || 'default';
   _kanbanBoardsList = boards;
-  // Resolution chain for the active board:
-  //   localStorage hint → server's `current` → 'default'.
-  // The localStorage hint is honoured ONLY if it points at a board that
-  // still exists; otherwise we fall back to the server's pointer.
-  const saved = _kanbanGetSavedBoard();
+  // Shared hints seed a new tab only. Revalidate the tab's own selection
+  // thereafter, retaining the server fallback for a removed/archived board.
+  // The default board is valid even before its lazy on-disk creation.
+  const saved = _kanbanCurrentBoard || _kanbanGetSavedBoard();
   let active = serverCurrent;
-  if (saved && boards.some(b => b.slug === saved)) {
+  if (saved && (saved === 'default' || boards.some(b => b.slug === saved))) {
     active = saved;
   } else if (saved) {
     _kanbanSetSavedBoard('default');
   }
-  _kanbanCurrentBoard = (active === 'default') ? null : active;
+  _kanbanCurrentBoard = active;
   // Keep the switcher visible because it is also the default-board settings path.
   switcher.hidden = false;
   // Update the toggle label/icon
@@ -4516,7 +4514,7 @@ function _kanbanCloseBoardMenuOnOutside(ev){
 
 async function switchKanbanBoard(slug){
   if (!slug) return;
-  const newBoard = (slug === 'default') ? null : slug;
+  const newBoard = slug;
   if (newBoard === _kanbanCurrentBoard) {
     // No-op switch — just close the menu.
     _kanbanBoardMenuOpen = false;
@@ -4676,7 +4674,7 @@ async function submitKanbanBoardModal(){
       closeKanbanBoardModal();
       // Switch to the new board and reload
       const newSlug = (res && res.board && res.board.slug) || slugInput;
-      _kanbanCurrentBoard = (newSlug === 'default') ? null : newSlug;
+      _kanbanCurrentBoard = newSlug;
       _kanbanSetSavedBoard(newSlug);
       _kanbanLatestEventId = 0;
       _kanbanStopPolling();
@@ -4731,7 +4729,7 @@ async function archiveKanbanBoard(){
   try {
     await api('/api/kanban/boards/' + encodeURIComponent(current), {method: 'DELETE'});
     // Server falls back to default — match that locally.
-    _kanbanCurrentBoard = null;
+    _kanbanCurrentBoard = 'default';
     _kanbanSetSavedBoard('default');
     _kanbanLatestEventId = 0;
     await loadKanban(true);
