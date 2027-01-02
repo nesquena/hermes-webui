@@ -33,6 +33,7 @@ _PROBE = r'''
 import io, json, sqlite3, sys
 from urllib.parse import urlparse
 from api import models, routes
+from api.agent_sessions import read_importable_agent_session_rows
 
 db = sqlite3.connect(sys.argv[1])
 db.executescript("""CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT, title TEXT, model TEXT, started_at REAL,
@@ -56,6 +57,7 @@ for parent, source in (("dk", "desktop"), ("ck", "cli")):
     add(parent + "-kid", "subagent", ["user", "assistant"], parent=parent)
     add(parent + "-kid-open", "subagent", ["user", "assistant"], parent=parent)
 add("dk-old", "desktop", [None, None])           # legacy history: roles unknown
+add("dk-empty", "desktop", [])                    # no history: must stay hidden
 add("dk-stub", "desktop", ["assistant", "tool"])  # connection stub: roles known, no user turn
 db.commit()
 
@@ -89,6 +91,10 @@ for sid, marker in (("wd", {"source_tag": "desktop"}), ("wl", {"source_label": "
     models.Session(sid, title="WebUI chat " + sid, workspace=sys.argv[2], profile="default",
                    messages=[{"role": "user", "content": "hi"}], session_source="webui", **marker).save()
 models.clear_cli_sessions_cache()
+projected = {
+    row["id"]: row
+    for row in read_importable_agent_session_rows(sys.argv[1])
+}
 payloads = {}
 for group in ("webui", "cli"):
     payloads[group] = routes._build_session_list_cache_payload(
@@ -96,12 +102,12 @@ for group in ("webui", "cli"):
         show_previous_messaging_sessions=False, show_cron_sessions=False, show_claude_code_sessions=False,
         sidebar_source=group,
     )["sessions"]
-print(json.dumps({"codes": codes, "payloads": payloads}, default=str))
+print(json.dumps({"codes": codes, "projected": projected, "payloads": payloads}, default=str))
 '''
 
 
 @pytest.fixture(scope="module")
-def server_payloads(tmp_path_factory):
+def server_evidence(tmp_path_factory):
     root = tmp_path_factory.mktemp("issue8762")
     home = root / "home"
     state = root / "webui"
@@ -136,7 +142,12 @@ def server_payloads(tmp_path_factory):
         "import ck-kid-open": 200,
         "pin dk-old": 200,
     }
-    return result["payloads"]
+    return result
+
+
+@pytest.fixture(scope="module")
+def server_payloads(server_evidence):
+    return server_evidence["payloads"]
 
 
 def _ids(rows):
@@ -148,6 +159,64 @@ def test_imported_legacy_desktop_history_keeps_its_pin(server_payloads):
     assert len(rows) == 1, _ids(server_payloads["cli"])
     assert rows[0]["pinned"] is True
     assert "dk-old" not in _ids(server_payloads["webui"])
+
+
+def test_legacy_desktop_null_roles_keep_count_unknown(server_evidence, server_payloads):
+    """The real projection and list builder must preserve unknown user turns."""
+    projected = server_evidence["projected"]["dk-old"]
+    assert projected["actual_user_message_count"] is None, (
+        "legacy Desktop rows whose roles are all NULL have unknown user turns, "
+        f"not their total message count (got {projected['actual_user_message_count']!r})"
+    )
+    assert bool(projected["user_message_count_unknown"]), (
+        "the state.db projection must carry the explicit unknown marker"
+    )
+    rows = [row for row in server_payloads["cli"] if row["session_id"] == "dk-old"]
+    assert len(rows) == 1, _ids(server_payloads["cli"])
+    row = rows[0]
+    assert row["user_message_count"] is None, (
+        "the public sidebar count must preserve unknown rather than a total "
+        f"(got {row['user_message_count']!r})"
+    )
+    assert bool(row["user_message_count_unknown"]), (
+        "the real list payload must carry the explicit unknown marker so the "
+        "legacy Desktop history remains visible"
+    )
+    assert row["pinned"] is True
+
+
+def test_known_desktop_and_cli_user_turn_counts_stay_known(server_payloads):
+    by_id = {row["session_id"]: row for row in server_payloads["cli"]}
+    for sid in ("dk", "ck"):
+        assert sid in by_id, _ids(server_payloads["cli"])
+        assert by_id[sid]["user_message_count"] == 1
+        assert not by_id[sid]["user_message_count_unknown"]
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_legacy_desktop_unknown_count_has_no_user_turn_label(server_payloads):
+    """Run the real render gate against the real server payload, not a hand-built row."""
+    proc = subprocess.run(
+        [NODE, "-e", _SIDEBAR, str(SESSIONS_JS)],
+        input=json.dumps(server_payloads),
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    rendered = json.loads(proc.stdout.strip().splitlines()[-1])
+    row = rendered["cli"]["dk-old"]
+    assert row["user_message_count"] is None
+    assert row["user_turn_label"] is False, (
+        "an unknown legacy Desktop count must not render a user-turn label"
+    )
+
+
+def test_empty_desktop_session_stays_hidden(server_payloads):
+    # No messages means no legacy history to preserve; unknown must not revive it.
+    assert "dk-empty" not in _ids(server_payloads["cli"])
+    assert "dk-empty" not in _ids(server_payloads["webui"])
 
 
 def test_desktop_connection_stub_stays_hidden(server_payloads):
@@ -215,7 +284,12 @@ for (const group of ['webui', 'cli']) {
   const reference = group === 'cli' ? part.cliReferenceRaw : part.webuiReferenceRaw;
   const rendered = {};
   const visit = (row, parent) => {
-    rendered[row.session_id] = {parent, pinned: !!row.pinned};
+    rendered[row.session_id] = {
+      parent,
+      pinned: !!row.pinned,
+      user_message_count: row.user_message_count,
+      user_turn_label: !!_sidebarUserTurnCountRenderOK(row),
+    };
     for (const child of row._child_sessions || []) visit(child, row.session_id);
   };
   for (const row of _renderSidebarRowsFromRawSessions(part.sessionsRaw, reference)) visit(row, null);
