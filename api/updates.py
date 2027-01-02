@@ -8,6 +8,7 @@ at most twice per hour regardless of client count.
 Skips repos that are not git checkouts (e.g. Docker baked images where
 .git does not exist).
 """
+import contextlib
 import hashlib
 import json
 import logging
@@ -2655,6 +2656,84 @@ def _purge_agent_pycache(repo_dir: Path) -> None:
         pass
 
 
+def _align_terminal_env_with_launcher_before_reexec() -> None:
+    """Align TERMINAL_* in the environment with the launcher set pre-exec.
+
+    os.execv() and the Windows detached spawn both hand the live process
+    environment to the successor, and the successor's launch-policy capture
+    (_capture_launch_terminal_env in api/streaming.py) freezes whatever it
+    finds there. By restart time the live environ can hold non-launch
+    TERMINAL_* values: profile-.env keys (recorded by
+    api.profiles._reload_dotenv), config-bridged defaults, and turn-mirror
+    values written while a streaming turn runs. Restoring the launcher set
+    (api.profiles._INITIAL_PROCESS_ENV) also covers a profile .env that
+    overwrote a launcher-set key: the launcher value is put back instead of
+    losing that key across the self-update.
+
+    The launch env is a loan to the owner recorded at capture time
+    (_LAUNCH_TERMINAL_ENV_OWNER in api/streaming.py, pinned at capture).
+    A process-wide switch re-pins the live owner and writes the sticky
+    active_profile file that init_profile_state() reads when pinning the
+    successor's startup owner, so a plain restore would let the successor
+    capture the launcher values as the NEW owner's policy. When the live
+    owner has moved off the recorded loan owner, launcher-set keys are
+    stripped too: the successor's snapshot stays empty and the new
+    owner's turns bind its own files. When the recorded owner is
+    unknown, the launcher set is kept (the plain-relaunch approximation).
+    The decision reads the in-process owner pin; an out-of-band edit of
+    the sticky file is treated as a plain relaunch.
+    """
+    try:
+        import api.profiles as _profiles
+        launch_env = _profiles._INITIAL_PROCESS_ENV
+    except Exception:
+        logger.debug("restart: api.profiles unavailable; no TERMINAL_* alignment")
+        return
+    loan_owner = None
+    _streaming = sys.modules.get("api.streaming")
+    if _streaming is not None:
+        loan_owner = getattr(_streaming, "_LAUNCH_TERMINAL_ENV_OWNER", None)
+    else:
+        # Never import api.streaming here: the restart thread must reach
+        # execv quickly, and a cold import pulls the whole app graph. The
+        # server always has it loaded; without it, keep the launcher set
+        # (the plain-relaunch approximation).
+        logger.debug("restart: api.streaming not loaded; keeping launcher set")
+    switched = False
+    if loan_owner:
+        try:
+            current = os.path.realpath(str(_profiles.get_process_profile_home()))
+            switched = os.path.realpath(str(loan_owner)) != current
+        except Exception:
+            logger.debug("restart: process owner unavailable; keeping launcher set")
+    launcher_keys = {} if switched else {
+        key: value for key, value in launch_env.items()
+        if key.startswith("TERMINAL_")
+    }
+    # Turn setup and the turn's finally take streaming's _ENV_LOCK for
+    # TERMINAL_* mirror writes; hold it here too so a still-running turn
+    # cannot re-mirror values between the snapshot and the execv.
+    with getattr(_streaming, "_ENV_LOCK", contextlib.nullcontext()):
+        live_keys = {key for key in os.environ if key.startswith("TERMINAL_")}
+        dropped, restored = [], []
+        for key in live_keys | set(launcher_keys):
+            want = launcher_keys.get(key)
+            if want is None:
+                if os.environ.pop(key, None) is not None:
+                    dropped.append(key)
+            elif os.environ.get(key) != want:
+                os.environ[key] = want
+                restored.append(key)
+    if dropped or restored:
+        logger.info(
+            "restart: TERMINAL_* aligned with launcher env before re-exec "
+            "(owner switched: %s; dropped: %s; restored: %s)",
+            switched,
+            ", ".join(sorted(dropped)) or "none",
+            ", ".join(sorted(restored)) or "none",
+        )
+
+
 def _schedule_restart(delay: float = 2.0) -> None:
     """Re-exec this process after *delay* seconds.
 
@@ -2725,6 +2804,10 @@ def _schedule_restart(delay: float = 2.0) -> None:
             if _AGENT_DIR is not None:
                 _purge_agent_pycache(Path(_AGENT_DIR))
             _purge_agent_pycache(REPO_ROOT)
+            # The successor inherits this process's live environment; align
+            # TERMINAL_* with the launcher set so the new process's
+            # launch-policy capture stays launcher-only (#7861 round 4).
+            _align_terminal_env_with_launcher_before_reexec()
             try:
                 # Re-exec into the just-pulled image.
                 #
