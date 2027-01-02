@@ -23,7 +23,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests._jsfn import node_config
 from tests.helpers import source_between as _source_between
+
+node, node_available = node_config()
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
@@ -96,6 +99,16 @@ def _captured_status(handler):
     return calls[-1][0][0]
 
 
+def _post_chat_steer(handler, body):
+    """Post through the explicit session/steer identity contract."""
+    from api.streaming import _handle_chat_steer
+
+    payload = dict(body)
+    if payload.get("session_id") and str(payload.get("text") or "").strip():
+        payload.setdefault("steer_id", "steer-test")
+    return _handle_chat_steer(handler, payload, payload.get("session_id"))
+
+
 # ── Backend: the /api/chat/steer endpoint ─────────────────────────────────
 
 class TestHandleChatSteerHappyPath:
@@ -130,11 +143,71 @@ class TestHandleChatSteerHappyPath:
         sess.active_stream_id = stream_id
         with patch("api.streaming.get_session", return_value=sess):
             handler = _make_handler()
-            _handle_chat_steer(handler, {"session_id": sid, "text": "Use Python instead"})
+            _post_chat_steer(handler, {"session_id": sid, "text": "Use Python instead"})
 
-        agent.steer.assert_called_once_with("Use Python instead")
+        agent.steer.assert_called_once_with(
+            "Use Python instead", ticket=None, voice=None,
+            steer_id="steer-test", session_id="sid_happy",
+        )
         body = _captured_response(handler)
         assert body == {"accepted": True, "fallback": None, "stream_id": stream_id}
+
+
+class TestHandleChatSteerTombstoneContract:
+    """Accepted delivery never clears a composite deletion marker."""
+
+    def _session(self):
+        class _Sess:
+            def __init__(self):
+                self.deleted_steers = ["sid_contract:steer-1", "sid_contract:steer-2"]
+                self.steer_ids = []
+                self.save = MagicMock()
+        return _Sess()
+
+    def test_accepted_delivery_preserves_tombstones_and_writes_id_only_metadata(self, monkeypatch):
+        from api.streaming import _deliver_steer_with_tombstone
+        sess = self._session()
+        monkeypatch.setattr("api.streaming.get_session", lambda _sid: sess)
+        monkeypatch.setattr(
+            "api.streaming._deliver_gateway_steer",
+            lambda _sid, _result, _text, *, session_id=None, steer_id=None: {"accepted": True, "fallback": None},
+        )
+        result = _deliver_steer_with_tombstone("sid_contract", {}, "same text", steer_id="steer-3")
+        assert result["accepted"] is True
+        assert sess.deleted_steers == ["sid_contract:steer-1", "sid_contract:steer-2"]
+        assert sess.steer_ids == [{"session_id": "sid_contract", "steer_id": "steer-3"}]
+        sess.save.assert_called_once()
+
+    def test_rejected_delivery_does_not_touch_metadata(self, monkeypatch):
+        from api.streaming import _deliver_steer_with_tombstone
+        sess = self._session()
+        monkeypatch.setattr("api.streaming.get_session", lambda _sid: sess)
+        monkeypatch.setattr(
+            "api.streaming._deliver_gateway_steer",
+            lambda _sid, _result, _text, *, session_id=None, steer_id=None: {"accepted": False, "fallback": "not_running"},
+        )
+        result = _deliver_steer_with_tombstone("sid_contract", {}, "same text", steer_id="steer-3")
+        assert result["accepted"] is False
+        assert sess.deleted_steers == ["sid_contract:steer-1", "sid_contract:steer-2"]
+        assert sess.steer_ids == []
+        sess.save.assert_not_called()
+
+    def test_unidentified_delivery_cannot_clear_a_tombstone(self, monkeypatch):
+        from api.streaming import _deliver_steer_with_tombstone
+        sess = self._session()
+        monkeypatch.setattr("api.streaming.get_session", lambda _sid: sess)
+        monkeypatch.setattr(
+            "api.streaming._deliver_gateway_steer",
+            lambda _sid, _result, _text, *, session_id=None, steer_id=None: {"accepted": True, "fallback": None},
+        )
+        result = _deliver_steer_with_tombstone(
+            "sid_contract", {}, "same text", steer_id=None
+        )
+        assert result["accepted"] is False
+        assert result["fallback"] == "steer_error"
+        assert sess.deleted_steers == ["sid_contract:steer-1", "sid_contract:steer-2"]
+        assert sess.steer_ids == []
+        sess.save.assert_not_called()
 
 
 class TestHandleChatSteerFallbacks:
@@ -143,7 +216,7 @@ class TestHandleChatSteerFallbacks:
     def test_no_cached_agent(self, _clear_caches):
         from api.streaming import _handle_chat_steer
         handler = _make_handler()
-        _handle_chat_steer(handler, {"session_id": "sid_x", "text": "hint"})
+        _post_chat_steer(handler, {"session_id": "sid_x", "text": "hint"})
         body = _captured_response(handler)
         assert body["accepted"] is False
         assert body["fallback"] == "no_cached_agent"
@@ -165,7 +238,7 @@ class TestHandleChatSteerFallbacks:
         sess.active_stream_id = stream_id
         with patch("api.streaming.get_session", return_value=sess):
             handler = _make_handler()
-            _handle_chat_steer(handler, {"session_id": sid, "text": "preserve this"})
+            _post_chat_steer(handler, {"session_id": sid, "text": "preserve this"})
 
         body = _captured_response(handler)
         assert body == {
@@ -183,7 +256,7 @@ class TestHandleChatSteerFallbacks:
         with SESSION_AGENT_CACHE_LOCK:
             SESSION_AGENT_CACHE[sid] = (agent, "sig")
         handler = _make_handler()
-        _handle_chat_steer(handler, {"session_id": sid, "text": "hint"})
+        _post_chat_steer(handler, {"session_id": sid, "text": "hint"})
         body = _captured_response(handler)
         assert body["accepted"] is False
         assert body["fallback"] == "agent_lacks_steer"
@@ -198,7 +271,7 @@ class TestHandleChatSteerFallbacks:
             SESSION_AGENT_CACHE[sid] = (agent, "sig")
         with patch("api.streaming.get_session", side_effect=KeyError(sid)):
             handler = _make_handler()
-            _handle_chat_steer(handler, {"session_id": sid, "text": "hint"})
+            _post_chat_steer(handler, {"session_id": sid, "text": "hint"})
         body = _captured_response(handler)
         assert body["accepted"] is False
         assert body["fallback"] == "session_not_found"
@@ -216,7 +289,7 @@ class TestHandleChatSteerFallbacks:
         sess.active_stream_id = None  # idle session
         with patch("api.streaming.get_session", return_value=sess):
             handler = _make_handler()
-            _handle_chat_steer(handler, {"session_id": sid, "text": "hint"})
+            _post_chat_steer(handler, {"session_id": sid, "text": "hint"})
         body = _captured_response(handler)
         assert body["accepted"] is False
         assert body["fallback"] == "not_running"
@@ -235,7 +308,7 @@ class TestHandleChatSteerFallbacks:
         sess.active_stream_id = "stream_zombie"
         with patch("api.streaming.get_session", return_value=sess):
             handler = _make_handler()
-            _handle_chat_steer(handler, {"session_id": sid, "text": "hint"})
+            _post_chat_steer(handler, {"session_id": sid, "text": "hint"})
         body = _captured_response(handler)
         assert body["accepted"] is False
         assert body["fallback"] == "stream_dead"
@@ -268,7 +341,7 @@ class TestHandleChatSteerFallbacks:
         sess.active_stream_id = stream_id
         with patch("api.streaming.get_session", return_value=sess):
             handler = _make_handler()
-            _handle_chat_steer(handler, {"session_id": sid, "text": "hint"})
+            _post_chat_steer(handler, {"session_id": sid, "text": "hint"})
         body = _captured_response(handler)
         assert body["accepted"] is False
         assert body["fallback"] == "steer_error"
@@ -280,19 +353,19 @@ class TestHandleChatSteerInputValidation:
     def test_missing_session_id(self, _clear_caches):
         from api.streaming import _handle_chat_steer
         handler = _make_handler()
-        _handle_chat_steer(handler, {"text": "hint"})
+        _post_chat_steer(handler, {"text": "hint"})
         assert _captured_status(handler) == 400
 
     def test_missing_text(self, _clear_caches):
         from api.streaming import _handle_chat_steer
         handler = _make_handler()
-        _handle_chat_steer(handler, {"session_id": "sid"})
+        _post_chat_steer(handler, {"session_id": "sid"})
         assert _captured_status(handler) == 400
 
     def test_empty_text_after_strip(self, _clear_caches):
         from api.streaming import _handle_chat_steer
         handler = _make_handler()
-        _handle_chat_steer(handler, {"session_id": "sid", "text": "   \n\t  "})
+        _post_chat_steer(handler, {"session_id": "sid", "text": "   \n\t  "})
         assert _captured_status(handler) == 400
 
 
@@ -321,7 +394,7 @@ class TestFrontendWiring:
     def test_cmd_steer_calls_endpoint(self):
         idx = self.cmds.find("async function cmdSteer(")
         assert idx >= 0
-        body = self.cmds[idx:idx + 600]
+        body = self.cmds[idx:idx + 1400]
         # Should call _trySteer (which calls the endpoint), not directly cancelStream
         assert "_trySteer" in body, "cmdSteer must delegate to _trySteer"
 
@@ -339,6 +412,9 @@ class TestFrontendWiring:
         assert "result&&result.accepted" in body or "result.accepted" in body
         assert "result&&result.fallback==='gateway_steer_queued'" in body
         assert "queueSessionMessage(ownerSid" in body
+        assert "_removeSteerIndicator(ownerSid, _steerEntry?_steerEntry.id:null)" in body, (
+            "queued-steer pending cleanup must scope to ownerSid, not the chat now on screen"
+        )
         assert "cancelStream" not in body, "fallback path must not cancel the stream"
         assert "inp.value" in body, "fallback path must restore the composer draft"
 
@@ -363,7 +439,7 @@ class TestFrontendWiring:
         assert "const ownerSid=(typeof S!=='undefined'&&S.session&&S.session.session_id)||null;" in body
         assert "const pendingFilesSnapshot=typeof S!=='undefined'&&Array.isArray(S.pendingFiles)?[...S.pendingFiles]:[];" in body
         assert "steerText=await _steerTextWithPendingFiles(originalMsg,ownerSid,pendingFilesSnapshot)" in body
-        assert "body:JSON.stringify({session_id:ownerSid,text:steerText})" in body, (
+        assert "body:JSON.stringify({session_id:ownerSid,text:steerText,steer_id:steerAttemptId})" in body, (
             "steer endpoint must receive the captured owner session id and attachment-enriched text"
         )
         assert "_clearComposerDraft(ownerSid,_steerRestoreText(originalMsg,explicitSteer),pendingFilesSnapshot)" in body
@@ -396,19 +472,17 @@ class TestFrontendWiring:
         assert "_steerSetComposerStatusForOwner(ownerSid,t('uploading')||'Uploading…')" in steer_helpers
         assert "_steerSetComposerStatusForOwner(ownerSid,'')" in steer_helpers
         assert "function _steerIndicatorText" in steer_helpers
-        assert "_showSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot))" in try_body, (
-            "visible steer indicator must use original text or a file-only display label, not attachment tool instructions"
+        assert "_markSteerDelivered(ownerSid, steerAttemptId)" in try_body, (
+            "delivery must use the original display label and the captured attempt ID"
         )
-        assert "_showSteerIndicator(steerText)" not in try_body
+        assert "_markSteerDelivered(steerText)" not in try_body
 
     def test_file_steer_indicator_omits_attachment_tool_note(self):
         import json
-        import shutil
         import subprocess
         import textwrap
 
-        node = shutil.which("node")
-        if not node:  # pragma: no cover
+        if not node_available:  # pragma: no cover
             pytest.skip("node not available")
         assert node is not None
 
@@ -420,6 +494,8 @@ class TestFrontendWiring:
         script = textwrap.dedent(
             f"""
             const assert = require('assert');
+            const window = {{ _steerPending: [] }};
+            function _newSteerId(){{ return 'steer-test'; }}
             let S = {{session:{{session_id:'A'}}, pendingFiles:[{{name:'a.pdf'}}]}};
             let apiPayload = null;
             let indicatorText = null;
@@ -428,7 +504,8 @@ class TestFrontendWiring:
             function setComposerStatus(){{}}
             function showToast(){{}}
             function renderTray(){{}}
-            function _showSteerIndicator(text){{indicatorText = text;}}
+            function _showSteerIndicator(text){{indicatorText = text; return {{id:'steer-test'}};}}
+            function _markSteerDelivered(){{}}
             function _showSteerRecovery(){{}}
             function _clearComposerDraft(){{}}
             async function uploadPendingFiles(){{return [{{path:'/tmp/a.pdf'}}];}}
@@ -452,12 +529,10 @@ class TestFrontendWiring:
 
     def test_attachment_only_steer_indicator_uses_file_label(self):
         import json
-        import shutil
         import subprocess
         import textwrap
 
-        node = shutil.which("node")
-        if not node:  # pragma: no cover
+        if not node_available:  # pragma: no cover
             pytest.skip("node not available")
         assert node is not None
 
@@ -469,6 +544,8 @@ class TestFrontendWiring:
         script = textwrap.dedent(
             f"""
             const assert = require('assert');
+            const window = {{ _steerPending: [] }};
+            function _newSteerId(){{ return 'steer-test'; }}
             let S = {{session:{{session_id:'A'}}, pendingFiles:[{{name:'a.pdf'}}]}};
             let apiPayload = null;
             let indicatorText = null;
@@ -477,7 +554,8 @@ class TestFrontendWiring:
             function setComposerStatus(){{}}
             function showToast(){{}}
             function renderTray(){{}}
-            function _showSteerIndicator(text){{indicatorText = text;}}
+            function _showSteerIndicator(text){{indicatorText = text; return {{id:'steer-test'}};}}
+            function _markSteerDelivered(){{}}
             function _showSteerRecovery(){{}}
             function _clearComposerDraft(){{}}
             async function uploadPendingFiles(){{return [{{path:'/tmp/a.pdf'}}];}}
@@ -500,12 +578,10 @@ class TestFrontendWiring:
 
     def test_file_steer_targets_captured_session_when_user_switches_mid_upload(self):
         import json
-        import shutil
         import subprocess
         import textwrap
 
-        node = shutil.which("node")
-        if not node:  # pragma: no cover
+        if not node_available:  # pragma: no cover
             pytest.skip("node not available")
         assert node is not None
 
@@ -517,6 +593,8 @@ class TestFrontendWiring:
         script = textwrap.dedent(
             f"""
             const assert = require('assert');
+            const window = {{ _steerPending: [] }};
+            function _newSteerId(){{ return 'steer-test'; }}
             let S = {{session:{{session_id:'A'}}, pendingFiles:[{{name:'a.pdf'}}]}};
             let uploadOptions = null;
             let apiPayload = null;
@@ -528,7 +606,8 @@ class TestFrontendWiring:
             function setComposerStatus(){{}}
             function showToast(){{}}
             function renderTray(){{trayRenders += 1;}}
-            function _showSteerIndicator(){{indicatorCalls += 1;}}
+            function _showSteerIndicator(){{indicatorCalls += 1; return {{id:'steer-test'}};}}
+            function _markSteerDelivered(){{}}
             function _showSteerRecovery(){{}}
             function _clearComposerDraft(sid,text,files){{draftClears.push({{sid,text,files}});}}
             async function uploadPendingFiles(options){{
@@ -553,8 +632,10 @@ class TestFrontendWiring:
               assert.strictEqual(S.session.session_id, 'B');
               assert.strictEqual(S.pendingFiles.length, 1);
               assert.strictEqual(S.pendingFiles[0].name, 'b.pdf');
-              assert.strictEqual(trayRenders, 0);
-              assert.strictEqual(indicatorCalls, 0);
+              // P1 fix (#2): the staged file is claimed out of S.pendingFiles at
+              // submit (before the slow upload), which re-renders the tray once.
+              assert.strictEqual(trayRenders, 1);
+              assert.strictEqual(indicatorCalls, 1);
               assert.strictEqual(draftClears.length, 1);
               assert.strictEqual(draftClears[0].sid, 'A');
               assert.strictEqual(draftClears[0].files[0].name, 'a.pdf');
@@ -565,12 +646,10 @@ class TestFrontendWiring:
 
     def test_dead_steer_fallback_clears_busy_state_and_recovery_sends_normally(self):
         import json
-        import shutil
         import subprocess
         import textwrap
 
-        node = shutil.which("node")
-        if not node:  # pragma: no cover
+        if not node_available:  # pragma: no cover
             pytest.skip("node not available")
         assert node is not None
 
@@ -582,6 +661,8 @@ class TestFrontendWiring:
         script = textwrap.dedent(
             f"""
             const assert = require('assert');
+            const window = {{ _steerPending: [] }};
+            function _newSteerId(){{ return 'steer-test'; }}
             const steerSrc = {json.dumps(steer_src)};
             function makeElement(tag){{
               return {{
@@ -597,6 +678,16 @@ class TestFrontendWiring:
               }};
             }}
             let inner = makeElement('div');
+            let _loadSessionGeneration = 1;
+            function _scrollContentOwnerIsCurrent(owner) {{
+              return !!(owner && globalThis.S && globalThis.S.session &&
+                globalThis.S.session.session_id === owner.sessionId &&
+                _loadSessionGeneration === owner.loadGeneration);
+            }}
+            function appendScrollContent(target, node, opts) {{
+              if(!_scrollContentOwnerIsCurrent(opts.owner)) return null;
+              target.appendChild(node);
+            }}
             const document = {{
               getElementById(id){{return id==='msgInner'?inner:null;}},
               createElement: makeElement,
@@ -608,7 +699,7 @@ class TestFrontendWiring:
             function showToast(key){{if(globalThis.__toasts)globalThis.__toasts.push(key);}}
             function renderTray(){{if(globalThis.__trayRenders)globalThis.__trayRenders.count += 1;}}
             function autoResize(){{}}
-            function _showSteerIndicator(){{}}
+            function _showSteerIndicator(){{return {{id:'steer-test'}};}}
             function _clearComposerDraft(sid,text,files){{if(globalThis.__draftClears)globalThis.__draftClears.push({{sid,text,files}});}}
             async function uploadPendingFiles(){{return [];}}
             eval(steerSrc);
@@ -641,7 +732,7 @@ class TestFrontendWiring:
 
               const delivered = await _trySteer(msg, explicitSteer);
               assert.strictEqual(delivered, false);
-              assert.deepStrictEqual(apiPayload, {{session_id:'A', text:msg}});
+              assert.strictEqual(apiPayload.session_id, 'A'); assert.strictEqual(apiPayload.text, msg);
               assert.strictEqual(S.busy, false);
               assert.strictEqual(S.activeStreamId, null);
               assert.strictEqual(S.session.active_stream_id, null);
@@ -688,7 +779,7 @@ class TestFrontendWiring:
 
               const delivered = await _trySteer(msg, explicitSteer);
               assert.strictEqual(delivered, false);
-              assert.deepStrictEqual(apiPayload, {{session_id:'A', text:msg}});
+              assert.strictEqual(apiPayload.session_id, 'A'); assert.strictEqual(apiPayload.text, msg);
               assert.strictEqual(S.busy, true);
               assert.strictEqual(S.activeStreamId, 'stream-1');
               assert.strictEqual(S.session.active_stream_id, 'stream-1');
@@ -752,7 +843,7 @@ class TestFrontendWiring:
 
               const delivered = await _trySteer('queue me', false);
               assert.strictEqual(delivered, true);
-              assert.deepStrictEqual(apiPayload, {{session_id:'A', text:'queue me'}});
+              assert.strictEqual(apiPayload.session_id, 'A'); assert.strictEqual(apiPayload.text, 'queue me');
               assert.strictEqual(S.busy, true);
               assert.ok(Object.prototype.hasOwnProperty.call(INFLIGHT, 'A'));
               assert.deepStrictEqual(clearInflightCalls, []);
@@ -774,10 +865,15 @@ class TestFrontendWiring:
               if(switchDuringAwait){{
                 assert.strictEqual(S.session.session_id, 'B');
                 assert.deepStrictEqual(S.pendingFiles, [replacementFile]);
-                assert.strictEqual(globalThis.__trayRenders.count, 0);
+                // P1 fix (#2): the submit-time claim re-renders the tray once;
+                // the queued branch skips its own render because the user is no
+                // longer looking at the owning session.
+                assert.strictEqual(globalThis.__trayRenders.count, 1);
               }}else{{
                 assert.deepStrictEqual(S.pendingFiles, [replacementFile]);
-                assert.strictEqual(globalThis.__trayRenders.count, 1);
+                // Two renders: the submit-time claim (#2), then the queued
+                // branch dropping the delivered file from the tray.
+                assert.strictEqual(globalThis.__trayRenders.count, 2);
               }}
               delete globalThis.__draftClears;
               delete globalThis.__trayRenders;
@@ -868,12 +964,10 @@ class TestFrontendWiring:
 
     def test_old_owner_steer_recovery_persistence_rejection_is_consumed(self):
         import json
-        import shutil
         import subprocess
         import textwrap
 
-        node = shutil.which("node")
-        if not node:  # pragma: no cover
+        if not node_available:  # pragma: no cover
             pytest.skip("node not available")
         assert node is not None
 
@@ -897,6 +991,8 @@ class TestFrontendWiring:
         script = textwrap.dedent(
             """
             const assert = require('assert');
+            const window = { _steerPending: [] };
+            function _newSteerId(){ return 'steer-test'; }
             let unhandled = 0;
             process.on('unhandledRejection', () => { unhandled += 1; });
 
@@ -923,6 +1019,7 @@ class TestFrontendWiring:
             function renderTray() {}
             function updateSendBtn() {}
             function _showSteerRecovery() {}
+            function _showSteerIndicator() { return {id:'steer-test'}; }
             function _steerFailureMessageKey(fallback){ return 'steer_fail_'+fallback; }
             function _clearComposerDraft() {}
             function setComposerStatus() {}
@@ -1024,12 +1121,10 @@ class TestFrontendWiring:
 
     def test_upload_progress_bar_hides_on_switch_and_reappears_on_owner_return(self):
         import json
-        import shutil
         import subprocess
         import textwrap
 
-        node = shutil.which("node")
-        if not node:  # pragma: no cover
+        if not node_available:  # pragma: no cover
             pytest.skip("node not available")
         assert node is not None
 
@@ -1042,6 +1137,8 @@ class TestFrontendWiring:
         script = textwrap.dedent(
             f"""
             const assert = require('assert');
+            const window = {{ _steerPending: [] }};
+            function _newSteerId(){{ return 'steer-test'; }}
             let S = {{session:{{session_id:'A'}}}};
             const bar = {{style:{{width:''}}}};
             const barWrap = {{
@@ -1088,12 +1185,16 @@ class TestFrontendWiring:
         subprocess.run([node, "-e", script], check=True, capture_output=True, text=True)
 
     def test_pending_steer_leftover_listener(self):
-        """Frontend must listen for pending_steer_leftover SSE events and queue them."""
+        """Frontend must listen for pending_steer_leftover SSE events and
+        restore them into the prompt box (cancel only — never auto-queued)."""
         idx = self.msgs.find("addEventListener('pending_steer_leftover'")
         assert idx >= 0, "messages.js must add a listener for pending_steer_leftover"
-        block = self.msgs[idx:idx + 600]
-        assert "queueSessionMessage" in block, (
-            "pending_steer_leftover handler must queue the leftover text for the next turn"
+        block = self.msgs[idx:idx + 1300]
+        assert "fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true" in block, (
+            "pending_steer_leftover handler must restore an explicitly pending steer, respecting the tombstone"
+        )
+        assert "queueSessionMessage" not in block, (
+            "leftover steers must NOT auto-queue as next-turn messages"
         )
 
 
@@ -1140,7 +1241,7 @@ class TestLeftoverDelivery:
         on the same turn."""
         src = (Path(__file__).parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
         # Find the drain invocation and the next put('done', ...) AFTER it
-        drain_idx = src.find("_settle_pending_steer()", src.index("    def put(event, data):", src.index("def _run_agent_streaming(")))
+        drain_idx = src.find("_settle_pending_steer(", src.index("    def put(event, data):", src.index("def _run_agent_streaming(")))
         assert drain_idx >= 0
         done_idx = src.find("put('done'", drain_idx)
         assert done_idx >= 0

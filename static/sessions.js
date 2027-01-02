@@ -2515,6 +2515,7 @@ async function newSession(flash, options={}){
       _clearEmptyComposerModelOverride();
     }
     S.session=data.session;if(typeof _adoptRegenerationRevision==='function') _adoptRegenerationRevision(data.session);S.messages=data.session.messages||[];
+    if(window._seedSteerTombstonesFromSession) window._seedSteerTombstonesFromSession();
     // #8356: New Chat takes the pane without going through loadSession(), so
     // an in-flight loadSession() for the previous session still owns the load
     // (its _loadingSessionId/_loadGeneration match) and its response can write
@@ -2859,6 +2860,10 @@ async function loadSession(sid){
   if (currentSid !== sid && typeof _messageUserUnpinned !== 'undefined') {
     _messageUserUnpinned = false;
     _scrollPinned = true;
+    // _messageExplicitDetach is shared across chats — a detach in the
+    // previous chat must not select the 20px re-pin threshold in the
+    // new chat. Reset it with the other scroll state.
+    if (typeof _messageExplicitDetach !== 'undefined') _messageExplicitDetach = false;
   }
   stopApprovalPolling();hideApprovalCard(forceReload);
   if(typeof stopSessionStream==='function') stopSessionStream();
@@ -3184,8 +3189,12 @@ async function loadSession(sid){
     return loadSession(continuationSid,{...opts,_continuationParentSid:sid,skipLineageResolve:true,skipContinuationResolve:true,force:true,_preloadNotified:true});
   }
   S.session=data.session;
+  if(typeof _importLegacyPendingSteers==='function') await _importLegacyPendingSteers(sid);
   if(typeof _adoptRegenerationRevision==='function') _adoptRegenerationRevision(data.session);
   if(typeof _clearEmptyComposerModelOverride==='function') _clearEmptyComposerModelOverride();
+  // Seed the steer-delete tombstones from the authoritative database record
+  // so a deleted steer stays deleted across reloads and machines.
+  if(window._seedSteerTombstonesFromSession) window._seedSteerTombstonesFromSession();
   // Loading a real existing session abandons any pre-session toolset override
   // staged on the empty composer before any deferred refresh work runs.
   S._pendingSessionToolsets=null;
@@ -3584,7 +3593,7 @@ async function loadSession(sid){
       setStatus('');
       setComposerStatus('');
       updateQueueBadge(sid);
-      syncTopbar();renderMessages(sameSessionForceReload?{preserveScroll:true}:undefined);
+      syncTopbar();renderMessages(sameSessionForceReload?{preserveScroll:true,_swapInPlace:_keepStaleUntilLoaded}:undefined);
       startApprovalPolling(sid);
       // #9101: idle installs (switch, boot restore, reload, same-session
       // refresh) read the YOLO flag too, not only streaming ones. Not awaited.
@@ -4471,6 +4480,7 @@ async function _ensureMessagesLoaded(sid, opts) {
   }
   if(typeof clearVisibleMessageRowCache==='function') clearVisibleMessageRowCache();
   S.messages = msgs;
+  if(window._applySteerDeleteFilter) window._applySteerDeleteFilter();
   // Expand render window to cover all loaded messages so the next
   // renderMessages() doesn't hide most of them behind a tiny window.
   if(typeof _messageRenderableMessageCount==='function'&&typeof _currentMessageRenderWindowSize==='function'){
@@ -5232,6 +5242,20 @@ function _mergeInflightTailMessages(baseMessages, inflightMessages, turnOwnerSta
   const base=Array.isArray(baseMessages)?baseMessages:[];
   const inflight=Array.isArray(inflightMessages)?inflightMessages:[];
   const ownerStart=Number.isFinite(Number(turnOwnerStart))&&Number(turnOwnerStart)>0?Number(turnOwnerStart):0;
+  const isSteerRow=(msg)=>{
+    if(!msg||String(msg.role||'')!=='user') return false;
+    if(msg.display_kind==='steer') return true;
+    const text=Array.isArray(msg.content)
+      ?msg.content.map(p=>typeof p==='string'?p:(p&&p.text)||'').join('')
+      :String(msg.content||'');
+    return text.includes('[OUT-OF-BAND USER MESSAGE')||text.includes('STEER_MARKER');
+  };
+  const sameSteerRow=(a,b)=>{
+    if(!isSteerRow(a)||!isSteerRow(b)||!a.steer_id||!b.steer_id) return false;
+    const aKey=_steerCompositeKey(a.session_id||a._session_id,a.steer_id);
+    const bKey=_steerCompositeKey(b.session_id||b._session_id,b.steer_id);
+    return !!(aKey&&bKey&&aKey===bKey);
+  };
   const placeRecoveredPrompt=(row,turnStart)=>{
     if(ownerStart) row._recoveredTurnStart=ownerStart;
     merged.splice(_recoveredPromptTargetIndex(merged,turnStart),0,_markRecoveredPromptRow(row));
@@ -5250,14 +5274,15 @@ function _mergeInflightTailMessages(baseMessages, inflightMessages, turnOwnerSta
   // the tail belongs to a completed turn and must never be re-placed.
   let promptTailIdx=-1;
   for(let i=0;i<tail.length;i++){
-    if(tail[i]&&String(tail[i].role||'')==='user') promptTailIdx=i;
+    if(tail[i]&&String(tail[i].role||'')==='user'&&!isSteerRow(tail[i])) promptTailIdx=i;
   }
   for(let tailIdx=0;tailIdx<tail.length;tailIdx++){
     const candidate=tail[tailIdx];
     if(!candidate) continue;
     const isUser=String(candidate.role||'')==='user';
-    if(isUser&&tailIdx===promptTailIdx&&promptFromOtherStream) continue;
-    if(isUser&&windowed&&tailIdx===promptTailIdx){
+    const isSteer=isSteerRow(candidate);
+    if(isUser&&!isSteer&&tailIdx===promptTailIdx&&promptFromOtherStream) continue;
+    if(isUser&&!isSteer&&windowed&&tailIdx===promptTailIdx){
       // A windowed first page (msg_limit paging) can start INSIDE the running
       // turn: `base` then holds the turn's activity rows but not its `user`
       // row. It can also end at a PREVIOUS turn while the new prompt is still
@@ -5282,23 +5307,32 @@ function _mergeInflightTailMessages(baseMessages, inflightMessages, turnOwnerSta
     // cached transcript re-merges this tail over it, and activity after the
     // copy hides it from the tail-duplicate check below. Text alone is not
     // enough; an earlier turn may have sent the same words.
-    if(isUser&&tailIdx===promptTailIdx&&(merged.includes(candidate)
+    if(isUser&&!isSteer&&tailIdx===promptTailIdx&&(merged.includes(candidate)
       ||(ownerStart&&merged.some(m=>_recoveredPromptCopyForTurn(m,candidate,ownerStart))))) continue;
+    // A steer makes the last-user lookup ambiguous. When the turn start is
+    // proven, dedupe only against a prompt owned by THIS turn; never scan
+    // historical rows for a repeated prompt with the same text.
+    const hasSteerBoundary=merged.some(m=>isSteerRow(m));
     const duplicate=isUser
-      ? _hasCurrentTailUserDuplicate(merged,candidate)
+      ? (isSteer
+          ? merged.some(m=>sameSteerRow(m,candidate))
+          : ownerStart&&hasSteerBoundary
+            ? merged.some(m=>m&&String(m.role||'')==='user'&&!isSteerRow(m)
+                &&_sameTranscriptMessage(m,candidate)&&_messageTurnOwnership(m,ownerStart)>0)
+            : _hasCurrentTailUserDuplicate(merged,candidate))
       : merged.slice(-Math.max(5,tail.length+2)).some(existing=>_sameTranscriptMessage(existing,candidate));
     if(!duplicate){
-      if(isUser){
+      if(isUser&&!isSteer){
         // Session-switch recovery can hand this merge a base that already
         // carries the running turn's ACTIVITY rows (assistant prose + tool
         // rows) while the turn's `user` row is absent — it lives only in the
         // INFLIGHT snapshot. `push` then parks the question BELOW its own
         // reply, so the answer renders above the prompt until the turn
         // settles and an idle reload restores the order. A transcript with no
-        // `user` row at all means this prompt IS the turn's first row, so
+        // main `user` row at all means this prompt IS the turn's first row, so
         // place it by turn ownership. (Same structural invariant the windowed
         // branch above enforces; only the paging condition differed.)
-        const hasAnyUser=merged.some(m=>m&&String(m.role||'')==='user');
+        const hasAnyUser=merged.some(m=>m&&String(m.role||'')==='user'&&!isSteerRow(m));
         if(!hasAnyUser){
           const turnStart=ownerStart||_messageTimestampValue(candidate)
             ||Number(typeof S!=='undefined'&&S&&S.session&&S.session.pending_started_at)||0;
@@ -5368,6 +5402,21 @@ async function _loadOlderMessages() {
   // bails out so we never prepend stale older messages onto a freshly
   // rebuilt transcript (#1937).
   const startGeneration = _messagesGeneration;
+  const loadGeneration = typeof _loadSessionGeneration === 'number' ? _loadSessionGeneration : null;
+  const inputGeneration = typeof _messageScrollInputGeneration === 'number' ? _messageScrollInputGeneration : null;
+  const jumpGeneration = typeof _messageJumpScrollGeneration === 'number' ? _messageJumpScrollGeneration : null;
+  const initialMessages = S.messages;
+  // Ownership for the data continuation. Reader input does not invalidate the
+  // fetched page; it only invalidates the later scroll restoration below.
+  const sessionLoadOwnerIsCurrent = () => {
+    if (!S.session || S.session.session_id !== sid) return false;
+    if (_loadingSessionId !== null && _loadingSessionId !== sid) return false;
+    if (loadGeneration !== null &&
+        (typeof _loadSessionGeneration !== 'number' || _loadSessionGeneration !== loadGeneration)) return false;
+    return _messagesGeneration === startGeneration;
+  };
+  const transcriptOwnerIsCurrent = () =>
+    sessionLoadOwnerIsCurrent() && Array.isArray(S.messages) && S.messages === initialMessages;
   try {
     // Two strategies, chosen by whether the growing tail window still fits under
     // the server's msg_limit ceiling (_MSG_LIMIT_MAX, mirroring backend
@@ -5405,15 +5454,9 @@ async function _loadOlderMessages() {
     //    latter is null between session loads, leaving a window where a
     //    stale response could prepend onto the new session's S.messages.
     if (!data || !data.session) return;
-    if (!S.session || S.session.session_id !== sid) return;
-    if (_loadingSessionId !== null && _loadingSessionId !== sid) return;
-    // Generation guard: another code path (typically jumpToSessionStart →
-    // _ensureAllMessagesLoaded) may have replaced S.messages while we were
-    // awaiting. Prepending older messages onto that replacement would
-    // duplicate the head of the transcript. Detect via the generation
-    // counter and abort cleanly. _oldestIdx and _messagesTruncated were
-    // already reset by the wholesale-replace path, so no rollback needed.
-    if (_messagesGeneration !== startGeneration) return;
+    // The session, load generation, transcript generation, and array identity
+    // must still describe the request that was issued.
+    if (!transcriptOwnerIsCurrent()) return;
     let responseSession = data.session;
     let expandedMsgs = (responseSession.messages || []).filter(m => m && m.role);
     // Recovered prompts are display-only: they are not part of the canonical
@@ -5460,9 +5503,7 @@ async function _loadOlderMessages() {
           {timeoutMs:120000}
         );
         if (!fallback || !fallback.session) { _loadingOlder = false; return; }
-        if (!S.session || S.session.session_id !== sid) return;
-        if (_loadingSessionId !== null && _loadingSessionId !== sid) return;
-        if (_messagesGeneration !== startGeneration) return;
+        if (!transcriptOwnerIsCurrent()) return;
         responseSession = fallback.session;
       }
       olderMsgs = (responseSession.messages || []).filter(m => m && m.role);
@@ -5497,6 +5538,9 @@ async function _loadOlderMessages() {
         Number(S.session && S.session.session_id === sid && S.session.pending_started_at) || 0
       );
     }
+    // Revalidate immediately before the wholesale replacement as well as after
+    // each await; a same-session reload must not be overwritten by this page.
+    if (!transcriptOwnerIsCurrent()) return;
     S.messages = nextMessages;
     _syncToolCallsForLoadedMessages(nextMessages, responseSession.tool_calls);
     // #7882 (greptile round-4 P2): older rows prepended during an in-flight
@@ -5533,8 +5577,36 @@ async function _loadOlderMessages() {
     _messageRenderWindowSize=_currentMessageRenderWindowSize()+Math.max(addedRenderable, MESSAGE_RENDER_WINDOW_DEFAULT);
     _messagesTruncated = !!responseSession._messages_truncated;
     _oldestIdx = responseSession._messages_offset || 0;
+    // Establish the scroll owner after our own transcript replacement. Every
+    // post-render write below must revalidate this owner, including deferred
+    // cleanup; reader input and a newer jump own the viewport from this point.
+    const scrollOwner = {
+      sessionId: sid,
+      loadGeneration,
+      messagesGeneration: _messagesGeneration,
+      inputGeneration,
+      jumpGeneration,
+      container,
+      messages: S.messages,
+      messagesLength: S.messages.length,
+      lastMessage: S.messages[S.messages.length - 1] || null
+    };
+    const scrollOwnerIsCurrent = () => {
+      if (!sessionLoadOwnerIsCurrent()) return false;
+      if ($('messages') !== container) return false;
+      if (!Array.isArray(S.messages) || S.messages !== scrollOwner.messages ||
+          S.messages.length !== scrollOwner.messagesLength ||
+          S.messages[S.messages.length - 1] !== scrollOwner.lastMessage) return false;
+      if (inputGeneration !== null &&
+          (typeof _messageScrollInputGeneration !== 'number' ||
+           _messageScrollInputGeneration !== inputGeneration)) return false;
+      if (jumpGeneration !== null &&
+          (typeof _messageJumpScrollGeneration !== 'number' ||
+           _messageJumpScrollGeneration !== jumpGeneration)) return false;
+      return true;
+    };
     renderMessages({ preserveScroll: true });
-    if (container) {
+    if (container && scrollOwnerIsCurrent()) {
       // Prepending older messages must not teleport the reader. Anchor to the
       // first visible rendered row and restore that row's top offset after the
       // prepend so synthetic virtual spacer heights cannot skew the delta.
@@ -5552,10 +5624,17 @@ async function _loadOlderMessages() {
         _programmaticScroll = true;
         _programmaticScrollSetAt = performance.now();
         container.scrollTop = oldTop + addedHeight;
-        requestAnimationFrame(()=>{ _programmaticScroll = false; });
+        // Re-read the current geometry and clamp only if the browser/layout changed it.
+        const freshMaxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+        if (container.scrollTop > freshMaxTop) container.scrollTop = freshMaxTop;
+        requestAnimationFrame(()=>{
+          if (scrollOwnerIsCurrent()) _programmaticScroll = false;
+        });
       }
+      // This unpin is intentional only while this exact history-load continuation
+      // still owns the current transcript, container, and reader intent.
+      _scrollPinned = false;
     }
-    _scrollPinned = false;
   } catch(e) {
     console.warn('_loadOlderMessages failed:', e);
   } finally {
@@ -8428,12 +8507,13 @@ async function refreshActiveSessionIfExternallyUpdated(reason){
       // gap that #5061 (metadata-only) and #5122 (SSE 4-probe) DO NOT cover
       // (#5177). Pass keepStaleUntilLoaded so the destructive clear is
       // deferred to swap-in-place when the new transcript actually arrives.
-      // Restrict to the recovery reasons that produced the field repro; the
-      // post-stream idle reconcile and external/imported-session polls keep
+      // Restrict to recovery reasons that produced the field repro; include
+      // coalesced session-updated frames because they use this same follow-up.
+      // The post-stream idle reconcile and external/imported-session polls keep
       // the original behaviour (no DOM is on-screen long enough for the gap
       // to matter, and any change there would have to re-verify their own
       // tradeoffs).
-      const _recoveryReasons = {visible:true, focus:true};
+      const _recoveryReasons = {visible:true, focus:true, 'session-updated':true};
       const _keepStaleUntilLoaded = !!_recoveryReasons[String(reason||'')];
       // #5409: skip force-reload while a different session's loadSession()
       // is in flight — avoids overwriting _loadingSessionId and silently

@@ -14,7 +14,7 @@ way the browser interleaves a click during the await.
 """
 
 import json
-import shutil
+from tests._jsfn import node_config
 import subprocess
 from pathlib import Path
 
@@ -23,9 +23,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 MESSAGES_JS = (ROOT / "static" / "messages.js").read_text(encoding="utf-8")
-NODE = shutil.which("node")
+NODE, NODE_AVAILABLE = node_config()
 
-pytestmark = pytest.mark.skipif(NODE is None, reason="node not available")
+pytestmark = pytest.mark.skipif(not NODE_AVAILABLE, reason="node not available")
 
 
 def _cut(start_marker: str, end_marker: str) -> str:
@@ -63,7 +63,7 @@ const calls = [];
 let phase = 'before';
 const plain = value => JSON.parse(JSON.stringify(value, (k, v) => v === undefined ? null : v));
 const rec = (name, ...args) => calls.push({phase, name, args: plain(args)});
-const input = {value: SC.text};
+const input = {value: SC.text, style: {}};
 const A_SESSION = {session_id:'A', workspace:'/a', profile:'pa', model:'model-a', model_provider:'prov-a',
                    title:'Chat A'};
 if('ownerTitle' in SC){
@@ -183,6 +183,13 @@ function _clearComposerDraft(sid, text){ rec('_clearComposerDraft', sid, text); 
 function setComposerStatus(text){ rec('setComposerStatus', text); }
 function clearLiveToolCards(){ rec('clearLiveToolCards'); }
 function renderMessages(){ rec('renderMessages'); }
+// Instant-feedback helpers (a0540ea1b/be8e3223c): send() calls these unguarded
+// inside the pre-start optimistic block. The browser always has them; the realm
+// must too, or the block's try/catch swallows the ReferenceError and skips every
+// prestart step (renderMessages, startApprovalPolling, upsert initial, ...).
+function _appendProvisionalUserRow(msg){ rec('_appendProvisionalUserRow', msg && msg.content); }
+function _stripProvisionalUserRows(){ rec('_stripProvisionalUserRows'); }
+function _yieldToPaint(){ rec('_yieldToPaint'); maybeSwitch('paint'); return Promise.resolve(); }
 function setBusy(value){ rec('setBusy', value); S.busy = value; }
 function ensureLiveWorklogShell(){ rec('ensureLiveWorklogShell'); }
 function appendThinking(){ rec('appendThinking'); }
@@ -384,6 +391,20 @@ def test_switch_before_start_posts_the_owner_model_workspace_and_profile(switch_
     assert body["profile"] == "pa"
     assert body["attachments"] == [{"name": "f.txt", "path": "/ws/f.txt"}]
     assert body["message"].startswith("/use writer")
+
+
+def test_switch_during_paint_keeps_b_pane_and_owner_payload():
+    result = _run(files=True, directive=True, switchAt="paint")
+    _assert_b_untouched(result)
+    body = result["startBody"]
+    assert body["session_id"] == "A"
+    assert body["model"] == "model-a"
+    assert body["model_provider"] == "prov-a"
+    assert body["workspace"] == "/a"
+    assert body["profile"] == "pa"
+    a = result["inflight"]["A"]
+    assert [m["content"] for m in a["messages"]] == ["a-row", "hello"]
+    assert a["messages"][-1]["attachments"] == ["f.txt"]
 
 
 # ── /api/chat/start succeeded after the switch ──────────────────────────────

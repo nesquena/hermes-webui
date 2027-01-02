@@ -37,6 +37,11 @@ def _run_commands_js(script_body: str) -> dict:
             }};
           }}
         }};
+        // commands.js exports steer state onto `window` at top level and its
+        // delete-filter IIFE touches document.addEventListener when
+        // renderMessages isn't on window yet; a bare vm realm has neither.
+        ctx.window=ctx;
+        if(!ctx.document) ctx.document={{ addEventListener(){{}}, getElementById(){{ return null; }}, hidden: false }};
         vm.createContext(ctx);
         vm.runInContext({json.dumps(COMMANDS_JS)}, ctx);
         (async () => {{

@@ -278,8 +278,25 @@ class SessionRelay:
             scope = {"session_id": self.canonical_session_id} if method == "clarify.respond" else {}
             return await self.client.rpc(method, **scope, **fields, answer=params["answer"])
         if action == "steer" and receipt["status"] == "started":
+            requested_session = params.get("session_id")
+            requested_steer = params.get("steer_id")
+            if requested_session is not None:
+                requested = str(requested_session).strip()
+                # A verified continuation may present its display ID while the
+                # Gateway RPC must target the canonical owner. Accept only those
+                # two IDs bound to this relay; never accept an arbitrary alias.
+                allowed = {str(self.session_id).strip(), str(self.canonical_session_id).strip()}
+                if (isinstance(requested_session, bool) or not requested
+                        or requested not in allowed):
+                    raise SessionTransportError("Steer session does not match the Gateway owner.")
+            identity = {}
+            if requested_steer is not None:
+                if (requested_session is None or isinstance(requested_steer, bool)
+                        or not str(requested_steer).strip()):
+                    raise SessionTransportError("session_id and steer_id must be supplied together.")
+                identity["steer_id"] = str(requested_steer).strip()
             return await self.client.rpc("session.steer", session_id=self.canonical_session_id,
-                                         execution_generation=generation, text=params["text"])
+                                         execution_generation=generation, text=params["text"], **identity)
         raise SessionTransportError("This Gateway control is unavailable for the current turn.")
 
     def clarify(self, payload, *, request_id=None):

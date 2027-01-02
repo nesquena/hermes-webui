@@ -137,12 +137,12 @@ def test_recent_render_scroll_artifact_window_suppresses_upward_unpin():
 
 # ── #4970 low-delta wheel intent: behavioral node-harness ────────────────────
 import json  # noqa: E402
-import shutil  # noqa: E402
+from tests._jsfn import node_config  # noqa: E402
 import subprocess  # noqa: E402
 
 import pytest  # noqa: E402
 
-NODE = shutil.which("node")
+NODE, NODE_AVAILABLE = node_config()
 
 
 def _balanced_block(src: str, brace_start: int) -> str:
@@ -276,7 +276,7 @@ console.log(JSON.stringify(state));
     return json.loads(result.stdout.strip())
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 class TestPostRenderWheelIntentScope:
     # A small upward scrollTop delta (800 -> 760) is `movedUp`. We hold the
     # render artifact window OPEN for all cases so the only variable is whether
@@ -456,7 +456,7 @@ def test_keyboard_scroll_intent_tracked_and_gated():
     assert "button,a[href],select,summary" in UI_JS
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_space_on_transcript_button_does_not_stamp_key_scroll_intent():
     # Maintainer MUST-FIX: Space on a focused transcript control activates the
     # control; it is NOT a scroll. Because the handler is capture-phase, it must
@@ -518,7 +518,7 @@ console.log(JSON.stringify({afterSpace, afterPageUp}));
     assert state["afterPageUp"] == 1234
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_keyboard_scroll_body_focus_hover_transcript_captures_tail():
     # #7494 re-gate must-fix: with focus on <body> but the pointer hovering the
     # transcript (el.matches(':hover')), the branch admits the keydown, but the
@@ -596,7 +596,7 @@ console.log(JSON.stringify({afterBodyHover, afterInside, afterBodyNoHover}));
     )
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_keyboard_scroll_from_nested_pane_boundary_gets_direction():
     # #7494 re-gate (Codex): the keydown gate called the targeting helper with
     # NO direction, so the nested-pane boundary check stayed strictly consumed
@@ -691,6 +691,75 @@ console.log(JSON.stringify({afterPageDown, afterPageUp, afterHome, afterArrowDow
     assert state["afterHome"] == 1, (
         "Home at the bottom boundary must also be consumed (dir -1)."
     )
+
+
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
+def test_nested_tool_key_up_does_not_unpin_transcript():
+    start = UI_JS.index("const _MESSAGE_SCROLL_KEYS=new Set")
+    end = UI_JS.index("  let _scrollRaf=0;", start)
+    region = UI_JS[start:end]
+    script = (
+        "const region = " + json.dumps(region) + ";\n"
+        + r"""
+const state = { gate:false, captured:0, cancelled:0 };
+const performance = { now: () => 1234 };
+const el = {
+  scrollHeight:1000, clientHeight:300, scrollTop:100, inMessages:true,
+  contains(node){ return !!(node && node.inMessages); },
+  matches(sel){ return false; },
+};
+const document = {
+  activeElement: null,
+  _handler: null,
+  addEventListener(type, fn){ if(type === 'keydown') this._handler = fn; },
+};
+const getComputedStyle = () => ({ overflowY:'visible' });
+function _isTranscriptScrollTarget(node, pane, dir){ return state.gate; }
+const _captureMessageScrollInputTail = () => { state.captured += 1; };
+const _cancelBottomSettle = () => { state.cancelled += 1; };
+const nestedPane = {
+  tagName:'DIV', inMessages:true, isContentEditable:false,
+  parentElement:el, closest(){ return null; },
+};
+const env = Function(
+  'el','document','performance','_isTranscriptScrollTarget',
+  '_captureMessageScrollInputTail','_cancelBottomSettle','state',
+  `let _lastMessageKeyScrollIntentMs=-Infinity;
+   let _lastMessageScrollIntentMs=-Infinity;
+   let _scrollPinned=true;
+   let _messageUserUnpinned=false;
+   let _messageExplicitDetach=false;
+   let _nearBottomCount=2;
+   ${region}
+   return { handler:document._handler, get:()=>({
+     pinned:_scrollPinned, unpinned:_messageUserUnpinned,
+     explicit:_messageExplicitDetach, key:_lastMessageKeyScrollIntentMs,
+     scroll:_lastMessageScrollIntentMs, near:_nearBottomCount,
+     captured:state.captured, cancelled:state.cancelled
+   })};`
+)(el, document, performance, _isTranscriptScrollTarget,
+  _captureMessageScrollInputTail, _cancelBottomSettle, state);
+document.activeElement = nestedPane;
+env.handler({ key:'PageUp', target:nestedPane });
+const nested = env.get();
+state.gate = true;
+document.activeElement = el;
+env.handler({ key:'PageUp', target:el });
+const transcript = env.get();
+console.log(JSON.stringify({ nested, transcript }));
+"""
+    )
+    result = subprocess.run([NODE, "-e", script], check=True, capture_output=True, text=True, timeout=30)
+    state = json.loads(result.stdout.strip())
+    assert state["nested"] == {
+        "pinned": True, "unpinned": False, "explicit": False,
+        "key": None, "scroll": None, "near": 2, "captured": 0, "cancelled": 0,
+    }, state["nested"]
+    assert state["transcript"]["pinned"] is False
+    assert state["transcript"]["unpinned"] is True
+    assert state["transcript"]["explicit"] is True
+    assert state["transcript"]["key"] == 1234
+    assert state["transcript"]["captured"] == 1
 
 
 def test_streaming_tick_calls_fix_before_dom_writes():
@@ -944,7 +1013,7 @@ def _run_anchor_harness() -> dict:
     return json.loads(result.stdout.strip())
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_behavioral_rearm_extends_suppression_window():
     """Consecutive _fixMobileScrollJank() calls must EXTEND the window.
 
@@ -970,7 +1039,7 @@ def test_behavioral_rearm_extends_suppression_window():
     )
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_behavioral_hard_cap_releases_when_transitionend_missed():
     """A missed transitionend must NOT pin overflow-anchor:none forever.
 

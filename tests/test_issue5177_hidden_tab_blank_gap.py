@@ -189,9 +189,9 @@ def test_refresh_visibility_path_requests_keep_stale_until_loaded():
     # post-stream idle reconcile and the poll path stay on the original
     # destructive reload behaviour (per the design note in the patch comment).
     block = _refresh_block(_compact(SESSIONS_JS))
-    # The recovery-reason map MUST include 'visible' and 'focus' and EXCLUDE
-    # 'poll' / 'idle-reconcile'. Strip JS-side whitespace via _compact above.
-    assert "const_recoveryReasons={visible:true,focus:true};" in block, (
+    # The recovery-reason map MUST include 'visible', 'focus', and the coalesced
+    # 'session-updated' path, and EXCLUDE 'poll' / 'idle-reconcile'.
+    assert "const_recoveryReasons={visible:true,focus:true,'session-updated':true};" in block, (
         "expected the visibility/focus recovery-reason map"
     )
     assert "const_keepStaleUntilLoaded=!!_recoveryReasons[String(reason||'')];" in block
@@ -209,8 +209,8 @@ def test_poll_and_idle_reconcile_do_not_enable_keep_stale():
     # 'idle-reconcile'. We assert on the LITERAL set definition so any
     # accidental widening is caught by the source lock.
     block = _refresh_block(_compact(SESSIONS_JS))
-    # Just the two keys, exact set.
-    assert "const_recoveryReasons={visible:true,focus:true};" in block
+    # Exact recovery set: session-updated is intentional; poll/idle-reconcile stay excluded.
+    assert "const_recoveryReasons={visible:true,focus:true,'session-updated':true};" in block
     # Sanity: those exact reason strings must still be the ones the
     # visibility/focus listeners use elsewhere in this file. (Failure here
     # means a renaming broke our routing.)

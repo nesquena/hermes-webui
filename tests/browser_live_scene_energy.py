@@ -70,7 +70,9 @@ def main():
                               range.selectNodeContents(before[0]);
                               const selection=window.getSelection();
                               selection.removeAllRanges();selection.addRange(range);
-                              const selectedText=selection.toString();
+                              // WebKit can return an empty Selection.toString() for an
+                              // element range; use Range.toString() and require a live range.
+                              const selectedText=range.toString();
                               const mutations=[];const observer=new MutationObserver(records=>{for(const r of records){for(const n of r.removedNodes){if(n===before[0]||(n.contains&&n.contains(before[0])))mutations.push({target:r.target.className,node:n.className});}}});observer.observe(document.body,{childList:true,subtree:true});
                               let builds=0;
                               const build=window.buildToolCard;
@@ -85,7 +87,7 @@ def main():
                               const retained=before.every((node,i)=>select()[i]===node&&node.isConnected);
                               observer.disconnect();
                               if(mutations.length)throw new Error('unchanged tool detached '+JSON.stringify(mutations));
-                              if(!selectedText||selection.toString()!==selectedText)throw new Error('selection lost');
+                              if(!selectedText||selection.rangeCount!==1||range.toString()!==selectedText)throw new Error('selection lost');
                               if(detail&&(!detail.isConnected||detail.style.display!=='block'))throw new Error('detail lost');
                               selection.removeAllRanges();
                               const snapshots=[];
@@ -129,13 +131,14 @@ def main():
                                   const text=detail.querySelector('pre')||detail;
                                   const range=document.createRange();range.selectNodeContents(text);
                                   const selection=getSelection();selection.removeAllRanges();selection.addRange(range);
-                                  const selected=selection.toString();
+                                  // Match the main selection check's WebKit-safe range semantics.
+                                  const selected=range.toString();
                                   if(!selected)throw new Error('empty preference selection');
                                   const source=fixtureSources.findLast(s=>s.url.includes('api/chat/stream?')&&s.readyState===1);
                                   const check=enabled=>{
                                     if(!before.every((row,i)=>row===rows()[i]&&row.isConnected))throw new Error('preference detached rows');
                                     if(!before.every(row=>!!row.querySelector('.transparent-event-time')===enabled))throw new Error('stale timestamp preference');
-                                    if(selection.toString()!==selected||detail.style.display!=='block')throw new Error('preference lost detail/selection '+JSON.stringify({selected,current:selection.toString(),display:detail.style.display,connected:detail.isConnected,enabled}));
+                                    if(selection.rangeCount!==1||range.toString()!==selected||detail.style.display!=='block')throw new Error('preference lost detail/selection '+JSON.stringify({selected,current:selection.toString(),display:detail.style.display,connected:detail.isConnected,enabled}));
                                   };
                                   for(const enabled of [false,true]){
                                     _pickTransparentEventTimestamps(enabled);

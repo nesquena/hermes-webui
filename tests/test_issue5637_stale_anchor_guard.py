@@ -21,7 +21,7 @@ regression suites.
 """
 import json
 import pathlib
-import shutil
+from tests._jsfn import node_config
 import subprocess
 import tempfile
 
@@ -29,9 +29,9 @@ import pytest
 
 ROOT = pathlib.Path(__file__).parent.parent
 UI_JS_PATH = ROOT / "static" / "ui.js"
-NODE = shutil.which("node")
+NODE, NODE_AVAILABLE = node_config()
 
-pytestmark = pytest.mark.skipif(NODE is None, reason="node not on PATH")
+pytestmark = pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 
 
 def _run_node(source: str) -> str:
@@ -209,7 +209,12 @@ recordWrites=false;
 _recordNonMessageScrollIntent({{target:el,deltaY:{target_delta}}});
 el.scrollTop={final_top};
 recordWrites=true;
-callbacks.shift()();
+// The queued live-render restore is a NESTED rAF: the outer callback only
+// schedules the inner one, and the inner one is where _abandonMessageScrollSnapshot
+// reconciles ownership and re-pins a reader who reached the true bottom. Drain the
+// whole queue so the production callback chain actually completes, as it does in
+// the browser.
+while(callbacks.length) callbacks.shift()();
 console.log(JSON.stringify({{rendered,guardQueued,initialWrites,writes, finalScrollTop:el.scrollTop,
   messageUserUnpinned:_messageUserUnpinned, scrollPinned:_scrollPinned,
   generation:_messageScrollInputGeneration}}));
@@ -754,6 +759,17 @@ def test_predicate_stays_true_on_touch_when_inline_anchor_clobbered_to_none():
     )))
     assert m["touchLike"] is True
 
+
+
+def test_predicate_false_on_android_css_none_even_with_inline_clobber():
+    """A resting CSS overflow-anchor:none must disable the touch hold even when
+    a realign also writes inline none. Clearing the inline probe must reveal the
+    stylesheet value rather than assuming native anchoring from the coarse pointer."""
+    m = json.loads(_run_node(_predicate_harness(
+        pointer_coarse=True, computed_overflow_anchor="none",
+        inline_overflow_anchor="none",
+    )))
+    assert m["touchLike"] is False
 
 
 def test_predicate_false_on_desktop_fine_pointer():

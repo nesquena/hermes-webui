@@ -220,6 +220,14 @@ jobs:
       - uses: actions/checkout@v4
         if: needs.changes.outputs.docs_only != 'true'
 
+      # Node-backed Python harnesses use tests._jsfn.node_config(). Without this
+      # step they skip silently and a green required matrix can hide regressions.
+      - name: Set up Node for JS regression harnesses
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
       - name: Set up Python ${{ matrix.python-version }}
         if: needs.changes.outputs.docs_only != 'true'
         uses: actions/setup-python@v5
@@ -251,6 +259,12 @@ jobs:
           # wheel not yet available, etc.), tests/test_mcp_server.py uses
           # importorskip and the matrix stays green.
           pip install "mcp<2" || echo "mcp install failed — test_mcp_server.py will importorskip"
+
+      - name: Verify Node-backed regression environment
+        if: needs.changes.outputs.docs_only != 'true'
+        run: |
+          node --version
+          python -c "from tests._jsfn import node_config; node, available = node_config(); assert available, 'Node is required for JS regression tests'; print('Node regression harness:', node)"
 
       - name: Get Playwright version
         if: needs.changes.outputs.docs_only != 'true'

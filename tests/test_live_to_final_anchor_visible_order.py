@@ -1,7 +1,7 @@
 """Visible-order contract for the first anchor-backed Compact Worklog handoff."""
 
 import json
-import shutil
+from tests._jsfn import node_config
 import subprocess
 from pathlib import Path
 
@@ -15,35 +15,10 @@ SESSIONS_JS = (ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
 ROUTES_PY = (ROOT / "api" / "routes.py").read_text(encoding="utf-8")
 STYLE_CSS = (ROOT / "static" / "style.css").read_text(encoding="utf-8")
 I18N_JS = (ROOT / "static" / "i18n.js").read_text(encoding="utf-8")
-NODE = shutil.which("node")
+NODE, NODE_AVAILABLE = node_config()
 
 
-def _function_body(src, name):
-    start = src.find(f"function {name}")
-    assert start != -1, f"{name} not found"
-    params = src.find("(", start)
-    assert params != -1, f"{name} params not found"
-    depth = 0
-    close = -1
-    for idx in range(params, len(src)):
-        if src[idx] == "(":
-            depth += 1
-        elif src[idx] == ")":
-            depth -= 1
-            if depth == 0:
-                close = idx
-                break
-    assert close != -1, f"{name} params did not close"
-    brace = src.find("{", close)
-    depth = 0
-    for idx in range(brace, len(src)):
-        if src[idx] == "{":
-            depth += 1
-        elif src[idx] == "}":
-            depth -= 1
-            if depth == 0:
-                return src[brace + 1:idx]
-    raise AssertionError(f"{name} body did not close")
+from tests._jsfn import function_body as _function_body
 
 
 def _event_listener_body(src, event_name):
@@ -66,6 +41,8 @@ def _event_listener_body(src, event_name):
 
 
 def _run_node_script(script):
+    if not NODE_AVAILABLE:
+        pytest.skip("node not available")
     assert NODE, "node is required for DOM-executed anchor render tests"
     result = subprocess.run([NODE, "-e", script], text=True, capture_output=True, check=False)
     assert result.returncode == 0, result.stderr
@@ -203,7 +180,7 @@ process.stdout.write(JSON.stringify({{
     return _run_node_script(script)
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_dom_render_live_compression_row_transitions_to_settled_scene():
     script = f"""
 const fs = require('fs');
@@ -437,8 +414,8 @@ def test_live_processed_anchor_renders_before_first_activity_row():
 def test_live_processed_anchor_starts_before_chat_start_returns_stream_id():
     send = _function_body(MESSAGES_JS, "send")
 
-    optimistic_idx = send.index("S.messages.push(userMsg);renderMessages();setBusy(true);")
-    started_idx = send.index("if(S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;", optimistic_idx)
+    optimistic_idx = send.index("S.messages.push(userMsg);")
+    started_idx = send.index("if(_stillOnScreen&&S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;", optimistic_idx)
     ensure_idx = send.index("if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();", optimistic_idx)
     fallback_idx = send.index("else appendThinking('',{pending:true});", ensure_idx)
     chat_start_idx = send.index("const startData=await api('/api/chat/start'")
@@ -573,7 +550,7 @@ def test_scene_renderer_coalesces_row_updates_and_renders_in_scene_order():
     assert "el.hidden=true" in live
 
 
-@pytest.mark.skipif(NODE is None, reason="node is required for anchor row normalization tests")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node is required for anchor row normalization tests")
 def test_live_anchor_scene_dedupes_exact_duplicate_process_prose_only_live():
     script = f"""
 const fs = require('fs');
@@ -672,7 +649,9 @@ def test_scene_renderer_allows_prose_tool_prose_tool_interleaving():
     render = _function_body(UI_JS, "_renderAnchorSceneRowsIntoWorklog")
 
     assert "currentTools=null;" in render
-    assert render.index("if(row.role==='tool')") < render.index("}else{")
+    tool_idx = render.index("if(row.role==='tool')")
+    non_tool_idx = render.index("}else{\n      flushTools();", tool_idx)
+    assert tool_idx < non_tool_idx
     assert render.index("currentTools=null;") < render.index("children.push(node);")
 
 
@@ -815,7 +794,7 @@ def test_stream_end_restore_attaches_projected_anchor_scene_before_render():
     carry_idx = restore.index("const _stagedMessages=_carryForwardEphemeralTurnFields(_currentMessages, _nextMsgs3018);")
     filter_idx = restore.index("S.messages=_filterRecoveryControlMessages(_resolvedMessages || []);")
     attach_idx = restore.index("_attachProjectedAnchorSceneToLastAssistant(S.messages);")
-    render_idx = restore.index("syncTopbar();renderMessages({preserveScroll:true})")
+    render_idx = restore.index("renderMessages({preserveScroll:true});")
     offset_idx = restore.index("_oldestIdx=session._messages_offset||0")
     assert offset_idx < carry_idx < filter_idx < attach_idx < render_idx
     assert "_stagedMatchesCurrentSuffix" in restore
@@ -860,6 +839,7 @@ def test_application_error_settlement_attaches_projected_anchor_scene_before_ren
     assert synthetic_push_idx < synthetic_attach_idx < render_idx
 
 
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not available")
 def test_deferred_application_error_retry_is_owner_fenced_and_idempotent():
     attach = _function_body(MESSAGES_JS, "_attachProjectedAnchorSceneToLastAssistant")
     message_ref = _function_body(MESSAGES_JS, "_anchorSceneMessageRef")
@@ -879,10 +859,10 @@ function _completeSettledAnchorSceneForTurn(messages,index,projected){{ return p
 function _anchorSceneHasOwnedOutcomes(){{ return false; }}
 function _anchorSceneHasWorklogWorthyRows(){{ return true; }}
 function _persistSettledAnchorScene(message,nextScene,index){{ persisted.push({{message,index,nextScene}}); }}
-function _attachProjectedAnchorSceneToLastAssistant(messages,targetMessage=null,targetIndex=null){{{attach}}}
-function _anchorSceneMessageRef(message){{{message_ref}}}
-function _settledAnchorRetryOwnerKey(messages,targetIndex,retryStreamId){{{owner_key}}}
-function _retrySettledAnchorScene(targetMessage,targetIndex,retryStreamId,retryRegistry,retryOwnerKey){{{retry}}}
+{attach}
+{message_ref}
+{owner_key}
+{retry}
 function scheduleRetry(targetMessage,targetIndex,retryStreamId,retryRegistry,retryOwnerKey){{
   deferredRetry=()=>_retrySettledAnchorScene(targetMessage,targetIndex,retryStreamId,retryRegistry,retryOwnerKey);
 }}
@@ -1218,7 +1198,7 @@ def test_live_anchor_scene_snapshot_renders_transparent_rows_before_compact_gate
     assert "if(settled) node.setAttribute('data-anchor-settled-scene-row','1')" in row
 
 
-@pytest.mark.skipif(NODE is None, reason="node is required for DOM-executed anchor render tests")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node is required for DOM-executed anchor render tests")
 def test_live_anchor_scene_transparent_snapshot_render_is_idempotent_and_hides_legacy_rows():
     script = f"""
 const assert = require('assert');
@@ -1680,7 +1660,7 @@ def test_live_processed_anchor_is_clickable_while_streaming():
     assert ".tool-worklog-group[data-live-tool-call-group=\"1\"][data-live-activity-current=\"1\"] .tool-call-group-chevron" not in STYLE_CSS
 
 
-@pytest.mark.skipif(NODE is None, reason="node is required for live disclosure behavior tests")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node is required for live disclosure behavior tests")
 def test_live_processed_anchor_toggle_collapses_current_worklog_group():
     script = f"""
 const assert = require('assert');
@@ -1721,9 +1701,7 @@ const summary = {{
   closest(selector) {{ return group; }},
   setAttribute(name, value) {{ this.attrs[name] = String(value); }}
 }};
-function _toggleActivityGroup(summary) {{
 {_function_body(UI_JS, "_toggleActivityGroup")}
-}}
 _toggleActivityGroup(summary);
 assert.strictEqual(collapsed, true);
 assert.strictEqual(open, false);
@@ -1770,7 +1748,7 @@ def test_done_follow_scroll_uses_pre_settle_follow_state():
 
     capture_idx = done.index("const shouldFollowOnDone=")
     render_idx = done.index("syncTopbar();renderMessages({preserveScroll:true});")
-    follow_idx = done.index("if(shouldFollowOnDone&&typeof scrollToBottom==='function') scrollToBottom();")
+    follow_idx = done.index("if((_doneLiveScrollSnapshot&&_doneLiveScrollSnapshot.pinned)||shouldFollowOnDone)")
     assert capture_idx < render_idx < follow_idx
     after_render = done[render_idx:follow_idx]
     assert "_isMessagePaneNearBottom(250)" not in after_render
@@ -1815,3 +1793,27 @@ def test_runtime_journal_anchor_scene_seeds_live_registry_before_new_events():
     assert "applyAssistantTurnAnchorSourceEvent" in hydrate
     assert "_sourceEventTypeForSnapshotAnchorRow" in hydrate
     assert "_hydrateAnchorRegistryFromActivityScene(INFLIGHT[activeSid]&&INFLIGHT[activeSid].anchorActivityScene);" in MESSAGES_JS
+
+
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
+def test_live_anchor_height_guard_releases_in_first_frame():
+    fn = _function_body(UI_JS, "_restoreLiveAnchorScrollSnapshotAfterRebuild")
+    script = f"""
+    let callbacks = [];
+    let released = 0;
+    let restored = 0;
+    function requestAnimationFrame(cb) {{ callbacks.push(cb); }}
+    const snapshot = {{ pinned:true }};
+    const guard = {{ release:() => {{ released++; }} }};
+    function _restoreMessageScrollSnapshotSameFrame() {{ restored++; }}
+    let _messageUserUnpinned = false;
+    {fn}
+    _restoreLiveAnchorScrollSnapshotAfterRebuild(snapshot, guard);
+    const first = callbacks.shift();
+    first();
+    const afterFirst = {{ callbacks:callbacks.length, released, restored }};
+    while(callbacks.length) {{ callbacks.shift()(); }}
+    console.log(JSON.stringify({{ afterFirst, released, restored }}));
+    """
+    result = _run_node_script(script)
+    assert result["afterFirst"] == {"callbacks": 0, "released": 1, "restored": 1}, result

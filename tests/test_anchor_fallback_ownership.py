@@ -581,6 +581,7 @@ def _render_messages_harness() -> str:
         let _loadingSessionId = null;
         let _messageRenderWindowSid = null;
         let _messageUserUnpinned = false;
+        let _scrollPinned = true;
         let _programmaticScroll = false;
         let _programmaticScrollSetAt = 0;
         let _messageRenderScrollRestoreDepth = 0;

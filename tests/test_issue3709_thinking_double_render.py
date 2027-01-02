@@ -21,9 +21,14 @@ UI_JS = (Path(__file__).resolve().parent.parent / "static" / "ui.js").read_text(
 
 
 def _render_messages_body() -> str:
-    start = UI_JS.find("function renderMessages(")
-    assert start != -1, "renderMessages() not found"
-    return UI_JS[start:start + 80000]
+    """Full renderMessages body via the shared state-aware extractor.
+
+    The old fixed 80000-char window truncated before the settled-Thinking
+    Worklog path: renderMessages has grown well past 80k chars since #3709
+    was written, so the _appendWorklogStep call and the thinkingKey needle
+    fell outside the slice."""
+    from tests._jsfn import function_body
+    return function_body(UI_JS, "renderMessages")
 
 
 def _function_body(name: str) -> str:

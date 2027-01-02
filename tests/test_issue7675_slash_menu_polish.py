@@ -343,6 +343,12 @@ def _drive_get_matching_commands(*, pet_meta):
           _agentCommandCacheReady: true,
           _getReservedSlashCommandSlugs: () => new Set(),
         }};
+        // commands.js exports steer state onto `window` at top level (the browser
+        // always has one; a bare vm realm does not). Give the sandbox a window so
+        // the whole file evaluates like it does in the page. The steer delete-filter
+        // IIFE also touches document when renderMessages isn't on window yet.
+        ctx.window=ctx;
+        if(!ctx.document) ctx.document={{ addEventListener(){{}}, getElementById(){{ return null; }}, hidden: false }};
         vm.createContext(ctx);
         vm.runInContext({json.dumps(src)}, ctx);
         const all = ctx.getMatchingCommands('');
@@ -430,6 +436,12 @@ def test_get_matching_commands_builtin_uses_angle_brackets():
           _agentCommandCacheReady: true,
           _getReservedSlashCommandSlugs: () => new Set(),
         }};
+        // commands.js exports steer state onto `window` at top level (the browser
+        // always has one; a bare vm realm does not). Give the sandbox a window so
+        // the whole file evaluates like it does in the page. The steer delete-filter
+        // IIFE also touches document when renderMessages isn't on window yet.
+        ctx.window=ctx;
+        if(!ctx.document) ctx.document={{ addEventListener(){{}}, getElementById(){{ return null; }}, hidden: false }};
         vm.createContext(ctx);
         vm.runInContext({json.dumps(src)}, ctx);
         const rows = ctx.getMatchingCommands('');

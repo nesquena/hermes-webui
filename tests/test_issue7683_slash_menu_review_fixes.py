@@ -199,6 +199,10 @@ def _run_send(command: str, script_body: str = "await send();", *, commands_api_
         vm.createContext(ctx);
         vm.runInContext({json.dumps(COMMANDS_JS)}, ctx);
         vm.runInContext({json.dumps(MESSAGES_JS)}, ctx);
+        // The instant-feedback reorder awaits _yieldToPaint(), which needs a
+        // firing rAF/setTimeout; this realm stubs both. Resolve it like the
+        // browser's paint yield does (test_issue9237 harness pattern).
+        vm.runInContext("_yieldToPaint = function(){{ return Promise.resolve(); }};", ctx);
         {helper_drop_line}
         (async () => {{
           const result = await vm.runInContext(`(async () => {{
@@ -917,6 +921,10 @@ def _run_render_md(raw: str) -> str:
             addEventListener(){}, removeEventListener(){},
           },
           window: { addEventListener(){}, requestAnimationFrame(cb){ return 1; } },
+          // ui.js's scroll-direction watchdog reschedules itself through the
+          // GLOBAL requestAnimationFrame; a bare vm realm lacks it. Never-fire
+          // stub: the watchdog only needs to exist, not run, for renderMd.
+          requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
           localStorage: { getItem(){ return null; }, setItem(){}, removeItem(){} },
         };
         ctx.globalThis = ctx;

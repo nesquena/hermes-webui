@@ -131,20 +131,23 @@ def test_ui_readers_use_explicit_window_owner():
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node required for behavioral test")
 def test_auto_scroll_follow_undefined_true_false_behavior():
-    """Behavioral: extract the real follow expressions from ui.js and evaluate
-    them in Node across undefined / true / false:
+    """Behavioral: extract the real follow expressions and settle guard from
+    ui.js and evaluate them in Node across undefined / true / false:
 
     - undefined must NOT throw (property read, not a bare undeclared binding)
       and must not block an explicit bottom settlement;
     - false must suppress automatic following (DOM-replace gate, settle guard,
       scrollIfPinned) WITHOUT suppressing explicit bottom settlement;
-    - true keeps following enabled."""
+    - true keeps following enabled; recent reader intent still suppresses writes."""
     src = _read("static/ui.js")
     # Extract the exact live expressions (not hand-copied replicas).
     dom_replace_expr = "window._autoScrollFollow && !_messageUserUnpinned && (_scrollPinned || _isMessagePaneNearBottom(120))"
     assert dom_replace_expr in src, "DOM-replace follow gate expression changed"
-    settle_expr = "(!window._autoScrollFollow&&!explicit)||!_scrollPinned||_messageUserUnpinned||_recentNonMessageScrollIntent()"
-    assert settle_expr in src, "settle guard expression changed"
+    settle_start = src.index("function _settleMessageScrollToBottom")
+    can_write_start = src.index("  const canWrite=()=>{", settle_start)
+    can_write_end = src.index("\n  };", can_write_start) + len("\n  };")
+    can_write_src = src[can_write_start:can_write_end]
+    assert "const canWrite=()=>{" in can_write_src, "settle guard extraction changed"
     pinned_guard_expr = "!window._autoScrollFollow"
     assert f"if({pinned_guard_expr}) return;" in src, "scrollIfPinned guard changed"
 
@@ -171,20 +174,42 @@ def test_auto_scroll_follow_undefined_true_false_behavior():
         val = json.loads(res.stdout.strip())
         return None if val == "__UNDEF__" else val
 
+    def run_can_write(follow, explicit=False, non_message_intent=False):
+        follow_js = "undefined" if follow is None else ("true" if follow else "false")
+        harness = textwrap.dedent(f"""
+            const window = {{ _autoScrollFollow: {follow_js} }};
+            const el = {{}};
+            const document = {{ getElementById: () => el }};
+            let _scrollPinned = true;
+            let _messageUserUnpinned = false;
+            let explicit = {str(explicit).lower()};
+            function _recentNonMessageScrollIntent() {{ return {str(non_message_intent).lower()}; }}
+            function _recentMessageScrollIntent() {{ return false; }}
+            function _recentMessageTouchScrollIntent() {{ return false; }}
+            function _recentMessageWheelIntent() {{ return false; }}
+            function _recentMessageKeyScrollIntent() {{ return false; }}
+            {can_write_src}
+            console.log(JSON.stringify(canWrite()));
+        """)
+        res = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)
+        assert res.returncode == 0, res.stderr
+        return json.loads(res.stdout.strip())
+
     # undefined: property read → falsy, never throws, explicit settle still allowed.
     assert not run(dom_replace_expr, None)          # undefined && … → undefined (falsy)
-    assert run(settle_expr, None) is True          # suppress implicit settle
-    assert run(settle_expr, None, explicit=True) is False  # explicit settle proceeds
+    assert run_can_write(None) is False             # suppress implicit settle
+    assert run_can_write(None, explicit=True) is True  # explicit settle proceeds
     assert run(pinned_guard_expr, None) is True    # scrollIfPinned returns early
-    # true: follow enabled everywhere.
+    # true: follow enabled everywhere, unless the reader has recent intent.
     assert run(dom_replace_expr, True) is True
-    assert run(settle_expr, True) is False         # implicit settle proceeds
+    assert run_can_write(True) is True
+    assert run_can_write(True, non_message_intent=True) is False
     assert run(pinned_guard_expr, True) is False   # scrollIfPinned does NOT early-return
     # false: automatic follow suppressed…
     assert run(dom_replace_expr, False) is False
-    assert run(settle_expr, False) is True
+    assert run_can_write(False) is False
     assert run(pinned_guard_expr, False) is True
     # …but an EXPLICIT bottom settlement still runs (false must not block ↓/open).
-    assert run(settle_expr, False, explicit=True) is False
+    assert run_can_write(False, explicit=True) is True
     # Unpinned reader is never re-followed, regardless of the setting.
     assert run(dom_replace_expr, True, unpinned=True) is False

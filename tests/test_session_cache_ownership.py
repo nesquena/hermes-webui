@@ -89,7 +89,7 @@ def test_cached_agent_session_identity_matches_requested_sid():
 
 def test_handle_chat_steer_leaves_mismatched_cached_agent_untouched(monkeypatch):
     import api.streaming as streaming
-    from api.streaming import _handle_chat_steer
+    from tests.test_real_steer import _post_chat_steer
 
     class Handler:
         headers = {}
@@ -119,7 +119,7 @@ def test_handle_chat_steer_leaves_mismatched_cached_agent_untouched(monkeypatch)
     monkeypatch.setattr(config, "SESSION_AGENT_CACHE", {"requested": (wrong_agent, "sig")})
     handler = Handler()
 
-    _handle_chat_steer(handler, {"session_id": "requested", "text": "please steer"})
+    _post_chat_steer(handler, {"session_id": "requested", "text": "please steer"})
 
     payload = json.loads(handler.wfile.getvalue().decode("utf-8"))
     assert handler.status == 200

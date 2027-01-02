@@ -40,7 +40,7 @@ def test_supported_list_root_is_decoded():
 def test_projector_decodes_content():
     row = {"role": "user", "content": _sentinel(json.dumps(TEXT_AND_IMAGE)),
            "timestamp": 1.0, "id": 1}
-    msg = _project_state_db_message(row, available=set(), id_col=False, optional=())
+    msg = _project_state_db_message(row, available=set(), id_col=False, optional=(), session_id=None)
     assert msg["content"] == TEXT_AND_IMAGE
 
 
@@ -163,7 +163,7 @@ def test_mirror_bridge_still_accepts_a_scalar_mirror():
 def test_prefix_and_tail_keys_agree_for_a_sentinel_row():
     raw = _sentinel(json.dumps(TEXT_AND_IMAGE))
     row = {"role": "user", "content": raw, "timestamp": 5.0, "id": 7}
-    tail_msg = _project_state_db_message(row, available=set(), id_col=False, optional=())
+    tail_msg = _project_state_db_message(row, available=set(), id_col=False, optional=(), session_id=None)
     prefix_msg = {
         "role": row["role"],
         "content": _decode_state_db_content(row["content"]),

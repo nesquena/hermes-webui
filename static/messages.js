@@ -12,6 +12,17 @@ const _AGENT_COMMANDS_RUN_ON_WEBUI = new Set([
   'reload-mcp','reload-skills','codex-runtime','credits',
   'reload_mcp','reload_skills','codex_runtime','credits'
 ]);
+// Single switch for the steer-test heartbeat/processing lines: OFF in
+// normal processing; ON only with ?steer_test=1 (Joe, 2026-12-23).
+// The flag must NOT share the function's name: in a classic script the
+// window property and the global binding are the same, so assigning a
+// boolean here overwrites the function and every heartbeat exits at the
+// typeof check (greptile: "Steer test mode stays off").
+window._steerTestModeFlag = (() => {
+  try { return new URLSearchParams(location.search).has('steer_test'); }
+  catch (_) { return false; }
+})();
+function _steerTestMode() { return !!window._steerTestModeFlag; }
 function _fallbackNonDispatchableAgentCommandCheck(_agentCmd){
   // Degraded-mode fallback used only when the real dispatchability helper
   // (_isWebuiDispatchableAgentCommand from commands.js) is absent. Mirrors the
@@ -1277,6 +1288,10 @@ if(typeof document!=='undefined'){
 // setBusy(true) is only called after the first await inside send().
 let _sendInProgress = false;
 let _sendInProgressSid = null;  // session_id of the in-flight send
+// Draft text owned by the send currently in flight. The composer keeps this text
+// visible until it is drawn in the stream, so a re-entrant Enter during
+// the pre-POST awaits would otherwise read the SAME text and queue it twice.
+let _inflightSubmittedText = null;
 // #9498: admission is per chat. The pair above is the lock of the chat sending
 // now. A send from another chat moves a lock already bound to chat A (A's
 // /api/chat/start still pending) into this set and takes the pair itself, so
@@ -1629,6 +1644,80 @@ function _chatStartRequestHeaders(key){
   return {'Content-Type':'application/json','Idempotency-Key':key};
 }
 
+// Remove provisional user rows left behind by _appendProvisionalUserRow.
+// renderMessages() wipes #messages, but the node-recycling path can keep the
+// provisional node alive alongside the canonical row, which would show the
+// user's prompt twice. Call after every renderMessages() that follows an append.
+function _stripProvisionalUserRows(){
+  try{
+    const inner=(typeof document!=='undefined')?document.getElementById('messages'):null;
+    if(!inner) return;
+    inner.querySelectorAll('.msg-row[data-provisional="1"]').forEach(el=>{ try{ el.remove(); }catch(_e){} });
+  }catch(_e){}
+}
+
+// Paint the user's just-sent message IMMEDIATELY as a provisional row so Return
+// gives instant visual feedback.
+//
+// Why: renderMessages() reconciles EVERY message in the session to compute the
+// visible window even though only ~6 rows are in the DOM — measured 763ms cold /
+// 639ms warm at ~1000 messages. Running it first froze the screen 1.2-1.7s after
+// Return (POST dispatch 1233ms, user row 1247ms, red button 1721ms).
+//
+// The row renders in the normal user-bubble style (no tint, Joe 2026-12-21) while
+// the turn is only locally admitted; renderMessages() rebuilds it identically, so
+// there is no yellow flash on prompt entry. _stripProvisionalUserRows() removes any
+// leftover so the prompt is never shown twice.
+function _appendProvisionalUserRow(msg){
+  try{
+    const inner=(typeof document!=='undefined')?document.getElementById('msgInner'):null;
+    if(!inner||!msg) return;
+    const rawIdx=(typeof S!=='undefined'&&S&&Array.isArray(S.messages))?Math.max(0,S.messages.length-1):0;
+    const text=String(msg.display_content||msg.content||'');
+    if(!text.trim()) return;
+    const row=document.createElement('div');
+    row.className='msg-row';
+    if(typeof _userMessageDomId==='function'){ try{ row.id=_userMessageDomId(rawIdx); }catch(_e){} }
+    row.dataset.msgIdx=String(rawIdx);
+    row.dataset.role='user';
+    row.dataset.rawText=text;
+    row.dataset.provisional='1';
+    let rendered;
+    if(typeof _getCachedRender==='function'){
+      rendered=_getCachedRender(text,true);
+    }else{
+      rendered=text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    }
+    // No tint (Joe 2026-12-21): the provisional row matches the normal user bubble,
+    // so there is no yellow flash on prompt entry. Prompt processing is fast enough
+    // that the instant-feedback tint is no longer needed.
+    row.innerHTML=`<div class="msg-body">${rendered}</div>`;
+    inner.appendChild(row);
+    if(typeof _applyUserRowIntrinsicHeight==='function'){ try{ _applyUserRowIntrinsicHeight(row,text); }catch(_e){} }
+    // Only scroll to the bottom if the reader is pinned — a manual scroll
+    // during the paint yield must not be overridden by this append.
+    if((typeof _scrollPinned==='undefined'||_scrollPinned)&&(typeof _messageUserUnpinned==='undefined'||!_messageUserUnpinned)
+      &&typeof _setMessageScrollToBottom==='function'){ try{ _setMessageScrollToBottom(true); }catch(_e){} }
+  }catch(_e){}
+}
+
+// Resolve once the browser has had a chance to paint, so a DOM change made just
+// before this call is actually visible. Double rAF: the first schedules the next
+// frame, the second runs after at least one paint has committed. Falls back to a
+// macrotask yield where rAF is unavailable (tests / non-DOM contexts).
+function _yieldToPaint(){
+  return new Promise(resolve=>{
+    if(typeof requestAnimationFrame!=='function'){ setTimeout(resolve,0); return; }
+    // Greptile P1: hidden tabs pause rAF — a send must not wait for a
+    // paint that never comes. Bounded fallback resolves after 100ms
+    // regardless (the paint wait is best-effort, not a gate).
+    let _done=false;
+    const _finish=()=>{ if(!_done){ _done=true; resolve(); } };
+    setTimeout(_finish,100);
+    requestAnimationFrame(()=>requestAnimationFrame(_finish));
+  });
+}
+
 async function send(){
   if(S.session&&S.session.chat_read_only_reason){
     return;
@@ -1652,6 +1741,15 @@ async function send(){
   let _sendLockSid=null;  // the chat this invocation's lock is bound to, once known
   if (_sendInProgress) {
     const _text=_composerTextWithPendingSelections().trim();
+    // The composer deliberately keeps the in-flight send's text visible
+    // until it is drawn in the stream, so a second Enter during the pre-POST
+    // awaits would read the SAME text and queue the same message twice. Swallow
+    // it instead.
+    if(_text && _inflightSubmittedText!==null && _text===String(_inflightSubmittedText).trim()){
+      const _el=$('msg');
+      if(_el){ _el.value=''; _el.style.background=''; _el.style.color=''; if(typeof autoResize==='function')autoResize(); }
+      return;
+    }
     // Use the in-flight session's sid, not the currently viewed session,
     // so the queued message goes to the chat that owns the active stream.
     const _targetSid=_sendInProgressSid||(S.session&&S.session.session_id);
@@ -1777,7 +1875,9 @@ async function send(){
         $('msg').value='';autoResize();
         // Do NOT clear pendingFiles yet — _trySteer uploads with clearPending=false,
         // and a failed steer must keep staged files available for the user's next explicit action.
-        await _trySteer(text, /*explicitSteer=*/false);
+        // Show the steer in the composer immediately (optimistic), then deliver in background.
+        const _steerAttempt=(typeof _showSteerIndicator==='function')?_showSteerIndicator(_steerIndicatorText(text,S.pendingFiles),{freshSend:true,sessionId:_currentSessionId()}):null;
+        _trySteer(text, /*explicitSteer=*/false, _steerAttempt?_steerAttempt.id:null);
         // _trySteer clears staged files only after /api/chat/steer accepts, and
         // only when the visible session still matches the captured owner sid.
       } else if(defaultMessageMode==='interrupt'){
@@ -1815,6 +1915,15 @@ async function send(){
       }
     }
     return;
+  }
+  // A NEW user turn (session not busy) preserves ALL pending steers regardless
+  // of session. A steer stays pending until the AI reads and responds to it
+  // (promotion) or the user deletes it. Steers owned by other sessions are kept
+  // and re-render when the user switches back to that session — never discarded.
+  // Steer/queue/interrupt sends above return before this point, so consecutive
+  // steers are NOT wiped by each other's send().
+  if(typeof window!=='undefined'){
+    window._steerPending=window._steerPending||[];
   }
   if(S.session&&(S.session.read_only||S.session.is_read_only)&&!S.session.chat_via_gateway_session){
     if(typeof showToast==='function') showToast('Read-only imported sessions cannot be modified.',3000);
@@ -2144,7 +2253,14 @@ async function send(){
   // signature from here down; no code path below re-reads $('msg').value on the
   // happy path.
   const _submittedDraftTextForClear=$('msg').value||'';
-  $('msg').value='';autoResize();
+  _inflightSubmittedText=_submittedDraftTextForClear;
+  // Keep the prompt VISIBLE instead of clearing it here. Clearing
+  // immediately made the user's text vanish for the seconds the turn took to be
+  // drawn in the stream, which reads as "my prompt was lost". It is cleared in
+  // the optimistic pass below, once the provisional row is actually drawn. No
+  // sending tint (Joe 2026-12-21): with response speed improved, the yellow
+  // flash is no longer needed as in-flight feedback.
+  const _composerEl=$('msg');
 
   // #5912 gate CORE fix: snapshot the pending files that belong to THIS send
   // BEFORE the await, and upload exactly that snapshot. Otherwise a re-entrant /
@@ -2167,7 +2283,7 @@ async function send(){
   setComposerStatus(_submittedFiles.length?'Uploading…':'');
   let uploaded=[];
   try{uploaded=await uploadPendingFiles({files:_submittedFiles, sessionId:activeSid, clearPending:false});}
-  catch(e){if(!text){setComposerStatus(`Upload error: ${e.message}`);return;}}
+  catch(e){if(!text){setComposerStatus(`Upload error: ${e.message}`);if(_inflightSubmittedText===_submittedDraftTextForClear)_inflightSubmittedText=null;return;}}
   // Clear the uploading status now that upload is done — if we don't clear here
   // it stays visible for the entire duration of the agent stream, since
   // setComposerStatus('') is only called in setBusy(false), not setBusy(true).
@@ -2200,7 +2316,7 @@ async function send(){
       }
     }
   }
-  if(!msgText){setComposerStatus('Nothing to send');return;}
+  if(!msgText){setComposerStatus('Nothing to send');if(_inflightSubmittedText===_submittedDraftTextForClear)_inflightSubmittedText=null;return;}
   // Composer textarea + persisted draft were already captured and cleared
   // immediately after capture (above, salvage of #4750 + #5912 gate fix) to close
   // the re-entrant double-send race AND avoid clobbering a draft typed during the
@@ -2220,42 +2336,100 @@ async function send(){
   // switched chats during the awaits above, the else branch below keeps the
   // turn in that chat's INFLIGHT state and leaves the pane alone.
   const _ownerOnScreenBeforeStart=_isSessionCurrentPane(activeSid);
+  let _stillOnScreen=_ownerOnScreenBeforeStart;
   if(_ownerOnScreenBeforeStart){
   _localVisibleBeforePush=(Array.isArray(S.messages)?S.messages:[]).filter(m=>m&&m.role&&m._source!=='delegation_wakeup').length;
   S.toolCalls=[];  // clear tool calls from previous turn
   clearLiveToolCards();  // clear any leftover live cards from last turn
   try{
-    S.messages.push(userMsg);renderMessages();setBusy(true);
-    if(S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;
-    if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
-    else appendThinking('',{pending:true});
+    S.messages.push(userMsg);
+    // Immediate feedback BEFORE the expensive full reconciliation.
+    // renderMessages() reconciles EVERY message in the session to compute the
+    // visible window even though only ~6 rows are in the DOM — measured
+    // 763ms cold / 639ms warm at ~1000 messages. Running it first left the
+    // screen frozen 1.2-1.7s after Return (POST dispatch 1233ms, user row
+    // 1247ms, red button 1721ms). Flipping the button red first is the
+    // feedback the user needs while the turn is admitted; it costs ~11ms.
+    try{ setBusy(true); }catch(_busyErr){ S.busy=true; if(typeof updateSendBtn==='function'){ try{ updateSendBtn(); }catch(_e2){} } }
+    // Joe's tail rule: if the reader is on the tail, the only way to lose
+    // it is a manual scroll. The provisional append and the post-yield
+    // re-pin both check the CURRENT pin state, so a manual scroll during
+    // the paint yield is never overridden.
+    _appendProvisionalUserRow(userMsg);
+    // Let the browser PAINT the red button + provisional row before the
+    // expensive reconciliation blocks the main thread. Without this yield the row
+    // is appended and stripped inside one synchronous task and never painted, so
+    // Return gives no instant feedback (greptile P2 #4995485853).
+    await _yieldToPaint();
+    // Greptile P1: the paint yield lets the user switch chats. Recheck
+    // ownership — if the original chat is no longer on screen, skip the
+    // pane render/clear/re-pin (the send itself still proceeds below).
+    _stillOnScreen=(typeof _isSessionCurrentPane==='function') ? _isSessionCurrentPane(activeSid) : true;
+    // Re-check the pin AFTER the yield — a manual scroll during the
+    // paint wait must not be overridden by the re-pin.
+    const _stillPinned=(typeof _scrollPinned!=='undefined'&&_scrollPinned)
+      && (typeof _messageUserUnpinned==='undefined'||!_messageUserUnpinned);
+    if(_stillOnScreen){
+      renderMessages();
+      _stripProvisionalUserRows();
+      if(_stillPinned && typeof _setMessageScrollToBottom==='function'){
+        // The rebuild can transiently collapse the rendered tail. Glide to the
+        // current tail instead of instantly snapping to a stale maxTop.
+        try{ _setMessageScrollToBottom(false); }catch(_e){}
+      }
+    }
+    // The prompt is now drawn in the stream — only now is it safe to clear the
+    // composer. Clearing earlier made the text vanish for seconds.
+    if(_composerEl&&_stillOnScreen){
+      // Clear only the UNCHANGED submitted draft. The textarea stays editable
+      // through uploadPendingFiles()/the forced-skill lookup, so the user can type
+      // a newer draft while files upload; that newer draft belongs to the next send
+      // and must not be erased (greptile P1 #4995485848). If they appended to the
+      // submitted text keep just the new part; if they replaced it keep their text.
+      // Reset the sending tint defensively (the tint itself was removed,
+      // Joe 2026-12-21) so the composer never carries a stale background.
+      const _currentDraftVal=_composerEl.value||'';
+      _composerEl.style.background=''; _composerEl.style.color='';
+      if(_currentDraftVal===_submittedDraftTextForClear){
+        _composerEl.value='';
+      }else if(_submittedDraftTextForClear&&_currentDraftVal.startsWith(_submittedDraftTextForClear)){
+        _composerEl.value=_currentDraftVal.slice(_submittedDraftTextForClear.length);
+      }
+      if(typeof autoResize==='function')autoResize();
+    }
+    if(_inflightSubmittedText===_submittedDraftTextForClear)_inflightSubmittedText=null;
+    if(_stillOnScreen&&S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;
+    if(_stillOnScreen){
+      if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
+      else appendThinking('',{pending:true});
+    }
     // First optimistic pass: make the local user turn visible before /api/chat/start
     // can save pending state on the server.
     _runOptionalPreStartUiStep('upsertActiveSessionForLocalTurn.initial', ()=>{
-      if(typeof upsertActiveSessionForLocalTurn==='function'){
+      if(_stillOnScreen&&typeof upsertActiveSessionForLocalTurn==='function'){
         upsertActiveSessionForLocalTurn({title:displayText.slice(0,64),messageCount:S.messages.length,timestampMs:Date.now(),localVisibleBeforePush:_localVisibleBeforePush});
       }
     });
-    optimisticMessages=[...S.messages];
+    optimisticMessages=[...(_stillOnScreen?S.messages:_ownerMessages)];
     INFLIGHT[activeSid]={messages:optimisticMessages,uploaded:uploadedNames,toolCalls:[]};
     if(typeof saveInflightState==='function'){
       saveInflightState(activeSid,{streamId:null,messages:INFLIGHT[activeSid].messages,uploaded:uploadedNames,toolCalls:[]});
     }
     _runOptionalPreStartUiStep('renderSessionListFromCache.initial', ()=>{
-      if(typeof renderSessionListFromCache==='function') renderSessionListFromCache();
+      if(_stillOnScreen&&typeof renderSessionListFromCache==='function') renderSessionListFromCache();
     });
-    _runOptionalPreStartUiStep('startApprovalPolling.prestart', ()=>startApprovalPolling(activeSid));
-    _runOptionalPreStartUiStep('startClarifyPolling.prestart', ()=>startClarifyPolling(activeSid));
-    _runOptionalPreStartUiStep('fetchYoloState.prestart', ()=>_fetchYoloState(activeSid));  // sync YOLO pill with backend state
-    S.activeStreamId = null;  // will be set after stream starts
-    _runOptionalPreStartUiStep('updateSendBtn.prestart', ()=>{
+    if(_stillOnScreen)_runOptionalPreStartUiStep('startApprovalPolling.prestart', ()=>startApprovalPolling(activeSid));
+    if(_stillOnScreen)_runOptionalPreStartUiStep('startClarifyPolling.prestart', ()=>startClarifyPolling(activeSid));
+    if(_stillOnScreen)_runOptionalPreStartUiStep('fetchYoloState.prestart', ()=>_fetchYoloState(activeSid));  // sync YOLO pill with backend state
+    if(_stillOnScreen) S.activeStreamId = null;  // will be set after stream starts
+    if(_stillOnScreen)_runOptionalPreStartUiStep('updateSendBtn.prestart', ()=>{
       if(typeof updateSendBtn==='function') updateSendBtn();
     });
 
     // Set provisional title from user message immediately so session appears
     // in the sidebar right away with a meaningful name. /api/chat/start persists
     // the server-side provisional title and may refine this optimistic text.
-    if(S.session&&(S.session.title==='Untitled'||!S.session.title)){
+    if(_stillOnScreen&&S.session&&(S.session.title==='Untitled'||!S.session.title)){
       const provisionalTitle=displayText.slice(0,64);
       _runOptionalPreStartUiStep('applySessionTitleUpdate.provisional', ()=>{
         applySessionTitleUpdate(activeSid, provisionalTitle, {force:true, rememberProvisional:true});
@@ -2267,11 +2441,11 @@ async function send(){
           upsertActiveSessionForLocalTurn({title:provisionalTitle,messageCount:S.messages.length,timestampMs:Date.now(),localVisibleBeforePush:_localVisibleBeforePush});
         }
       });
-    } else if(typeof upsertActiveSessionForLocalTurn==='function'){
+    } else if(_stillOnScreen&&typeof upsertActiveSessionForLocalTurn==='function'){
       _runOptionalPreStartUiStep('upsertActiveSessionForLocalTurn.titled', ()=>{
         upsertActiveSessionForLocalTurn({title:S.session&&S.session.title||displayText.slice(0,64),messageCount:S.messages.length,timestampMs:Date.now(),localVisibleBeforePush:_localVisibleBeforePush});
       });
-    } else {
+    } else if(_stillOnScreen){
       _runOptionalPreStartUiStep('renderSessionListFromCache.prestart', ()=>{
         renderSessionListFromCache();  // ensure it's visible even if already titled
       });
@@ -2283,13 +2457,14 @@ async function send(){
     // backend never receives the turn.
     const message=preStartError&&preStartError.message?preStartError.message:String(preStartError||'unknown error');
     try{console.warn('[webui] pre-start optimistic UI failed; continuing to /api/chat/start', message);}catch(_){ }
-    if(!S.messages.includes(userMsg)) S.messages.push(userMsg);
-    optimisticMessages=[...S.messages];
+    const _catchMessages=_stillOnScreen?S.messages:_ownerMessages;
+    if(!_catchMessages.includes(userMsg)) _catchMessages.push(userMsg);
+    optimisticMessages=[..._catchMessages];
     INFLIGHT[activeSid]={messages:optimisticMessages,uploaded:uploadedNames,toolCalls:[]};
-    try{setBusy(true);}catch(_){S.busy=true;}
-    if(S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;
-    S.activeStreamId=null;
-    if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
+    if(_stillOnScreen){ try{setBusy(true);}catch(_){S.busy=true;} }
+    if(_stillOnScreen&&S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;
+    if(_stillOnScreen) S.activeStreamId=null;
+    if(_stillOnScreen&&typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
   }
   }else{
     // Off screen: loadSession() shows this turn from INFLIGHT on return.
@@ -2306,7 +2481,7 @@ async function send(){
   let modelStateForPostStart;
   let explicitPickForPostStart;
   try{
-    const _modelState=_ownerOnScreenBeforeStart?_chatPayloadModelState():_ownerModelState;
+    const _modelState=_stillOnScreen?_chatPayloadModelState():_ownerModelState;
     modelStateForPostStart=_modelState;
     const _pendingPick=(typeof _readPendingSessionModel==='function')
       ? _readPendingSessionModel(activeSid)
@@ -2344,9 +2519,9 @@ async function send(){
       session_id:activeSid,message:msgText,
       // S.session.model remains authoritative; the helper only resolves a
       // matching provider fallback for the same outgoing model.
-      model:_modelState.model,workspace:_ownerOnScreenBeforeStart?S.session.workspace:_ownerWorkspace,
+      model:_modelState.model,workspace:_stillOnScreen?S.session.workspace:_ownerWorkspace,
       model_provider:_modelState.model_provider,
-      profile:_ownerOnScreenBeforeStart?(S.activeProfile||S.session.profile||'default'):_ownerProfile,
+      profile:_stillOnScreen?(S.activeProfile||S.session.profile||'default'):_ownerProfile,
       explicit_model_pick:_explicitPick||undefined,
       attachments:uploaded.length?uploaded:undefined,
       moa_config:_pendingMoaConfig?true:undefined,
@@ -3088,8 +3263,28 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     _clearClarifyForOwner('terminal');
     if(_isActiveSession()){
       S.activeStreamId=null;
+      // Persist the heartbeat log durably BEFORE the settle render wipes
+      // the live turn, so Prompt/Steer processing output survives cancel.
+      if(typeof window._persistHeartbeatLog==='function') window._persistHeartbeatLog(activeSid);
+      // Cancel: preserve what the live turn showed (Prompt processing
+      // output, assistant prose) into S.messages before the settle render
+      // wipes the live turn — otherwise everything disappears on cancel.
+      try{
+        if(assistantText && Array.isArray(S.messages)){
+          const _last=S.messages[S.messages.length-1];
+          if(!(_last&&_last.role==='assistant'&&String(_last.content||'')===assistantText)){
+            S.messages.push({role:'assistant',content:assistantText});
+          }
+        }
+      }catch(_){}
+      // Promote drain-flagged steers to permanent so their rows show
+      // (not hidden by the isPending guard) after the settle render.
+      if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator(); }catch(_){} }
       clearLiveToolCards();if(!assistantText)removeThinking();
+      const _fbSnap=typeof _captureMessageScrollSnapshot==='function'?_captureMessageScrollSnapshot():null;
       renderMessages({preserveScroll:true});
+      _snapToTailIfPinned(_fbSnap);
+      if(typeof window._renderProcessingLog==='function') window._renderProcessingLog();
     }
     renderSessionList();
     _setActivePaneIdleIfOwner();
@@ -6358,6 +6553,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         const candidateTid=String(candidate.tid||candidate.id||candidate.tool_call_id||candidate.tool_use_id||candidate.call_id||'');
         if(candidateTid&&candidateTid===wantedTid) return i;
       }
+      // An explicit id is authoritative: never merge a different identified
+      // call through the name/args signature fallback below.
+      return -1;
     }
     if(wantedSig){
       for(let i=toolCalls.length-1;i>=0;i--){
@@ -6436,7 +6634,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         allowDone:isComplete,
       });
     }
-    if(index<0){
+    if(index<0 && !explicitTid){
       index=_findPendingLiveToolCallIndex(inflight.toolCalls,{
         signature,
         name,
@@ -6538,7 +6736,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   let _cachedParsed=null;
   let _cachedParsedText='';
   let _cachedParsedReasoning='';
-  function _scheduleRender(parsed){
+function _scheduleRender(parsed){
     // If caller provides a pre-computed parse result, cache it for _doRender.
     if(parsed){
       _cachedParsed=parsed;
@@ -6578,6 +6776,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       const parsed=_cachedParsed&&_cachedParsedText===assistantText&&_cachedParsedReasoning===liveReasoningText ? _cachedParsed : _parseStreamState();
       _cachedParsed=null;
       _renderLiveThinking(parsed);
+      // Restore inline steer boxes (at recorded index) + Processing Steer
+      // lines after EVERY live render — heartbeat/token rebuilds wipe them
+      // otherwise, pushing the final form down (Joe, 2026-12-22).
+      if(typeof window.__reappendProcessingSteerLines==='function') window.__reappendProcessingSteerLines();
       const displayText = segmentStart===0
         ? parsed.displayText                          // first segment: uses think-tag stripping
         : _stripXmlToolCalls(assistantText.slice(segmentStart));
@@ -6709,7 +6911,75 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     }
   }
 
-  function _wireSSE(source){
+function _snapToTailIfPinned(snapshot){
+  try{
+    if(typeof _messageScrollContentGenerationChanged==='function'&&
+       _messageScrollContentGenerationChanged(snapshot))return;
+    // Snapshot is captured BEFORE the render — the live flags can be
+    // reset by the restore itself, so the pre-render pinned state is
+    // the truth. Only a manual scroll breaks the pin.
+    if(snapshot&&snapshot.pinned!==true) return;
+    if(!snapshot&&(_messageUserUnpinned||!_scrollPinned)) return;
+    // Cancel the tail chase first — the COLD restore starts a glide
+    // from the clamped (near-top) scrollTop, and its accumulator would
+    // overwrite this snap every frame (the delayed jump + long scroll).
+    if(typeof _smoothFollowRAF!=='undefined'&&_smoothFollowRAF){ cancelAnimationFrame(_smoothFollowRAF); _smoothFollowRAF=0; }
+    if(typeof _settleRAF!=='undefined'&&_settleRAF){ cancelAnimationFrame(_settleRAF); }
+    const _el=document.getElementById('messages');
+    if(_el){
+      // Use the established tail floor when available, but reset it when
+      // the DOM shrank below it (a smaller render window) — a stale
+      // floor would snap DOWN after the shrink's UP clamp. Same rule
+      // as the chase's LARGE-DIP RESET.
+      const _rawMaxTop=Math.max(0,_el.scrollHeight-_el.clientHeight);
+      const _floor=(typeof _el.__smoothTailFloor==='number'&&isFinite(_el.__smoothTailFloor))?_el.__smoothTailFloor:0;
+      const _maxTop=(_floor>0 && _rawMaxTop<_floor-(typeof GLIDE_FLOOR_RESET_PX!=='undefined'?GLIDE_FLOOR_RESET_PX:60))?_rawMaxTop:Math.max(_rawMaxTop,_floor);
+      if(typeof jumpToAbsolute==='function') jumpToAbsolute(_maxTop,{instant:true,pin:true});
+      else{
+        _el.scrollTop=_maxTop;
+        _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
+        _lastScrollTop=_el.scrollTop;_lastMessageClientHeight=_el.clientHeight;
+      }
+      // Reset the chase accumulator to the snapped position — a stale
+      // __smoothFollowPos (from the wipe-clamped position) would make
+      // the next chase write scrollTop back up, then glide down.
+      _el.__smoothFollowPos=_el.scrollTop;
+      _smoothFollowVel=0;_smoothFollowAccel=0;
+    } else if(typeof scrollToBottom==='function') scrollToBottom();
+  }catch(_){}
+}
+
+  function _removeSteerInlineBoxesForStream(streamId,sessionId){
+    if(!streamId||!sessionId||typeof document==='undefined') return;
+    document.querySelectorAll('.steer-inline-box').forEach(e=>{
+      const key=e.getAttribute('data-steer-inline')||'';
+      const ownerStream=e.getAttribute('data-steer-stream-id')||'';
+      const steerId=e.getAttribute('data-steer-id')||'';
+      const composite=typeof _steerCompositeKey==='function'
+        ? _steerCompositeKey(sessionId,steerId) : null;
+      // The rendering key is sessionId:steerId. Stream ID is only an
+      // additional ownership guard; missing or ambiguous identity stays visible.
+      if(ownerStream===String(streamId)&&composite&&key===composite) e.remove();
+    });
+  }
+
+function _wireSSE(source){
+    // Capture the stream's session/load ownership before any event callback or
+    // recovery await can outlive a same-session reload.
+    if(source){
+      source.__streamScrollOwner = {
+        sessionId: activeSid,
+        loadGeneration: typeof _loadSessionGeneration === 'number' ? _loadSessionGeneration : null,
+        streamId,
+        source
+      };
+    }
+    // Pinned means pinned: snap to maxTop synchronously after a settle
+    // render. Only a manual scroll breaks the pin; an unpinned reader
+    // keeps their position. Used by the done handler, the stream-end
+    // fallback, and the settled-session recovery render — the delayed
+    // recovery render otherwise restores a stale absolute position and
+    // the reader jumps to the start, then the chase climbs back down.
     const existingLive=LIVE_STREAMS[activeSid];
     if(existingLive&&existingLive.source&&existingLive.source!==source){
       if(typeof existingLive.dispose==='function') existingLive.dispose(true);
@@ -6718,10 +6988,273 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     }
     LIVE_STREAMS[activeSid]={streamId,source,dispose:(reconnecting=false)=>{
       if(reconnecting) _flushPendingSegmentRender();
-      else _streamFinalized=true;
+      else { _streamFinalized=true; _stopProcessingPromptHeartbeat(); }
       _cancelAnimationFramePendingStreamRender();
     }};
     _bindSidebarIdleRecovery(LIVE_STREAMS[activeSid]);
+
+    // Joe (2026-12-22): while busy processing the main prompt, output
+    // "Processing Prompt" about once a second into the permanent stream (the
+    // live turn's blocks — NOT a tool/worklog entry). One line per second,
+    // appended to the live turn so it reads as stream output while the agent
+    // is deep-thinking. Cleared on done/error. setTimeout chain (not
+    // setInterval) so node harnesses that stub setTimeout can exit.
+    let _processingPromptTimer=null;
+    const _stopProcessingPromptHeartbeat=()=>{
+      if(_processingPromptTimer){clearTimeout(_processingPromptTimer);_processingPromptTimer=null;}
+      // Terminal exit: clear the inline-box registry for THIS stream and
+      // the per-session buffers — entries must not replay into later
+      // turns (old steer lines reappearing). Persisted rows render
+      // themselves after settle. Use this closure's own activeSid /
+      // streamId, never the global S.session / S.activeStreamId — when
+      // one stream ends while another chat is visibly streaming, the
+      // global reads would clear the visible chat's entries instead.
+      if(typeof window!=='undefined'){
+        if(window._steerInlineBoxes){
+          for(const _k of Object.keys(window._steerInlineBoxes)){
+            if(window._steerInlineBoxes[_k]&&window._steerInlineBoxes[_k].streamId===streamId) delete window._steerInlineBoxes[_k];
+          }
+        }
+        if(activeSid){
+          if(window._processingSteerBufferBySid) delete window._processingSteerBufferBySid[activeSid];
+          if(window._processingPromptBufferBySid) delete window._processingPromptBufferBySid[activeSid];
+        }
+      }
+    };
+    const _appendProcessingPromptLine=()=>{
+      // Steer-test only: normal processing shows no heartbeat lines.
+      if(typeof _steerTestMode!=='function'||!_steerTestMode()) return;
+      if(_terminalStateReached||_streamFinalized) return;
+      // Append as a buffered DOM line at the end of the live turn's blocks
+      // (like the steer tick) — NOT into assistantText. Rebuilding the live
+      // turn from assistantText wipes inline steer boxes and the segCount
+      // restore then lands them lower (the first steer pushed down by the
+      // processing prompt). The durable heartbeat log persists separately.
+      try{
+        // Greptile P2: key the log by session — two chats streaming at
+        // once must not mix heartbeat lines under the wrong chat.
+        if(!window._heartbeatLogBySid) window._heartbeatLogBySid={};
+        if(!window._heartbeatLogBySid[activeSid]) window._heartbeatLogBySid[activeSid]=[];
+        window._heartbeatLogBySid[activeSid].push('Processing Prompt …');
+        // Buffer for rebuild-restore (token renders wipe raw DOM lines).
+        // Keyed by session — two chats streaming at once must not mix
+        // buffered prompt lines.
+        if(!window._processingPromptBufferBySid) window._processingPromptBufferBySid={};
+        if(!window._processingPromptBufferBySid[activeSid]) window._processingPromptBufferBySid[activeSid]=[];
+        window._processingPromptBufferBySid[activeSid].push('Processing Prompt …');
+        const _lt=document.getElementById('liveAssistantTurn');
+        const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
+        if(_blocks){
+          const _line=document.createElement('div');
+          _line.className='processing-prompt-line';
+          _line.textContent='Processing Prompt …';
+          _blocks.appendChild(_line);
+        }
+      }catch(_){}
+    };
+    // Persist the accumulated heartbeat log as durable session state at
+    // settle (done/cancel) — live-only DOM fades, the log survives.
+    window._persistHeartbeatLog=async (sid)=>{
+      try{
+        const _log=(window._heartbeatLogBySid&&window._heartbeatLogBySid[sid])||[];
+        if(!_log.length||!sid||typeof api!=='function') return;
+        const _prior=(S.session&&S.session.session_id===sid&&Array.isArray(S.session.processing_log))
+          ? S.session.processing_log
+          : ((window._postedHeartbeatLogBySid&&Array.isArray(window._postedHeartbeatLogBySid[sid]))?window._postedHeartbeatLogBySid[sid]:[]);
+        window._heartbeatLogBySid[sid]=[];
+        const _resp=await api('/api/session/heartbeat',{method:'POST',retries:0,body:JSON.stringify({session_id:sid,lines:_log})}).catch(()=>null);
+        // The endpoint returns the full accumulated log after applying its
+        // 200-line cap. Use that authoritative value; on a failed request,
+        // retain the prior log plus this batch instead of dropping history.
+        const _authoritative=_resp&&Array.isArray(_resp.processing_log)
+          ? _resp.processing_log.slice()
+          : [..._prior,..._log].slice(-200);
+        if(!window._postedHeartbeatLogBySid) window._postedHeartbeatLogBySid={};
+        window._postedHeartbeatLogBySid[sid]=_authoritative;
+        if(S.session && S.session.session_id===sid) S.session.processing_log=_authoritative;
+      }catch(_){}
+    };
+    // Render the durable processing_log (from the session projection) after
+    // a settle render — steer-test only (normal processing shows neither
+    // the live lines nor this block). Insert BEFORE the last child so the
+    // tail stays on the permanent content (the assistant answer), not on
+    // a block of transient 'Processing Prompt …' lines.
+    window._renderProcessingLog=()=>{
+      if(typeof _steerTestMode!=='function'||!_steerTestMode()) return;
+      try{
+        const _log=(S.session&&Array.isArray(S.session.processing_log)&&S.session.processing_log.length)?S.session.processing_log:((window._postedHeartbeatLogBySid&&S.session&&window._postedHeartbeatLogBySid[S.session.session_id])||[]);
+        if(!_log.length) return;
+        const _inner=document.getElementById('msgInner');
+        if(!_inner||_inner.querySelector('.processing-log-block')) return;
+        const _block=document.createElement('div');
+        _block.className='processing-log-block';
+        _log.forEach(t=>{
+          const _line=document.createElement('div');
+          _line.className='processing-log-line';
+          _line.textContent=t;
+          _block.appendChild(_line);
+        });
+        const _last=_inner.lastElementChild;
+        if(_last) _inner.insertBefore(_block,_last);
+        else _inner.appendChild(_block);
+      }catch(_){}
+    };
+    const _processingPromptTick=()=>{
+      if(_terminalStateReached||_streamFinalized) return;
+      _appendProcessingPromptLine();
+      if(_processingPromptTimer!==null) _processingPromptTimer=setTimeout(_processingPromptTick,1000);
+    };
+    _stopProcessingPromptHeartbeat();
+    _processingPromptTimer=setTimeout(_processingPromptTick,1000);
+
+    // Joe (2026-12-22): once a steer is acted on (promoted from the pending
+    // box into the stream), output "Processing Steer N" once per second into
+    // the main stream for ten seconds, then stop — the next tool-call boundary
+    // then allows more steers to be handled. One steer at a time: a new
+    // promotion stops the previous timer. The pending badge disappears on
+    // promotion via _reappendSteerIndicator().
+    let _steerProcessingCount=0;
+    let _steerProcessingTimer=null;
+    const _stopSteerProcessing=()=>{
+      if(_steerProcessingTimer){clearTimeout(_steerProcessingTimer);_steerProcessingTimer=null;}
+    };
+    const _startSteerProcessing=(n, key)=>{
+      // Steer-test only: normal processing shows no "Processing Steer N" lines.
+      if(typeof _steerTestMode!=='function'||!_steerTestMode()) return;
+      // Prompt processing pauses while a steer is being processed — no
+      // interleaving. Resumes after the 10s window.
+      _stopProcessingPromptHeartbeat();
+      _stopSteerProcessing();
+      let _ticks=0;
+      const _steerTick=()=>{
+        if(_terminalStateReached||_streamFinalized) return;
+        // After the FINAL FORM: append into the DOM immediately after the
+        // inline steer box, not into assistantText (which renders ABOVE
+        // the box). Buffered so rebuilds can re-append them.
+        try{
+          const _lt=document.getElementById('liveAssistantTurn');
+          const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
+          const _box=_blocks&&key?_blocks.querySelector('[data-steer-inline="'+key+'"]'):null;
+          const _text='Processing Steer '+n+' …';
+          if(!window._heartbeatLogBySid) window._heartbeatLogBySid={};
+          if(!window._heartbeatLogBySid[activeSid]) window._heartbeatLogBySid[activeSid]=[];
+          window._heartbeatLogBySid[activeSid].push(_text);
+          if(!window._processingSteerBufferBySid) window._processingSteerBufferBySid={};
+          if(!window._processingSteerBufferBySid[activeSid]) window._processingSteerBufferBySid[activeSid]=[];
+          window._processingSteerBufferBySid[activeSid].push({key:key||'',text:_text});
+          if(_box){
+            const _line=document.createElement('div');
+            _line.className='processing-steer-line';
+            _line.textContent=_text;
+            _box.insertAdjacentElement('afterend',_line);
+          }
+        }catch(_){}
+        _ticks++;
+        if(_ticks<10) _steerProcessingTimer=setTimeout(_steerTick,1000);
+        else{
+          _steerProcessingTimer=null;
+          // Steer window done: prompt processing resumes.
+          if(!_terminalStateReached&&!_streamFinalized) _processingPromptTimer=setTimeout(_processingPromptTick,1000);
+        }
+      };
+      // Emit ONE line immediately on promotion — the settle drain can
+      // promote several steers at once, and the 1s timer would otherwise
+      // leave only the last one visible ("Steer 1 processing" but never
+      // Steer 2/3). _steerTick() already schedules its next tick; a
+      // second schedule here would fire twice per second and overwrite
+      // the first timer handle (greptile P2).
+      _steerTick();
+    };
+    // Re-append buffered Processing Steer lines AND inline steer boxes after
+    // a renderMessages rebuild wiped the live turn (called from
+    // _reappendSteerIndicator's rAF, after its renderMessages). Boxes are
+    // restored at their recorded block index — not pushed to the bottom by
+    // later prompt output.
+    window.__reappendProcessingSteerLines=()=>{
+      try{
+        const _lt=document.getElementById('liveAssistantTurn');
+        const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
+        if(!_blocks) return;
+        // Restore missing inline boxes after the recorded segment count
+        // (stable across rebuilds), not at the bottom.
+        const boxes=window._steerInlineBoxes||{};
+        const _curStreamId=(typeof S!=='undefined'&&S.activeStreamId)||null;
+        for(const k of Object.keys(boxes)){
+          // Previous-run boxes belong to the persisted rows (rendered by
+          // renderMessages after settle) — restoring them into the NEW
+          // turn puts the previous message's steers below the newest
+          // message (Joe's order bug). Only restore boxes from the
+          // current run.
+          if(boxes[k].streamId && _curStreamId && boxes[k].streamId!==_curStreamId) continue;
+          if(_blocks.querySelector('[data-steer-inline="'+k+'"]')) continue;
+          const _box=document.createElement('div');
+          _box.className='msg-row steer-inline-box';
+          _box.dataset.role='user';
+          _box.dataset.steerInline=k;
+          if(boxes[k].streamId)_box.dataset.steerStreamId=boxes[k].streamId;
+          if(boxes[k].steerId)_box.dataset.steerId=boxes[k].steerId;
+          if(boxes[k].orderIndex!==null&&boxes[k].orderIndex!==undefined&&Number.isFinite(Number(boxes[k].orderIndex))) _box.setAttribute('data-steer-order-index',String(boxes[k].orderIndex));
+          const _badge=document.createElement('span');
+          _badge.className='steer-row-badge';
+          _badge.title='Delivered as an interruption (steer)';
+          _badge.textContent='Steer';
+          const _body=document.createElement('div');
+          _body.className='msg-body';
+          _body.textContent=boxes[k].text;
+          _box.appendChild(_badge);
+          _box.appendChild(_body);
+          const _segs=_blocks.querySelectorAll('.assistant-segment');
+          if(boxes[k].segCount===0){
+            // No segment had rendered at promotion (#9520): place by the
+            // text boundary — first if no text yet, else after the first
+            // segment (the pre-steer text), so later output stays below.
+            if(Number(boxes[k].textLen||0)===0){
+              if(_segs.length) _blocks.insertBefore(_box,_segs[0]);
+              else _blocks.appendChild(_box);
+            } else if(_segs.length){
+              _blocks.insertBefore(_box,_segs[0].nextSibling||_segs[_segs.length-1]);
+            } else _blocks.appendChild(_box);
+          } else {
+            const _target=_segs[boxes[k].segCount-1];
+            if(_target&&_target.nextSibling) _blocks.insertBefore(_box,_target.nextSibling);
+            else if(_target) _blocks.appendChild(_box);
+            else _blocks.appendChild(_box);
+          }
+        }
+        const _curSid=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||'';
+        const buf=(window._processingSteerBufferBySid&&window._processingSteerBufferBySid[_curSid])||[];
+        if(buf.length){
+          // Clear stale copies first (rebuild may have kept some).
+          _blocks.querySelectorAll('.processing-steer-line').forEach(e=>e.remove());
+          const byKey={};
+          buf.forEach(b=>{(byKey[b.key]=byKey[b.key]||[]).push(b.text);});
+          for(const k of Object.keys(byKey)){
+            const _box=_blocks.querySelector('[data-steer-inline="'+k+'"]');
+            if(!_box) continue;
+            byKey[k].forEach(t=>{
+              const _line=document.createElement('div');
+              _line.className='processing-steer-line';
+              _line.textContent=t;
+              _box.insertAdjacentElement('afterend',_line);
+            });
+          }
+        }
+        const pbuf=(window._processingPromptBufferBySid&&window._processingPromptBufferBySid[_curSid])||[];
+        if(pbuf.length){
+          _blocks.querySelectorAll('.processing-prompt-line').forEach(e=>e.remove());
+          pbuf.forEach(t=>{
+            const _line=document.createElement('div');
+            _line.className='processing-prompt-line';
+            _line.textContent=t;
+            _blocks.appendChild(_line);
+          });
+        }
+        // Restored boxes are committed to the stream — re-run promotion
+        // so pending entries whose box just landed leave the pending box
+        // (otherwise a committed steer stays shown as pending).
+        if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator(); }catch(_){} }
+      }catch(_){}
+    };
 
     // Note on #631 Bug B: the original PR description stated the server
     // "replays buffered token events" on reconnect, and proposed resetting
@@ -7142,6 +7675,12 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
 
     source.addEventListener('done',e=>{
       if(_streamFinalized) return;
+      _stopProcessingPromptHeartbeat();
+      _stopSteerProcessing();
+      // Persist the heartbeat log durably before the settle render. Fire-and-
+      // forget (local merge covers immediate rendering); the POST lands
+      // independently so the done path stays synchronous.
+      if(typeof window._persistHeartbeatLog==='function') window._persistHeartbeatLog(activeSid);
       _clearStreamEndRecovery();
       if(_bailOutOfTerminalEventsFromStaleStream(source)) return;
       if(typeof _steerSettleTerminal==='function') _steerSettleTerminal(activeSid);
@@ -7155,7 +7694,13 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       _cancelThrottledSnapshotTimer();
       const _doneData=JSON.parse(e.data);
       const _doneEvent=e;
+      const _doneStreamId=streamId;
       const _finishDone=()=>{
+        // Greptile P2: the fade delay lets the user switch chats. Only
+        // act if this stream still owns the pane — otherwise A's
+        // delayed cleanup would remove B's boxes/scroll.
+        if(typeof _isSessionCurrentPane==='function' && !_isSessionCurrentPane(activeSid)) return;
+        if(typeof S!=='undefined' && S.activeStreamId && S.activeStreamId!==_doneStreamId) return;
         // Bug A fix: cancel any pending rAF and mark stream finalized before
         // the DOM is settled by renderMessages, so no trailing token/reasoning rAF
         // can reintroduce a stale thinking card or duplicate content.
@@ -7185,6 +7730,19 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         },_doneEvent);
         _scheduleAnchorRegistryCleanup();
         _clearAnchorProseIncrementalNode();
+        // Capture the live scroll snapshot BEFORE dropping the inline steer
+        // boxes: removing a box above an unpinned reader's view shifts
+        // that output first, so a snapshot taken after removal preserves
+        // the already-shifted view and completion loses the reader's
+        // place. Retain it through the settled render below.
+        const _doneLiveScrollSnapshot=typeof _captureMessageScrollSnapshot==='function'
+          ? _captureMessageScrollSnapshot()
+          : null;
+        // Joe steer bug #2: drop the live-turn inline steer boxes before the
+        // settled transcript rebuilds — the persisted steer rows take over at
+        // their server-side positions. In-place settlement (no full rebuild)
+        // would otherwise orphan the boxes inside the finalized turn.
+        try{ _removeSteerInlineBoxesForStream(_doneStreamId,activeSid); }catch(_){}
         const isActiveSession=_isSessionCurrentPane(activeSid);
         const isSessionViewed=_isSessionActivelyViewed(activeSid);
         const completedSession=d.session||{session_id:activeSid};
@@ -7244,6 +7802,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           const _preSettleMessagesTruncated=(typeof _messagesTruncated!=='undefined')&&!!_messagesTruncated;
           const _preSettle=Array.isArray(S.messages)?S.messages:[];
           S.session=d.session;S.messages=_carryForwardEphemeralTurnFields(S.messages||[], d.session.messages||[]);if(typeof _adoptRegenerationRevision==='function')_adoptRegenerationRevision(d.session);if(typeof _messagesTruncated!=='undefined')_messagesTruncated=!!d.session._messages_truncated;
+          if(window._seedSteerTombstonesFromSession) window._seedSteerTombstonesFromSession();
           if(_pendingTitleUpdates.has(completedSid)){
             applySessionTitleUpdate(completedSid, _pendingTitleUpdates.get(completedSid), {expectedCurrent:_pendingTitleExpectedCurrent.get(completedSid)});
             _pendingTitleUpdates.delete(completedSid);
@@ -7276,6 +7835,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             if(!_doneAdoption.snapshotAdopted&&typeof _messagesTruncated!=='undefined') _messagesTruncated=_preSettleMessagesTruncated;
           }
           S.messages=_filterRecoveryControlMessages(S.messages || []);
+          if(window._applySteerDeleteFilter) window._applySteerDeleteFilter();
           if(typeof _hydrateTodosFromSession==='function') _hydrateTodosFromSession(S.session);
           if(typeof clearVisibleMessageRowCache==='function') clearVisibleMessageRowCache();
           if(S.session&&S.session.session_id){
@@ -7405,6 +7965,13 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           // transcript frame on large sessions.
           clearLiveToolCards({preserveDom:true});
           S.busy=false;
+          // The done handler clears S.busy/activeStreamId directly, bypassing
+          // setBusy(false). Without updateSendBtn() the composer button stays
+          // stuck on the Stop/busy icon after the turn completes. Revert it to
+          // the idle Send action (and the idle placeholder) here — pure UI, no
+          // scroll writes, so it does not reintroduce the done jump-back.
+          if(typeof updateSendBtn==='function') updateSendBtn();
+          if(typeof setComposerStatus==='function') setComposerStatus('');
           // No-reply guard (#373): if agent returned nothing, show inline error
           if(!S.messages.some(m=>m.role==='assistant'&&String(m.content||'').trim())&&!assistantText){removeThinking();S.messages.push({role:'assistant',content:'**No response received.** Check your API key and model selection.'});}
           if(_markerOnlyAssistantError&&typeof showToast==='function') showToast('No response received after context compression. Please retry.',5000,'error');
@@ -7414,11 +7981,12 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           // delivered the final messages and tool calls.
           if(typeof window!=='undefined') window._streamJustFinished=true;
           setTimeout(()=>{ if(typeof window!=='undefined') window._streamJustFinished=false; }, 5000);
-          // Expand render window to cover all messages so the done render
-          // doesn't hide Activity behind a tiny window (winSize=50).
-          if(typeof _messageRenderableMessageCount==='function'&&typeof _messageRenderWindowSize!=='undefined'){
-            _messageRenderWindowSize=Math.max(typeof _currentMessageRenderWindowSize==='function'?_currentMessageRenderWindowSize():50, _messageRenderableMessageCount());
-          }
+          // Keep the render window bounded (issue #8989): expanding to the
+          // full session on done makes every later render/sync run over the
+          // whole transcript (scrollHeight jumps to 100k+ px). The current
+          // turn's Activity is at the tail, so it stays visible in the
+          // bounded window; older messages load via the "Load earlier"
+          // button only when the user scrolls up.
           // #4650 review: the agent turn that just completed may have changed
           // server-side reasoning config (e.g. a `/reasoning <level>` slash
           // command writes agent.reasoning_effort) WITHOUT changing the model/
@@ -7439,16 +8007,36 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           // keep-open, so the collapse render below anchors to the content the
           // reader was actually viewing — not to a stale intermediate state where
           // the worklog was temporarily expanded.
-          const _doneLiveScrollSnapshot=typeof _captureMessageScrollSnapshot==='function'
-            ? _captureMessageScrollSnapshot()
-            : null;
+          //
+          // #done-jump: we now capture the snapshot AFTER the in-place collapse
+          // so the scroll position is relative to the post-collapse DOM. This
+          // eliminates the 575px upward jump when the worklog collapses on done.
           if(typeof _armKeepSettledWorklogOpen==='function') _armKeepSettledWorklogOpen(_settledStreamId);
+          // P1 fix: Capture the live snapshot BEFORE the first settled render,
+          // not after the collapse. On desktop, native scroll anchoring is disabled,
+          // collapsing a tall worklog above an unpinned reader moves their answer
+          // before the snapshot is taken. Capturing before the first render retains
+          // the position the reader was viewing.
+          // Promote only steers with drain confirmation or a matching saved
+          // transcript row at settlement. `done` alone never promotes every
+          // pending entry: explicit leftovers stay editable and deletable.
+          // The settled option covers Gateway steers consumed without a drain event.
+          if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator({settled:true}); }catch(_){} }
+          // Drop only entries already promoted by the drain path. Still-pending
+          // entries must stay in the pending list rather than being discarded.
+          if(typeof _steerPendingList==='function'&&Array.isArray(window._steerPending)){
+            window._steerPending=_steerPendingList().filter(s=>!s.permanent);
+            if(typeof _renderPendingSteerArea==='function'){ try{ _renderPendingSteerArea(); }catch(_){} }
+          }
+          // _doneLiveScrollSnapshot was captured BEFORE the inline-box
+          // removal above (retained through this settled render).
           syncTopbar();renderMessages({preserveScroll:true});
           if(typeof _disarmKeepSettledWorklogOpen==='function') _disarmKeepSettledWorklogOpen();
           const _collapsedInPlace=typeof _collapseJustSettledWorklogInPlace==='function'
             && _collapseJustSettledWorklogInPlace(_settledStreamId);
           // #7676: in-place finalize; rebuild is fallback.
           const _settledInPlace=_collapsedInPlace||(typeof _finalizeJustSettledTransparentScene==='function'&&_finalizeJustSettledTransparentScene(_settledStreamId));
+          // Use the snapshot captured BEFORE the first settled render (retained through collapse).
           if(!_settledInPlace&&typeof _renderMessagesWithScrollSnapshot==='function'){
             _renderMessagesWithScrollSnapshot({_prescrollSnapshot:_doneLiveScrollSnapshot});
           }else if(!_settledInPlace){
@@ -7457,7 +8045,13 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             _restoreMessageScrollSnapshotSameFrame(_doneLiveScrollSnapshot);
           }
           if(typeof _restoreMessageRenderWindowAfterSettledRender==='function') _restoreMessageRenderWindowAfterSettledRender();
-          if(shouldFollowOnDone&&typeof scrollToBottom==='function') scrollToBottom();
+          if(typeof window!=='undefined'&&typeof window._renderProcessingLog==='function') window._renderProcessingLog();
+          // Pinned means pinned: snap to the tail (maxTop), synchronously.
+          // No gap/fraction math — the render window just expanded, so any
+          // pre-expand pixel position maps to the wrong place. The only
+          // thing that breaks the pin is a manual scroll (snapshot.pinned
+          // is false then), and an unpinned reader keeps their position.
+          if((_doneLiveScrollSnapshot&&_doneLiveScrollSnapshot.pinned)||shouldFollowOnDone) _snapToTailIfPinned(_doneLiveScrollSnapshot);
           if(typeof noteWorkspaceMutationsFromToolCalls==='function') noteWorkspaceMutationsFromToolCalls(S.toolCalls);
           loadDir('.', { preservePreview: true });
           // TTS auto-read: speak the last assistant response if enabled (#499)
@@ -7514,6 +8108,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         return;
       }
       _clearStreamEndRecovery();
+      _stopProcessingPromptHeartbeat();
       if(_bailOutOfTerminalEventsFromStaleStream(source)) return;
       try{
         const d=JSON.parse(e.data||'{}');
@@ -7540,28 +8135,240 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     });
 
     source.addEventListener('pending_steer_leftover',e=>{
-      // The agent finished its turn with steer text still stashed (no
-      // tool-result boundary fired). Match the CLI's leftover-delivery
-      // behaviour: queue the leftover text as a next-turn user message
-      // so the existing drain in setBusy(false) ships it.
+      // Terminal leftover: restore as editable pending input on completion,
+      // cancellation, or error. Never auto-queue or auto-resend it.
       try{
         const d=JSON.parse(e.data||'{}');
-        const sid=d.session_id||activeSid;
+        const sid=d.session_id;
         const txt=String(d.text||'').trim();
-        if(!txt||sid!==activeSid) return;
+        const _steerId=d.steer_id?String(d.steer_id):null;
+        if(!txt||sid!==activeSid||!_steerId) return;
         _applyToAnchor('pending_steer_leftover',d,e);
-        if(typeof queueSessionMessage==='function'){
-          const _modelState=_chatPayloadModelState();
-          queueSessionMessage(sid,{
-            text:txt,files:[],
-            model:_modelState.model,
-            model_provider:_modelState.model_provider,
-            profile:S.activeProfile||'default',
-          });
-          if(typeof updateQueueBadge==='function') updateQueueBadge(sid);
-          showToast(t('steer_leftover_queued'),3000);
+        try{
+          // Restore as a non-fresh send: a deleted steer (tombstone) must
+          // not resurrect on Stop — fromAcceptance keeps the tombstone check.
+          // Pass the payload's own session/stream so the entry lands in the
+          // originating chat, not the visible one.
+          if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true,steerId:_steerId});
+        }catch(_){}
+        if(typeof _steerReconcileLeftover==='function') _steerReconcileLeftover(sid,_steerId);
+      }catch(_){}
+    });
+
+    source.addEventListener('steer_delivered',e=>{
+      // A steer was activated after the agent appended its standalone row.
+      // Emit the visual boundary so it leaves the pending list and its response
+      // can appear immediately after it (Joe's rule). Acceptance uses a separate
+      // phase and returns above without promotion.
+      try{
+        const d=JSON.parse(e.data||'{}');
+        const sid=d.session_id;
+        const txt=String(d.text||'').trim();
+        const _steerId=d.steer_id?String(d.steer_id):null;
+        if(!txt||sid!==activeSid||!_steerId) return;
+        const _scrollOwner={
+          sessionId:sid,
+          loadGeneration:typeof _loadSessionGeneration==='number'?_loadSessionGeneration:null
+        };
+        if(!_scrollContentOwnerIsCurrent(_scrollOwner)) return;
+        if(typeof _steerIsDeleted==='function'&&_steerIsDeleted(sid,_steerId)) return;
+        const _phase=d.phase||'drain';
+        if(_phase==='acceptance'){
+          // Acceptance is a pending-queue acknowledgement, not handling. Keep
+          // the steer in the composer and return without stream promotion;
+          // the agent's post-append activation callback emits phase='drain'.
+          try{
+            if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId,steerId:_steerId});
+            if(typeof _markSteerDelivered==='function') _markSteerDelivered(sid,_steerId);
+          }catch(_){}
+          return;
         }
-        if(typeof _steerReconcileLeftover==='function') _steerReconcileLeftover(sid,txt);
+        // phase==='drain' is the post-append activation signal. The absent-phase
+        // fallback is retained only for legacy activation events.
+        // Joe steer bug #3 (2026-12-21): a reader pinned to the tail must NOT lose
+        // the tail when a steer lands mid-stream. The promo rebuild inserts the
+        // steer row ABOVE the live turn and restoreScroll preserves the reader's
+        // ABSOLUTE scrollTop, stranding them Δpx above the recovered tail (the
+        // chase then creeps). Capture near-bottom/pinned state BEFORE the rebuild;
+        // re-pin to the tail AFTER it (below).
+        const _canFollowMessageTail=()=>{
+          if(typeof window._autoScrollFollow!=='undefined'&&window._autoScrollFollow===false)return false;
+          if(typeof _isMessageReaderUnpinned==='function'){
+            if(_isMessageReaderUnpinned())return false;
+          }else if(typeof _messageUserUnpinned!=='undefined'&&_messageUserUnpinned)return false;
+          if(typeof _scrollPinned!=='undefined'&&!_scrollPinned)return false;
+          return true;
+        };
+        const _nearBottomNow=()=>{
+          const el=document.getElementById('messages');
+          return !!el&&_canFollowMessageTail()&&(el.scrollHeight-el.scrollTop-el.clientHeight)<=250;
+        };
+        // Capture the reader before ANY steer mutation. A later rebuild can reset
+        // live pin flags or grow the row beyond the near-bottom window; the pin
+        // decision must still come from the reader at handling start.
+        const _el0=document.getElementById('messages');
+        const _steerScrollSnapshot=typeof _captureMessageScrollSnapshot==='function'?_captureMessageScrollSnapshot():null;
+        const _wasPinned=!!_el0&&_canFollowMessageTail()&&(_steerScrollSnapshot?_steerScrollSnapshot.pinned===true:(_el0.scrollHeight-_el0.scrollTop-_el0.clientHeight)<=250);
+        // A steer is a segment boundary too. Flush a token that is still waiting
+        // for its deferred render before resetting segmentStart; otherwise the
+        // reset cancels that render and the pre-steer paragraph disappears from
+        // both the live DOM and the anchor registry.
+        const _pendingSteerDisplayText=segmentStart===0
+          ? (_parseStreamState().displayText||'')
+          : _stripXmlToolCalls(assistantText.slice(segmentStart));
+        if((assistantRow&&assistantBody)||String(_pendingSteerDisplayText||'').trim()){
+          if(typeof ensureAssistantRow==='function') ensureAssistantRow(true);
+          if(typeof _flushPendingSegmentRender==='function') _flushPendingSegmentRender({force:true});
+        }
+        _applyToAnchor('steer_delivered',d,e);
+        if(!Array.isArray(S.messages)) S.messages=[];
+        // Dedupe: a steer already rendered as a user row (e.g. a mid-turn reload
+        // pulled the persisted row into the window) must not be pushed twice.
+        const alreadyRendered=(typeof _steerIsRendered==='function')&&_steerIsRendered({id:_steerId,sessionId:sid});
+        const _hadPendingEntry=(window._steerPending||[]).some(s=>s&&!s.permanent&&s.sessionId===sid&&String(s.id)===_steerId);
+        let _steerRowAppended=false;
+        if(!alreadyRendered){
+          // Push the steer as a committed user row with both identity halves.
+          // display_kind='steer' attaches the yellow "Steer" marker;
+          // _steerIsRendered() uses session_id:steer_id, never text.
+          S.messages.push({role:'user',content:txt,display_kind:'steer',session_id:sid,steer_id:_steerId,_ts:Date.now()/1000});
+          _steerRowAppended=true;
+        }
+        // Joe steer bug #2 (2026-12-21): the steer's box must land at the CURRENT
+        // END of the live stream — inside the live turn's block sequence — so the
+        // agent's response to the steer follows it and text produced BEFORE the
+        // steer stays before it. Pushing the row into S.messages alone renders it
+        // before the whole live turn node (the live turn is appended after all
+        // persisted rows), which inverted the sequence: steer box first, then all
+        // the pre-steer text. The S.messages copy stays hidden while the live turn
+        // owns the stream (ui.js isPending guard); on settle the persisted row
+        // takes over at its server-side position.
+        let _steerInlineKey='';
+        try{
+          const _lt=document.getElementById('liveAssistantTurn');
+          const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
+          _steerInlineKey='';
+          if(_blocks){
+            const _key=_steerCompositeKey(sid,_steerId);
+            _steerInlineKey=_key;
+            if(_key&&!_blocks.querySelector('[data-steer-inline="'+_key+'"]')){
+              // Record the box's position as the count of .assistant-segment
+              // blocks present at promotion — segments are the stable unit
+              // across rebuilds (raw children count shifts as segments
+              // re-split, which pushed the box down). Restore after the
+              // Nth segment, never at the bottom. Also record the
+              // assistantText length at promotion (#9520): if no segment
+              // had rendered yet (segCount 0), the restore places the box
+              // by the text boundary instead of below all later text.
+              if(!window._steerInlineBoxes) window._steerInlineBoxes={};
+              let _steerOrderIndex=null;
+              try{
+                const _scene=typeof _projectLiveAnchorActivityScene==='function'?_projectLiveAnchorActivityScene():null;
+                const _orders=(_scene&&Array.isArray(_scene.activity_rows))?_scene.activity_rows.map(r=>Number(r.order_index)).filter(Number.isFinite):[];
+                if(_orders.length) _steerOrderIndex=Math.max(..._orders);
+              }catch(_){}
+              window._steerInlineBoxes[_key]={text:txt,segCount:_blocks.querySelectorAll('.assistant-segment').length,textLen:(typeof assistantText==='string'?assistantText.length:0),sessionId:sid,streamId:(typeof S!=='undefined'&&S.activeStreamId)||null,orderIndex:_steerOrderIndex,steerId:_steerId};
+              // Render exactly like a normal user prompt row (msg-row +
+              // msg-body + the small yellow Steer badge) — not a distinct
+              // bordered box (Joe: steers must show in the stream the same
+              // as a prompt).
+              const _box=document.createElement('div');
+              _box.className='msg-row steer-inline-box';
+              _box.dataset.role='user';
+              _box.dataset.steerInline=_key;
+              _box.dataset.steerStreamId=streamId;
+              if(_steerId)_box.dataset.steerId=_steerId;
+              if(_steerOrderIndex!==null) _box.setAttribute('data-steer-order-index',String(_steerOrderIndex));
+              const _badge=document.createElement('span');
+              _badge.className='steer-row-badge';
+              _badge.title='Delivered as an interruption (steer)';
+              _badge.textContent='Steer';
+              const _body=document.createElement('div');
+              _body.className='msg-body';
+              _body.textContent=txt;
+              _box.appendChild(_badge);
+              _box.appendChild(_body);
+              if(typeof appendScrollContent==='function'){
+                appendScrollContent(_blocks,_box,{follow:_nearBottomNow(),reveal:true,owner:_scrollOwner});
+              }
+              // Issue #9520: the steer is a display boundary. Reset at the
+              // current assistantText length, then eagerly create the fresh
+              // segment after the box. The next response token fills that
+              // segment instead of waiting for a later render/rebuild to do it.
+              if(typeof _resetAssistantSegment==='function'){ try{ _resetAssistantSegment(); }catch(_){} }
+              if(typeof ensureAssistantRow==='function'){ try{ ensureAssistantRow(true); }catch(_){} }
+              const _freshSegmentSeq=assistantRow&&assistantRow.getAttribute('data-live-segment-seq');
+              if(_freshSegmentSeq) _box.dataset.steerSegmentSeq=_freshSegmentSeq;
+            }
+          }
+        }catch(_){}
+        // Flag this steer as drain-promoted so _reappendSteerIndicator()
+        // removes it from the pending box now (and only now — persisted-row
+        // matches alone must not yank pending steers out).
+        try{
+          // Scope the drain flag by session and durable steer ID only.
+          const _drainKey=_steerCompositeKey(sid,_steerId);
+          if(!window._steerDrainPromotedIds) window._steerDrainPromotedIds=new Set();
+          if(_drainKey) window._steerDrainPromotedIds.add(_drainKey);
+        }catch(_){}
+        if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
+        else if(typeof renderMessages==='function'){ try{ renderMessages({preserveScroll:true}); }catch(_e){} }
+        // A reload/other-tab delivery may have no matching local pending entry.
+        // If no inline box owns the new row, explicitly paint it; promotion-only
+        // render scheduling would otherwise leave this page with an invisible row.
+        if(_steerRowAppended&&!_steerInlineKey&&!_hadPendingEntry&&typeof renderMessages==='function'){
+          try{ renderMessages({preserveScroll:true}); }catch(_e){}
+        }
+        // Promoted: the pending badge disappears (above) and the steer is
+        // now being acted on — show "Processing Steer N" once per second
+        // for ten seconds in the main stream, AFTER the final form
+        // (one steer at a time).
+        _steerProcessingCount++;
+        if(typeof _startSteerProcessing==='function') _startSteerProcessing(_steerProcessingCount, _steerInlineKey||'');
+        // Joe steer bug #3: keep a pinned reader glued to the live tail through the
+        // promo rebuild. The pre-delivery snapshot preserves the binary pin even if
+        // the rebuild resets live flags or the new row opens a large gap. A nested
+        // second rAF runs after the scheduled rebuild; use the existing tail-snap
+        // helper (or a deliberate Glide jump fallback), then recheck the recovered
+        // layout. Manual reader input after the snapshot is honored below.
+        if(_wasPinned){
+          requestAnimationFrame(()=>requestAnimationFrame(()=>{
+            try{
+              const _el=document.getElementById('messages');
+              const _streaming=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy));
+              const _scrollOwnerIsCurrent=()=>{
+                const ownsPane=typeof S!=='undefined'&&S&&S.session&&
+                  S.session.session_id===activeSid&&activeSid===_scrollOwner.sessionId&&S.activeStreamId===streamId;
+                const sourceOpen=!source||typeof source.readyState!=='number'||source.readyState===1;
+                return ownsPane&&sourceOpen&&_scrollContentOwnerIsCurrent(_scrollOwner);
+              };
+              if(!_el||!_streaming||!_scrollOwnerIsCurrent()) return;
+              if(!_steerScrollSnapshot&&!_canFollowMessageTail()) return;
+              if(!_steerScrollSnapshot&&_el.scrollHeight-_el.scrollTop-_el.clientHeight>250) return;
+              // A manual scroll after the snapshot is newer reader intent, not a
+              // reason to restore the old pinned position. Programmatic pin-flag
+              // resets do not change inputGeneration and remain correctable.
+              if(_steerScrollSnapshot&&typeof _messageScrollSnapshotInputChanged==='function'&&_messageScrollSnapshotInputChanged(_steerScrollSnapshot)) return;
+              const _readerIntent=(typeof _recentNonMessageScrollIntent==='function'&&_recentNonMessageScrollIntent())||
+                (typeof _recentMessageScrollIntent==='function'&&_recentMessageScrollIntent())||
+                (typeof _recentMessageTouchScrollIntent==='function'&&_recentMessageTouchScrollIntent())||
+                (typeof _recentMessageWheelIntent==='function'&&_recentMessageWheelIntent())||
+                (typeof _recentMessageKeyScrollIntent==='function'&&_recentMessageKeyScrollIntent());
+              if(_readerIntent) return;
+              // The pre-delivery snapshot says pinned; land on the real tail after
+              // the deferred layout instead of preserving a stale chase.
+              if(_steerScrollSnapshot&&typeof _snapToTailIfPinned==='function'){
+                _snapToTailIfPinned(_steerScrollSnapshot);
+              }else if(typeof _moveMessages==='function'){
+                const _moveOptions=_steerScrollSnapshot?
+                  {asBottom:true,instant:true,pin:true,owner:_scrollOwner,ownerIsCurrent:_scrollOwnerIsCurrent}:
+                  {asBottom:true,chase:true,pin:false,owner:_scrollOwner,ownerIsCurrent:_scrollOwnerIsCurrent};
+                _moveMessages(_el.scrollHeight-_el.clientHeight,_moveOptions);
+              }
+              if(typeof _scheduleBottomRecheck==='function') _scheduleBottomRecheck(_el,_scrollOwner,_scrollOwnerIsCurrent);
+            }catch(_){}
+          }));
+        }
       }catch(_){}
     });
 
@@ -7824,6 +8631,8 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(_bailOutOfTerminalEventsFromStaleStream(source) && !_streamFinalized){
         return;
       }
+      _stopProcessingPromptHeartbeat();
+      _stopSteerProcessing();
       if(_terminalStateReached || _streamFinalized){
         _closeSource(source);
         return;
@@ -7940,6 +8749,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     source.addEventListener('cancel',e=>{
       if(_bailOutOfTerminalEventsFromStaleStream(source)) return;
       _clearStreamEndRecovery();
+      _stopProcessingPromptHeartbeat();
       if(typeof _steerSettleTerminal==='function') _steerSettleTerminal(activeSid);
       _terminalStateReached=true;
       if(_persistTimer){clearTimeout(_persistTimer);_persistTimer=null;}
@@ -7987,6 +8797,45 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             : (typeof _messageUserUnpinned!=='undefined' && _messageUserUnpinned));
         S.session=sessionPayload;
         const _nextMsgs3018=(sessionPayload.messages||[]).filter(m=>m&&m.role);
+        // A terminal snapshot can omit a steer that was already promoted into
+        // the live stream. Preserve that committed row instead of letting the
+        // settled render delete it. Entries still pending in the composer must
+        // remain pending and must not be committed by this fallback.
+        const _previousMessages=Array.isArray(S.messages)?S.messages:[];
+        const _cancelText=m=>Array.isArray(m&&m.content)?m.content.map(p=>typeof p==='string'?p:(p&&p.text)||'').join(''):String((m&&m.content)||'');
+        const _cancelPending=typeof window._steerPendingList==='function'?window._steerPendingList():[];
+        const _pendingCancelKeys=new Set(_cancelPending
+          .filter(s=>s&&!s.permanent&&s.sessionId===activeSid)
+          .map(s=>_steerCompositeKey(s.sessionId,s.id))
+          .filter(Boolean));
+        const _promotedCancelKeys=new Set();
+        if(window._steerDrainPromotedIds) window._steerDrainPromotedIds.forEach(key=>{
+          if(typeof key==='string'&&key.startsWith(activeSid+':')) _promotedCancelKeys.add(key);
+        });
+        const _cancelRowKey=m=>_steerCompositeKey(m.session_id||m._session_id,m.steer_id);
+        const _promotedCancelSteers=new Set(_previousMessages.filter(m=>{
+          if(!m||m.role!=='user'||!m.steer_id) return false;
+          const key=_cancelRowKey(m);
+          const isSteer=m.display_kind==='steer'||_cancelText(m).includes('[OUT-OF-BAND USER MESSAGE')||_cancelText(m).includes('{STEER_MARKER');
+          return isSteer&&key&&(_promotedCancelKeys.has(key)||!_pendingCancelKeys.has(key));
+        }));
+        if(_promotedCancelSteers.size){
+          const _merged=[..._nextMsgs3018];
+          for(let _i=0;_i<_previousMessages.length;_i++){
+            const _m=_previousMessages[_i];
+            if(!_promotedCancelSteers.has(_m)) continue;
+            const _mKey=_cancelRowKey(_m);
+            const _existing=_merged.find(n=>n&&n.role==='user'&&n.steer_id&&_cancelRowKey(n)===_mKey);
+            if(_existing){
+              if(_existing.display_kind!=='steer') _existing.display_kind='steer';
+              continue;
+            }
+            _merged.splice(Math.min(_i,_merged.length),0,_m);
+          }
+          _nextMsgs3018.splice(0,_nextMsgs3018.length,..._merged);
+          sessionPayload.messages=_nextMsgs3018;
+          sessionPayload.message_count=Math.max(Number(sessionPayload.message_count)||0,_nextMsgs3018.length);
+        }
         if(typeof _adoptRegenerationRevision==='function')_adoptRegenerationRevision(sessionPayload);
         // A bounded cancel-recovery reload returns a tail window: keep the
         // Load-earlier paging gate honest, and refresh _oldestIdx BEFORE
@@ -8063,17 +8912,25 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   // (loadSession, _restoreSettledSession, external active-session poll,
   // SSE error recovery) replaces S.messages with fresh server data, those
   // fields are dropped and the usage badge / duration / gateway routing
-  // pill flashes-then-disappears. Carry them forward by matching messages
-  // on (role, timestamp, content prefix) — the same identity the renderer
-  // already uses for stable keys.
+  // pill flashes-then-disappears. Non-steer messages retain their existing
+  // role/timestamp/content-prefix carry-forward. Steer rows never use that
+  // generic text key: identified rows use sessionId:steerId, and rows missing
+  // either half are excluded rather than matched ambiguously.
   function _messageIdentityKey(m){
     if(!m||!m.role) return '';
-    const ts=m._ts||m.timestamp||'';
     let body='';
     if(typeof m.content==='string') body=m.content;
     else if(Array.isArray(m.content)){
-      try{ body=m.content.map(p=>(p&&typeof p==='object')?(p.text||p.input_text||'')||'':String(p||'')).join('').slice(0,160); }catch(_){ body=''; }
+      try{ body=m.content.map(p=>(p&&typeof p==='object')?(p.text||p.input_text||'')||'':String(p||'')).join(''); }catch(_){ body=''; }
     }
+    const isSteer=!!(m.display_kind==='steer'||m.steer_id||
+      body.includes('[OUT-OF-BAND USER MESSAGE')||body.includes('STEER_MARKER'));
+    if(isSteer){
+      const key=typeof _steerCompositeKey==='function'
+        ? _steerCompositeKey(m.session_id||m._session_id,m.steer_id) : null;
+      return key ? `steer:${key}` : '';
+    }
+    const ts=m._ts||m.timestamp||'';
     return `${m.role}|${ts}|${body.slice(0,160)}`;
   }
   const _EPHEMERAL_TURN_FIELDS=['_turnUsage','_turnDuration','_turnTps','_gatewayRouting','_statusCard','_anchor_stream_id','_anchor_activity_scene'];
@@ -8290,6 +9147,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       return returnStatus?'stale':false;
     }
     try{
+      // Persist the heartbeat log BEFORE fetching the durable tail, so the
+      // fetched session carries it (done/cancel permanence).
+      if(typeof window!=='undefined'&&typeof window._persistHeartbeatLog==='function') await window._persistHeartbeatLog(activeSid);
       // Bounded tail: a bare reload used to pull and re-redact the whole
       // transcript on every stream-end settle/reconnect recovery (#7310/#7625).
       // The Load-earlier paging gate is restored from the response below.
@@ -8384,6 +9244,32 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         const _resolvedMessages=_preserveCurrentTranscript
           ? [..._stagedMessages,..._currentVisibleMessages.slice(_truncatedRecovery?_stagedSuffixStart+_stagedMessages.length:_stagedMessages.length)]
           : _stagedMessages;
+        // Joe (2026-12-22): drain-promoted steer rows pushed into S.messages
+        // during the live turn must survive the settle fetch — the durable
+        // tail can race the agent's append, and replacing S.messages wholesale
+        // drops promoted steers on cancel. Carry forward any drain-promoted
+        // user rows missing from the fetched tail (before the last assistant
+        // row, so they precede the response).
+        try{
+          const _promotedKeys=new Set();
+          if(window._steerDrainPromotedIds) window._steerDrainPromotedIds.forEach(key=>{
+            if(typeof key==='string'&&key.startsWith(activeSid+':')) _promotedKeys.add(key);
+          });
+          const _settledRowKey=m=>_steerCompositeKey(m.session_id||m._session_id,m.steer_id);
+          // Carry forward only rows whose complete durable identity is in the
+          // active drain set. Same-text and bare-ID rows are not candidates.
+          const _missing=_currentMessages.filter(m=>{
+            if(!m||m.role!=='user'||!m.steer_id) return false;
+            const key=_settledRowKey(m);
+            return key&&_promotedKeys.has(key)
+              &&!_resolvedMessages.some(r=>r&&r.steer_id&&_settledRowKey(r)===key);
+          });
+          if(_missing.length){
+            const _lastAsstIdx=_resolvedMessages.map((m,i)=>({m,i})).filter(x=>x.m&&x.m.role==='assistant').pop();
+            const _insertAt=_lastAsstIdx?_lastAsstIdx.i:_resolvedMessages.length;
+            _resolvedMessages.splice(_insertAt,0,..._missing);
+          }
+        }catch(_){}
         S.messages=_filterRecoveryControlMessages(_resolvedMessages || []);
         _attachProjectedAnchorSceneToLastAssistant(S.messages);
         if(typeof _hydrateTodosFromSession==='function') _hydrateTodosFromSession(S.session);
@@ -8407,11 +9293,17 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           S.toolCalls=[];
         }
         if(isSessionViewed) _markSessionViewed(completedSid, session.message_count ?? S.messages.length);
-        // Expand render window so the settled render doesn't hide Activity.
-        if(typeof _messageRenderableMessageCount==='function'&&typeof _messageRenderWindowSize!=='undefined'){
-          _messageRenderWindowSize=Math.max(typeof _currentMessageRenderWindowSize==='function'?_currentMessageRenderWindowSize():50, _messageRenderableMessageCount());
-        }
-        syncTopbar();renderMessages({preserveScroll:true});
+        // Keep the render window bounded (issue #8989): no expansion to
+        // the full session on the settled render — older messages load
+        // via the "Load earlier" button only when the user scrolls up.
+        syncTopbar();
+        // Lift the isPending guard for drain-promoted steers carried forward
+        // above — otherwise their rows render hidden on cancel.
+        if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator(); }catch(_){} }
+        const _recSnap=typeof _captureMessageScrollSnapshot==='function'?_captureMessageScrollSnapshot():null;
+        renderMessages({preserveScroll:true});
+        _snapToTailIfPinned(_recSnap);
+        if(typeof window!=='undefined'&&typeof window._renderProcessingLog==='function') window._renderProcessingLog();
         if(typeof _restoreMessageRenderWindowAfterSettledRender==='function') _restoreMessageRenderWindowAfterSettledRender();
         if(typeof projectSessionArtifactsForOwner==='function') projectSessionArtifactsForOwner(completedSid);
       }
@@ -8425,6 +9317,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   }
 
   function _handleStreamError(source){
+    const streamScrollOwner = source && source.__streamScrollOwner ? source.__streamScrollOwner : null;
     if(_isActiveSession() && S.activeStreamId!==streamId){
       _closeSource(source);
       return;
@@ -8462,12 +9355,13 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       // their position (maintainer-reproduced bounce). Require near-bottom AND
       // not-unpinned. scrollToBottom() clears _messageUserUnpinned, so a genuine
       // follower stays pinned; only a manually-unpinned reader is spared.
-      const _wasFollowingAtDisconnect=((typeof _isMessagePaneNearBottom==='function')
+      const readFollowingIntent = () => ((typeof _isMessagePaneNearBottom==='function')
           ? _isMessagePaneNearBottom(1200)
           : true)
         && !((typeof _isMessageReaderUnpinned==='function')
           ? _isMessageReaderUnpinned()
           : (typeof _messageUserUnpinned!=='undefined' && _messageUserUnpinned));
+      const _wasFollowingAtDisconnect=readFollowingIntent();
       _flushReasoningToAnchor();
       _applyToAnchor('error',{
         status:'connection_lost',
@@ -8477,13 +9371,47 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       clearLiveToolCards();if(!assistantText)removeThinking();
       _ensureSingleTerminalStreamErrorMarker(S.messages);
       _attachProjectedAnchorSceneToLastAssistant(S.messages);
+      // Capture post-mutation transcript state: inserting our own error marker
+      // above is part of this continuation, not a competing transcript owner.
+      const recoveryContainer = typeof document !== 'undefined' && typeof document.getElementById==='function'
+        ? document.getElementById('messages') : null;
+      const recoveryMessages = S.messages;
+      const recoveryMessagesGeneration = typeof _messagesGeneration === 'number' ? _messagesGeneration : null;
+      const recoveryMessagesLength = Array.isArray(recoveryMessages) ? recoveryMessages.length : -1;
+      const recoveryLastMessage = recoveryMessagesLength >= 0 ? recoveryMessages[recoveryMessagesLength - 1] || null : null;
+      const recoveryInputGeneration = typeof _messageScrollInputGeneration === 'number' ? _messageScrollInputGeneration : null;
+      const recoveryJumpGeneration = typeof _messageJumpScrollGeneration === 'number' ? _messageJumpScrollGeneration : null;
+      const recoveryOwner = {
+        sessionId: streamScrollOwner ? streamScrollOwner.sessionId : activeSid,
+        loadGeneration: streamScrollOwner ? streamScrollOwner.loadGeneration : null,
+        streamId: streamScrollOwner ? streamScrollOwner.streamId : streamId,
+        source: streamScrollOwner ? streamScrollOwner.source : null,
+        messagesGeneration: recoveryMessagesGeneration,
+        container: recoveryContainer,
+        inputGeneration: recoveryInputGeneration,
+        jumpGeneration: recoveryJumpGeneration,
+        messages: recoveryMessages,
+        messagesLength: recoveryMessagesLength,
+        lastMessage: recoveryLastMessage
+      };
+      const canRefollowAfterRecovery = () => {
+        if(!streamScrollOwner || !recoveryContainer) return false;
+        if(source !== streamScrollOwner.source || streamScrollOwner.streamId !== streamId) return false;
+        // The full owner is revalidated by Glide's deferred retries as well as
+        // here. Re-read sticky reader intent immediately before movement.
+        return typeof _scrollContentOwnerIsCurrent === 'function' &&
+          _scrollContentOwnerIsCurrent(recoveryOwner) && readFollowingIntent();
+      };
       renderMessages({preserveScroll:true});
-      // If they were following the stream, force the viewport to the bottom after
-      // the recovery render so they see the interruption notice in place instead
-      // of being thrown back into the transcript. Readers who had scrolled up to
-      // read history are left where they were (the near-bottom guard above is
-      // false for them).
-      if(_wasFollowingAtDisconnect && typeof scrollToBottom==='function') scrollToBottom();
+      // If they were following the stream, use the owner-aware Glide API after
+      // the recovery render. Its deferred retries revalidate this full owner;
+      // readers who scrolled up during the render keep their position.
+      if(canRefollowAfterRecovery()){
+        if(_wasFollowingAtDisconnect && typeof _moveMessages==='function'){
+          const el=document.getElementById('messages');
+          if(el) _moveMessages(el.scrollHeight-el.clientHeight,{asBottom:true,owner:recoveryOwner,ownerIsCurrent:canRefollowAfterRecovery});
+        }
+      }
       _markSessionViewed(activeSid, S.messages.length);
     }else{
       if(typeof trackBackgroundError==='function'){
@@ -9267,8 +10195,16 @@ function _syncApprovalTranscriptSpace(card, opts) {
     messages.classList.remove("approval-collapsed");
     messages.style.removeProperty("--approval-card-height");
     messages.style.removeProperty("--approval-dock-height");
-    if (wasNearBottom && typeof scrollToBottom === "function" && typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(scrollToBottom);
+    if (wasNearBottom) {
+      // Glide to the new tail instead of an instant snap (same as the steer
+      // indicator): the card closing changes the viewport height, and an instant
+      // scrollToBottom() is a disorienting jump.
+      if (typeof _smoothFollowBottom === "function") {
+        _messageUserUnpinned = false; _scrollPinned = true; _nearBottomCount = 2;
+        _smoothFollowBottom(messages);
+      } else if (typeof scrollToBottom === "function" && typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(scrollToBottom);
+      }
     }
     return;
   }
@@ -9277,12 +10213,24 @@ function _syncApprovalTranscriptSpace(card, opts) {
   messages.classList.toggle("approval-collapsed", collapsed);
   const measure = () => {
     if (!card.classList.contains("visible")) return;
-    const target = collapsed ? card : (card.querySelector(".approval-inner") || card);
+    const currentMessages = $("messages");
+    if (!currentMessages) return;
+    const currentCollapsed = card.classList.contains("collapsed");
+    const currentUnpinned = typeof _messageUserUnpinned !== 'undefined' && _messageUserUnpinned;
+    const currentPinned = typeof _scrollPinned === 'undefined' ? true : _scrollPinned;
+    const recentIntent = typeof _recentNonMessageScrollIntent === "function" && _recentNonMessageScrollIntent();
+    const currentNearBottom = !currentUnpinned && currentPinned && !recentIntent && _approvalMessagesNearBottom(currentMessages);
+    const target = currentCollapsed ? card : (card.querySelector(".approval-inner") || card);
     const h = target && target.getBoundingClientRect().height;
     if (h > 0) {
-      messages.style.setProperty(collapsed ? "--approval-dock-height" : "--approval-card-height", Math.ceil(h + 24) + "px");
+      currentMessages.style.setProperty(currentCollapsed ? "--approval-dock-height" : "--approval-card-height", Math.ceil(h + 24) + "px");
     }
-    if (wasNearBottom && typeof scrollToBottom === "function") scrollToBottom();
+    if (currentNearBottom) {
+      if (typeof _smoothFollowBottom === "function") {
+        _messageUserUnpinned = false; _scrollPinned = true; _nearBottomCount = 2;
+        _smoothFollowBottom(currentMessages);
+      } else if (typeof scrollToBottom === "function") scrollToBottom();
+    }
   };
   if (opts.immediate) measure();
   if (typeof requestAnimationFrame === "function") requestAnimationFrame(measure);
@@ -10054,7 +11002,10 @@ function startSessionStream(sid) {
           ? _isSessionCurrentPane(sid)
           : (S.session && S.session.session_id === sid);
         if (!isCurrent) return;
-        if (S.activeStreamId) return;
+        // The optimistic send handoff is busy before activeStreamId is assigned.
+        // Do not force-reload the transcript in either busy handoff state; the
+        // live stream/renderer owns its updates and the idle reconcile can catch up.
+        if (S.busy || S.activeStreamId) return;
         const serverCount = Number(d.message_count);
         if (typeof _coalesceSessionUpdatedWhileRefreshHeld === 'function' && _coalesceSessionUpdatedWhileRefreshHeld(sid, serverCount)) return;
         // Re-check against our CURRENT known count — a concurrent load may have
@@ -10395,8 +11346,16 @@ function _syncClarifyTranscriptSpace(card, opts) {
     messages.classList.remove("clarify-collapsed");
     messages.style.removeProperty("--clarify-card-height");
     messages.style.removeProperty("--clarify-dock-height");
-    if (wasNearBottom && typeof scrollToBottom === "function" && typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(scrollToBottom);
+    if (wasNearBottom) {
+      // Glide to the new tail instead of an instant snap (same as the steer
+      // indicator): the card closing changes the viewport height, and an instant
+      // scrollToBottom() is a disorienting jump.
+      if (typeof _smoothFollowBottom === "function") {
+        _messageUserUnpinned = false; _scrollPinned = true; _nearBottomCount = 2;
+        _smoothFollowBottom(messages);
+      } else if (typeof scrollToBottom === "function" && typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(scrollToBottom);
+      }
     }
     return;
   }
@@ -10405,12 +11364,24 @@ function _syncClarifyTranscriptSpace(card, opts) {
   messages.classList.toggle("clarify-collapsed", collapsed);
   const measure = () => {
     if (!card.classList.contains("visible")) return;
-    const target = collapsed ? card : (card.querySelector(".clarify-inner") || card);
+    const currentMessages = $("messages");
+    if (!currentMessages) return;
+    const currentCollapsed = card.classList.contains("collapsed");
+    const currentUnpinned = typeof _messageUserUnpinned !== 'undefined' && _messageUserUnpinned;
+    const currentPinned = typeof _scrollPinned === 'undefined' ? true : _scrollPinned;
+    const recentIntent = typeof _recentNonMessageScrollIntent === "function" && _recentNonMessageScrollIntent();
+    const currentNearBottom = !currentUnpinned && currentPinned && !recentIntent && _clarifyMessagesNearBottom(currentMessages);
+    const target = currentCollapsed ? card : (card.querySelector(".clarify-inner") || card);
     const h = target && target.getBoundingClientRect().height;
     if (h > 0) {
-      messages.style.setProperty(collapsed ? "--clarify-dock-height" : "--clarify-card-height", Math.ceil(h + 24) + "px");
+      currentMessages.style.setProperty(currentCollapsed ? "--clarify-dock-height" : "--clarify-card-height", Math.ceil(h + 24) + "px");
     }
-    if (wasNearBottom && typeof scrollToBottom === "function") scrollToBottom();
+    if (currentNearBottom) {
+      if (typeof _smoothFollowBottom === "function") {
+        _messageUserUnpinned = false; _scrollPinned = true; _nearBottomCount = 2;
+        _smoothFollowBottom(currentMessages);
+      } else if (typeof scrollToBottom === "function") scrollToBottom();
+    }
   };
   if (opts.immediate) measure();
   if (typeof requestAnimationFrame === "function") requestAnimationFrame(measure);

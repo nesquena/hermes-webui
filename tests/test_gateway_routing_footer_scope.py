@@ -34,20 +34,15 @@ UI_JS_PATH = REPO / "static" / "ui.js"
 
 
 def _function_source(name: str) -> str:
-    """Extract a top-level ``function name(...)`` body from static/ui.js."""
+    """Extract a top-level ``function name(...)`` body from static/ui.js.
+
+    Uses the shared state-aware extractor (tests/_jsfn.function_body): the
+    rewritten renderMessages carries braces inside string/template literals,
+    which a naive brace counter misreads as body never closing."""
+    from tests._jsfn import function_body
+
     ui_js = UI_JS_PATH.read_text(encoding="utf-8")
-    start = ui_js.find(f"function {name}(")
-    assert start != -1, f"function {name}() not found in static/ui.js"
-    brace = ui_js.index("{", start)
-    depth = 0
-    for i in range(brace, len(ui_js)):
-        if ui_js[i] == "{":
-            depth += 1
-        elif ui_js[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return ui_js[start : i + 1]
-    raise AssertionError(f"function {name}() is unterminated")
+    return function_body(ui_js, name)
 
 
 _SCRIPT = r"""
@@ -252,6 +247,10 @@ const INFLIGHT = {};
 let _loadingSessionId = null;
 let _messageRenderWindowSid = null;
 let _messageUserUnpinned = false;
+// renderMessages' scroll-snapshot capture reads _scrollPinned (ui.js declares
+// it module-level with default true); the realm must have it or the extracted
+// body throws ReferenceError.
+let _scrollPinned = true;
 let _programmaticScroll = false;
 let _programmaticScrollSetAt = 0;
 let _sessionHtmlCacheSid = null;

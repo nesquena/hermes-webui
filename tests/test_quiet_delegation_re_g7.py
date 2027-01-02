@@ -43,33 +43,12 @@ NODE_BIN = str(NODE)
 
 def _function_source(name: str, source: str = "") -> str:
     src = source or UI_JS.read_text(encoding="utf-8")
-    marker = f"function {name}"
-    start = src.find(marker)
-    assert start != -1, f"{name} not found"
-    params = src.find("(", start)
-    assert params != -1
-    depth = 0
-    close = -1
-    for idx in range(params, len(src)):
-        if src[idx] == "(":
-            depth += 1
-        elif src[idx] == ")":
-            depth -= 1
-            if depth == 0:
-                close = idx
-                break
-    assert close != -1
-    brace = src.find("{", close)
-    assert brace != -1
-    depth = 0
-    for idx in range(brace, len(src)):
-        if src[idx] == "{":
-            depth += 1
-        elif src[idx] == "}":
-            depth -= 1
-            if depth == 0:
-                return src[start: idx + 1]
-    raise AssertionError(f"{name} body did not close")
+    # Shared state-aware extractor (tests/_jsfn.function_body): the rewritten
+    # renderMessages carries braces inside string/template literals, which a
+    # naive brace counter misreads as the body never closing.
+    from tests._jsfn import function_body
+
+    return function_body(src, name)
 
 
 _FN_DECL_RE = re.compile(r"\bfunction\s+([A-Za-z_$][\w$]*)\s*\(")

@@ -184,3 +184,169 @@ def test_initial_msg_limit_skips_orphan_trailing_tool_rows_without_match():
 
     assert [m["role"] for m in window] == ["user", "assistant"]
     assert offset == 0
+
+
+# --- steer preservation: the bounded window must never silently drop a steer ---
+
+def test_tail_window_extends_back_to_include_recent_steer():
+    """A steer delivered before the fixed-count tail is pulled back in.
+
+    The steer sits at index 1 of a 42-row current turn; a 30-row tail would
+    start at index 12 and drop it. The steer-aware walk lowers the start so the
+    steer survives. This is the bug where a long run ate the user's steer.
+    """
+    messages = [
+        {"role": "user", "content": "turn prompt"},
+        {"role": "user", "content": "mid-turn steer", "display_kind": "steer"},
+    ] + [
+        {"role": "assistant", "content": f"work {i}"} for i in range(40)
+    ]
+
+    window, offset = _message_window_for_display(messages, msg_limit=30)
+
+    assert offset == 1
+    assert any(m.get("display_kind") == "steer" for m in window)
+
+
+def test_steer_already_inside_window_leaves_start_unchanged():
+    """When the newest steer is already within the tail window, nothing moves."""
+    messages = [
+        {"role": "user", "content": "old prompt"},
+    ] + [
+        {"role": "assistant", "content": f"old work {i}"} for i in range(40)
+    ] + [
+        {"role": "user", "content": "new prompt"},
+        {"role": "user", "content": "recent steer", "display_kind": "steer"},
+        {"role": "assistant", "content": "recent work"},
+    ]
+
+    window, offset = _message_window_for_display(messages, msg_limit=5)
+
+    assert offset == 39
+    assert any(m.get("display_kind") == "steer" for m in window)
+
+
+def test_backward_paged_window_does_not_reach_past_the_cursor():
+    """Scrolled-back reader: the walk is anchored to ``msg_before`` and never
+    pulls a steer that sits beyond the cursor into an older page."""
+    messages = [
+        {"role": "user", "content": "prompt A"},
+        {"role": "assistant", "content": "answer A"},
+        {"role": "user", "content": "prompt B"},
+        {"role": "user", "content": "tail steer", "display_kind": "steer"},
+    ]
+
+    window, offset = _message_window_for_display(messages, msg_limit=2, msg_before=3)
+
+    assert not any(m.get("display_kind") == "steer" for m in window)
+    assert offset == 1
+
+
+def test_backward_paged_window_includes_steer_within_its_slice():
+    """Scrolled-back reader whose page contains a steer before the window start
+    still gets it pulled in, bounded by the turn start."""
+    messages = [
+        {"role": "user", "content": "prompt"},
+        {"role": "user", "content": "steer", "display_kind": "steer"},
+        {"role": "assistant", "content": "w0"},
+        {"role": "assistant", "content": "w1"},
+        {"role": "assistant", "content": "w2"},
+        {"role": "assistant", "content": "w3"},
+    ]
+
+    window, offset = _message_window_for_display(messages, msg_limit=2, msg_before=4)
+
+    assert offset == 1
+    assert any(m.get("display_kind") == "steer" for m in window)
+    assert len(window) == 3
+
+
+def test_steer_from_earlier_turn_is_pulled_in_within_reach():
+    """A steer from an earlier turn IS pulled in when it sits within the
+    bounded backward reach.
+
+    Mid-turn steers are persisted *before* the next real user prompt, so the
+    old turn-boundary rule ("stop at the last non-steer user row") classified
+    every one of them as an earlier turn and never widened for them — which
+    is exactly how a batch of steers got stranded outside the window and stuck
+    pending in the UI. The walk is now capped so it never re-pulls the whole
+    log, but it does rescue the recent cluster regardless of turn boundary."""
+    messages = [
+        {"role": "user", "content": "turn 1 prompt"},
+        {"role": "user", "content": "turn 1 steer", "display_kind": "steer"},
+        {"role": "assistant", "content": "turn 1 answer"},
+        {"role": "user", "content": "turn 2 prompt"},
+        {"role": "assistant", "content": "turn 2 work"},
+    ]
+
+    window, offset = _message_window_for_display(messages, msg_limit=2)
+
+    assert offset == 1
+    assert any(m.get("display_kind") == "steer" for m in window)
+
+
+def test_untyped_oob_marker_steer_also_preserved():
+    """A gateway-persisted steer can arrive untyped (display_kind empty) but with
+    the OOB marker intact; the walk must treat it as a steer too."""
+    messages = [
+        {"role": "user", "content": "turn prompt"},
+        {
+            "role": "user",
+            "content": "[OUT-OF-BAND USER MESSAGE] mid-turn steer [/OUT-OF-BAND USER MESSAGE]",
+        },
+    ] + [
+        {"role": "assistant", "content": f"work {i}"} for i in range(40)
+    ]
+
+    window, offset = _message_window_for_display(messages, msg_limit=30)
+
+    assert offset == 1
+    assert any(
+        m.get("role") == "user" and "[OUT-OF-BAND USER MESSAGE" in str(m.get("content", ""))
+        for m in window
+    )
+
+
+def test_batch_of_midturn_stranded_steers_all_rescued():
+    """Regression for the live "7 steers stuck pending" bug: a batch of steers
+    fired mid-turn sits below the render-window start. The old walk only ever
+    considered the single newest steer (and bailed on a turn-boundary test),
+    so every steer below the newest stayed stranded outside the window and stuck
+    pending in the UI. The bounded backward walk now drops the window start to
+    the oldest stranded steer, rescuing the whole cluster at once."""
+    messages = [{"role": "user", "content": "turn 1 prompt"}]
+    for i in range(5):
+        messages.append({"role": "assistant", "content": f"work {i}"})
+    # Mid-turn steers: persisted before the next real user prompt.
+    messages.append({"role": "user", "content": "steer A", "display_kind": "steer"})
+    messages.append({"role": "user", "content": "steer B", "display_kind": "steer"})
+    messages.append({"role": "user", "content": "steer C", "display_kind": "steer"})
+    for i in range(5):
+        messages.append({"role": "assistant", "content": f"work2 {i}"})
+    messages.append({"role": "user", "content": "turn 2 prompt"})
+    messages.append({"role": "assistant", "content": "turn 2 work"})
+
+    # msg_limit small enough that the base window start lands above the steers.
+    window, offset = _message_window_for_display(messages, msg_limit=4)
+
+    steer_contents = [m.get("content") for m in window if m.get("display_kind") == "steer"]
+    assert "steer A" in steer_contents
+    assert "steer B" in steer_contents
+    assert "steer C" in steer_contents
+
+
+def test_steer_walk_back_is_capped_never_repulls_whole_log():
+    """The bounded backward reach must not drag in a steer that sits further
+    back than the cap — a long history still paginates normally."""
+    # A steer far below the window start, beyond the 200-row reach.
+    messages = [{"role": "user", "content": "old steer", "display_kind": "steer"}]
+    messages += [{"role": "assistant", "content": f"filler {i}"} for i in range(250)]
+    messages.append({"role": "user", "content": "recent prompt"})
+
+    window, offset = _message_window_for_display(messages, msg_limit=10)
+
+    # The far-back steer must NOT be pulled in (it is beyond the cap); the
+    # window stays a bounded tail.
+    steer_contents = [m.get("content") for m in window if m.get("display_kind") == "steer"]
+    assert "old steer" not in steer_contents
+    assert offset >= len(messages) - 210  # window start never rewound past the cap

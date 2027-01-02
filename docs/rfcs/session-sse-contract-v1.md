@@ -246,7 +246,7 @@ gate rather than inventing values without source support.
 ## Authoritative emitted events (`/api/chat/stream`)
 
 These are the **real wire `event:` names** emitted by `api/streaming.py` today
-(24 names). Clients and docs must use this table — not the semantic draft above —
+(25 names). Clients and docs must use this table — not the semantic draft above —
 when integrating with the live chat SSE relay.
 
 | Wire name | Role |
@@ -272,7 +272,8 @@ when integrating with the live chat SSE relay.
 | `context_status` | Context window / usage status |
 | `goal` | Goal / plan card update |
 | `goal_continue` | Goal continuation signal |
-| `pending_steer_leftover` | Leftover steer text after interrupt |
+| `pending_steer_leftover` | Leftover steer text after terminal settlement — **one event per unhandled steer** (completion, cancel, and error preserve each remaining pending steer). The required browser payload is `{session_id, steer_id, text}`; consumers use `sessionId:steerId`, so a leftover or delete in one chat never affects another chat's steer. A payload missing either identity half is invalid for matching and must not be resolved by text. Gateway terminal/status payloads instead use `{pending_steer, pending_steer_session_id, pending_steer_id}`; the relay requires that complete pair to match the owning session before emitting the browser event. Ticketed transfers remain owned by their callers. |
+| `steer_delivered` | Steer accepted (`phase='acceptance'`, remains pending) or activated after the agent appends its standalone row (`phase='drain'`, promotes into the stream). The payload carries `session_id`, `steer_id`, `text`, and `phase`; a drain return value alone does not promote. |
 | `state_saved` | Durable state write acknowledgment |
 | `todo_state` | Todo / checklist panel update |
 

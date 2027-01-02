@@ -451,8 +451,8 @@ console.log(JSON.stringify({
             "150ms programmatic-scroll freshness window not found"
         assert 'function _freshProgrammaticScrollActive()' in JS, \
             "programmatic-scroll freshness helper not found"
-        assert 'if(_freshProgrammaticScrollActive()) return;' in JS, \
-            "scroll handler does not use the freshness helper"
+        assert 'if(_freshProgrammaticScrollActive() && !_recentMessageWheelIntent() && !_recentMessageTouchScrollIntent() && !_recentMessageKeyScrollIntent()) return;' in JS, \
+            "scroll handler does not use the freshness helper (with the reader-intent bypass)"
 
     def test_safety_valve_clears_stale_flag(self):
         """Run the production helper and verify it clears a 200ms-old flag and

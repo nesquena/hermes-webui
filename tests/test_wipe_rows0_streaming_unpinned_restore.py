@@ -25,7 +25,7 @@ silently drop the restore ahead of the fallback.
 """
 import json
 import pathlib
-import shutil
+from tests._jsfn import node_config
 import subprocess
 import tempfile
 
@@ -34,9 +34,9 @@ import pytest
 ROOT = pathlib.Path(__file__).parent.parent
 UI_JS_PATH = ROOT / "static" / "ui.js"
 UI_JS = UI_JS_PATH.read_text(encoding="utf-8")
-NODE = shutil.which("node")
+NODE, NODE_AVAILABLE = node_config()
 
-pytestmark = pytest.mark.skipif(NODE is None, reason="node not on PATH")
+pytestmark = pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 
 
 def _function_body(src: str, name: str) -> str:
@@ -214,3 +214,33 @@ def test_source_locks_unpinned_restore_precedes_scrollifpinned_fallback():
         "the unpinned-restore guard + restore call must precede the scrollIfPinned() "
         "fallback inside the S.activeStreamId branch"
     )
+
+
+def test_pinned_idle_render_arms_late_layout_settle_without_losing_chase():
+    """A pinned idle rebuild must arm the existing late-layout settle after both
+    the near-tail snap and the mid-glide restore. The chase stub proves the
+    mid-glide path still starts its continuous follower."""
+    scenario = r"""
+function _settleMessageScrollToBottom(force,explicit){ calls.push('settle'); }
+function _smoothFollowBottom(el){ calls.push('chase'); }
+function _reapplyBottomRelativeScrollAfterLayout(){ calls.push('reapply'); }
+global.document={getElementById:(id)=>id==='messages'?el:null};
+S.activeStreamId=null;
+_scrollPinned=true;
+_messageUserUnpinned=false;
+el.scrollHeight=1000;
+el.clientHeight=400;
+el.scrollTop=600;
+const near={top:600,bottom:0,pinned:true};
+_scrollAfterMessageRender(false,near);
+const nearCalls=calls.slice();
+calls.length=0;
+el.scrollTop=500;
+const mid={top:500,bottom:200,pinned:true};
+_scrollAfterMessageRender(false,mid);
+console.log(JSON.stringify({near:nearCalls,mid:calls,finalTop:el.scrollTop}));
+"""
+    m = json.loads(_run_node(_harness(SCROLL_HELPER, scenario)))
+    assert m["near"].count("settle") == 1, m
+    assert m["mid"].count("chase") == 1, m
+    assert m["mid"].count("settle") == 1, m

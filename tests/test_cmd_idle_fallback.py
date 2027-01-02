@@ -95,7 +95,7 @@ class TestIdleFallbackStructure:
     def test_steer_idle_branch_before_trySteer(self):
         """The idle fallback must appear BEFORE the _trySteer call so steer text
         is sent normally when there is nothing to steer."""
-        body = self._get_function_body("cmdSteer")
+        body = self._get_function_body("cmdSteer", window=1400)
         idle_idx = body.find("!S.busy")
         steer_idx = body.find("_trySteer")
         assert idle_idx >= 0, "cmdSteer must have an idle guard"
@@ -155,7 +155,7 @@ class TestBusyPathsStillWork:
 
     def test_steer_still_calls_trySteer_when_busy(self):
         """When S.busy && S.activeStreamId, cmdSteer must still call _trySteer."""
-        body = self._get_function_body("cmdSteer")
+        body = self._get_function_body("cmdSteer", window=1400)
         assert "_trySteer" in body
 
     def test_stop_command_unchanged(self):

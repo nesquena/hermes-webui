@@ -434,7 +434,7 @@ def test_active_stream_conflict_keeps_resolved_use_payload():
         %(normalize_goal_continuation_id)s
         %(take_restored_goal_continuation_id)s
         %(is_session_current_pane)s
-        const input = {value:'hello'};
+        const input = {value:'hello', style:{}};
         const queued = [];
         const S = {
           session:{session_id:'A',workspace:'/a',profile:'work',model:'model-a',model_provider:'provider-a',title:'A'},

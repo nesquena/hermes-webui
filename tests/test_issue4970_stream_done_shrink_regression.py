@@ -24,7 +24,7 @@ assert the second (historical) turn collapses while the just-settled one stays
 open for both pin states.
 """
 import json
-import shutil
+from tests._jsfn import node_config
 import subprocess
 import textwrap
 from pathlib import Path
@@ -34,6 +34,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 UI_JS = (ROOT / "static" / "ui.js").read_text(encoding="utf-8")
 MESSAGES_JS = (ROOT / "static" / "messages.js").read_text(encoding="utf-8")
+NODE, NODE_AVAILABLE = node_config()
 
 
 def _function_body(src: str, name: str) -> str:
@@ -88,7 +89,7 @@ def test_helper_and_token_threaded_through_render():
     assert "_disarmKeepSettledWorklogOpen()" in MESSAGES_JS
 
 
-@pytest.mark.skipif(shutil.which("node") is None, reason="node required for behavioral test")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node required for behavioral test")
 def test_just_settled_turn_stays_open_for_both_pin_states_history_collapses():
     """Only the just-settled turn stays open; it does so for pinned AND unpinned."""
     helper = _extract("_shouldKeepSettledWorklogOpenForStreamSettle")
@@ -117,7 +118,7 @@ def test_just_settled_turn_stays_open_for_both_pin_states_history_collapses():
         out.no_token = _shouldKeepSettledWorklogOpenForStreamSettle('');               // false
         console.log(JSON.stringify(out));
     """)
-    res = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)
+    res = subprocess.run([NODE, "-e", harness], capture_output=True, text=True, timeout=30)
     assert res.returncode == 0, res.stderr
     out = json.loads(res.stdout.strip())
     assert out["A_open_pinned"] is True, "just-settled turn must keep worklog open for pinned follower"
@@ -172,19 +173,27 @@ def test_stream_done_collapses_in_place_after_disarm_with_render_fallback():
     # only for followers to re-settle at the tail. This makes keep-open genuinely
     # one-frame for everyone.
     #
-    # Round 10 (#6385): capture the scroll snapshot from the LIVE DOM before arming
-    # keep-open, so the collapse render below anchors to the content the reader was
-    # actually viewing — not to a stale intermediate state where the worklog was
-    # temporarily expanded. The pre-capture variable must be defined before arm and
-    # threaded into the collapse pass as `_prescrollSnapshot`.
+    # Round 10 (#6385): capture the scroll snapshot from the LIVE DOM before the
+    # first settled render (the render that forces the worklog open), so the
+    # collapse render below anchors to the content the reader was actually
+    # viewing — not to a stale intermediate state where the worklog was
+    # temporarily expanded. The arm call is state-only (it sets
+    # _keepSettledWorklogOpenForStreamId; no DOM write), so its position
+    # relative to the capture does not change what the snapshot sees — the
+    # load-bearing ordering is capture BEFORE the first settled render.
     pre_capture_idx = MESSAGES_JS.index("_doneLiveScrollSnapshot")
-    arm_idx = MESSAGES_JS.index("_armKeepSettledWorklogOpen")
-    assert pre_capture_idx < arm_idx, (
-        "_doneLiveScrollSnapshot must be captured before _armKeepSettledWorklogOpen "
-        "to snapshot the live (not expanded-worklog) DOM positions."
+    first_settle_render_idx = MESSAGES_JS.index("syncTopbar();renderMessages({preserveScroll:true});")
+    assert pre_capture_idx < first_settle_render_idx, (
+        "_doneLiveScrollSnapshot must be captured before the first settled render "
+        "(the render that forces the worklog open) so the snapshot reflects the "
+        "live DOM the reader was viewing, not the expanded-worklog state."
     )
     disarm_idx = MESSAGES_JS.index("_disarmKeepSettledWorklogOpen()")
-    after = MESSAGES_JS[disarm_idx : disarm_idx + 1100]
+    # The collapse/fallback/follower-settle chain spans ~4.7k chars after disarm
+    # (in-place collapse, snapshot restore, fallback render, then the
+    # shouldFollowOnDone block's scrollToBottom re-settle); keep the window wide
+    # enough to cover the whole chain.
+    after = MESSAGES_JS[disarm_idx : disarm_idx + 5000]
     # #6414: the preferred collapse is now in-place. The old second full
     # transcript render remains only as a fail-closed fallback when the exact
     # settled Worklog cannot be identified or collapsed.
@@ -202,25 +211,22 @@ def test_stream_done_collapses_in_place_after_disarm_with_render_fallback():
         "if in-place collapse cannot prove it owns the exact settled Worklog, the "
         "STREAM_DONE handler must fall back to the old scroll-preserving render pass."
     )
-    # The follower re-settle (scrollToBottom) must come AFTER the collapse/fallback
-    # handling; otherwise a pinned follower can keep the forced-open DOM
-    # (scrollToBottom does not re-render).
+    # The follower re-settle uses the shared pinned-snapshot helper AFTER the
+    # collapse/fallback handling; it preserves the pre-render reader state and
+    # snaps only when that snapshot or the done follow state says follow.
     collapse_pos = after.index("_collapseJustSettledWorklogInPlace")
     fallback_pos = after.index("_renderMessagesWithScrollSnapshot")
     follow_pos = after.index("shouldFollowOnDone")
     assert collapse_pos < follow_pos, (
-        "the in-place collapse must run BEFORE the shouldFollowOnDone scrollToBottom() "
-        "so BOTH pinned and unpinned readers get the worklog collapsed; scrollToBottom() "
-        "alone does not re-render and would leave a pinned follower forced-open."
+        "the in-place collapse must run BEFORE the follower settle condition "
+        "so BOTH pinned and unpinned readers get the worklog collapsed."
     )
     assert fallback_pos < follow_pos, (
-        "the fallback render pass must also stay before shouldFollowOnDone so the "
-        "fail-closed path preserves the prior #5260 invariant."
+        "the fallback render pass must also stay before the follower settle condition."
     )
-    assert "scrollToBottom()" in after, (
-        "a pinned/near-bottom follower must scrollToBottom() after the collapse "
-        "handling to re-settle exactly at the tail."
-    )
+    snap_pos = after.index("_snapToTailIfPinned(_doneLiveScrollSnapshot)")
+    assert collapse_pos < snap_pos and fallback_pos < snap_pos
+    assert "shouldFollowOnDone" in after[follow_pos:snap_pos]
     # And the wrapper must exist and be scroll-preserving (capture → render →
     # restore same-frame), so the collapse height change is absorbed by the JS
     # restore rather than left to native scroll-anchoring (suppressed on mobile).
@@ -249,7 +255,7 @@ def test_in_place_settled_worklog_collapse_defers_rows_without_full_rebuild():
     assert "renderMessages(" not in body
 
 
-@pytest.mark.skipif(shutil.which("node") is None, reason="node required for behavioral test")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node required for behavioral test")
 def test_done_defers_live_dom_removal_but_other_terminal_paths_still_clear():
     """The normal done handoff must not expose an empty live-worklog frame.
 
@@ -260,7 +266,7 @@ def test_done_defers_live_dom_removal_but_other_terminal_paths_still_clear():
     """
     clear_live = _extract("clearLiveToolCards")
     done_start = MESSAGES_JS.index("source.addEventListener('done',e=>{")
-    done = MESSAGES_JS[done_start : done_start + 18000]
+    done = MESSAGES_JS[done_start:]
     harness = textwrap.dedent(f"""
         let removed = 0;
         let timerClears = 0;
@@ -279,7 +285,7 @@ def test_done_defers_live_dom_removal_but_other_terminal_paths_still_clear():
         const defaultCleared = {{removed, timerClears, intentClears, legacy: legacy.innerHTML, legacyDisplay: legacy.style.display}};
         console.log(JSON.stringify({{preserved, defaultCleared}}));
     """)
-    res = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)
+    res = subprocess.run([NODE, "-e", harness], capture_output=True, text=True, timeout=30)
     assert res.returncode == 0, res.stderr
     out = json.loads(res.stdout.strip())
     assert out["preserved"] == {
@@ -292,13 +298,15 @@ def test_done_defers_live_dom_removal_but_other_terminal_paths_still_clear():
     assert out["defaultCleared"]["removed"] == 2, "error/cancel cleanup must still remove live rows"
     assert out["defaultCleared"]["legacy"] == "", "default cleanup must still clear the legacy container"
     assert out["defaultCleared"]["legacyDisplay"] == "none", "legacy cleanup must hide the container"
-    assert "clearLiveToolCards({preserveDom:true})" in done, (
+    preserve_idx = done.index("clearLiveToolCards({preserveDom:true})")
+    settle_render_idx = done.index("syncTopbar();renderMessages({preserveScroll:true});")
+    assert preserve_idx < settle_render_idx, (
         "the normal done handler must preserve the visible live Worklog until its "
         "settled transcript render replaces it"
     )
 
 
-@pytest.mark.skipif(shutil.which("node") is None, reason="node required for behavioral test")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node required for behavioral test")
 def test_in_place_collapse_preserves_detail_disclosure_for_deferred_materialize():
     """A just-settled in-place collapse must preserve nested detail open state.
 
@@ -467,12 +475,12 @@ def test_in_place_collapse_preserves_detail_disclosure_for_deferred_materialize(
         assert.strictEqual(removedRows, false);
         console.log(JSON.stringify({{ok: true}}));
     """)
-    res = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)
+    res = subprocess.run([NODE, "-e", harness], capture_output=True, text=True, timeout=30)
     assert res.returncode == 0, res.stderr
     assert json.loads(res.stdout.strip()) == {"ok": True}
 
 
-@pytest.mark.skipif(shutil.which("node") is None, reason="node required for behavioral test")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node required for behavioral test")
 def test_prescroll_snapshot_bypasses_capture_no_option_fallback_still_captures():
     """Sentinel _prescrollSnapshot reaches restore without re-capture.
 
@@ -529,7 +537,7 @@ def test_prescroll_snapshot_bypasses_capture_no_option_fallback_still_captures()
             test3_usedCapture
         }}));
     """)
-    res = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)
+    res = subprocess.run([NODE, "-e", harness], capture_output=True, text=True, timeout=30)
     assert res.returncode == 0, res.stderr
     out = json.loads(res.stdout.strip())
     assert out["test1_usedPrescroll"] is True, (

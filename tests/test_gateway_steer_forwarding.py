@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from api import config, gateway_chat, streaming
-from tests.test_real_steer import _captured_response, _make_handler
+from tests.test_real_steer import _captured_response, _make_handler, _post_chat_steer
 
 
 class _GatewayStub(BaseHTTPRequestHandler):
@@ -63,13 +63,89 @@ def gateway(monkeypatch):
 
 def steer():
     h = _make_handler()
-    streaming._handle_chat_steer(h, {"session_id": "sid", "text": "go left"})
+    _post_chat_steer(h, {"session_id": "sid", "text": "go left"})
     return _captured_response(h)
 
 
 def test_gateway_steer_is_delivered_to_the_live_run(gateway):
     assert steer() == {"accepted": True, "fallback": None, "stream_id": "run"}
-    assert gateway.calls == [("/v1/runs/run_1/steer", {"input": "go left"}, "Bearer k3y")]
+    assert gateway.calls == [(
+        "/v1/runs/run_1/steer",
+        {"input": "go left", "session_id": "sid", "steer_id": "steer-test"},
+        "Bearer k3y",
+    )]
+
+
+def test_gateway_steer_forwards_composite_identity(gateway):
+    assert steer() == {"accepted": True, "fallback": None, "stream_id": "run"}
+    assert gateway.calls == [(
+        "/v1/runs/run_1/steer",
+        {"input": "go left", "session_id": "sid", "steer_id": "steer-test"},
+        "Bearer k3y",
+    )]
+
+
+def test_socket_steer_forwards_composite_identity_and_refuses_incomplete_identity(monkeypatch):
+    from api import gateway_sessions
+
+    calls = []
+
+    def control(run_id, action, **params):
+        calls.append((run_id, action, params))
+        return {"status": "queued"}
+
+    monkeypatch.setattr(gateway_sessions, "control", control)
+    accepted = gateway_chat.steer_gateway_run(
+        "session:run_123", "go left", "http://gateway", "k3y",
+        session_id="sid", steer_id="steer-test",
+    )
+    assert accepted == gateway_chat.GATEWAY_STEER_ACCEPTED
+    assert calls == [(
+        "session:run_123", "steer",
+        {"text": "go left", "session_id": "sid", "steer_id": "steer-test"},
+    )]
+
+    for identity in ({"session_id": "sid"}, {"steer_id": "steer-test"}):
+        assert gateway_chat.steer_gateway_run(
+            "session:run_123", "go left", "http://gateway", "k3y", **identity
+        ) == gateway_chat.GATEWAY_STEER_REFUSED
+    assert len(calls) == 1
+
+
+def test_gateway_relay_requires_complete_composite_identity():
+    events = []
+    gateway_chat._relay_gateway_pending_steer(
+        "sid",
+        {
+            "event": "run.completed",
+            "pending_steer": "go left",
+            "pending_steer_session_id": "sid",
+            "pending_steer_id": "steer-42",
+        },
+        lambda e, d: events.append((e, d)),
+    )
+    assert events == [(
+        "pending_steer_leftover",
+        {"session_id": "sid", "steer_id": "steer-42", "text": "go left"},
+    )]
+
+
+def test_gateway_relay_fails_closed_without_complete_identity():
+    events = []
+    for payload in (
+        {"pending_steer": "go left"},
+        {"pending_steer": "go left", "pending_steer_id": "steer-42"},
+        {"pending_steer": "go left", "pending_steer_session_id": "sid"},
+        {
+            "pending_steer": "go left",
+            "pending_steer_session_id": "other",
+            "pending_steer_id": "steer-42",
+        },
+    ):
+        gateway_chat._relay_gateway_pending_steer(
+            "sid", payload, lambda e, d: events.append((e, d))
+        )
+    assert events == []
 
 
 @pytest.mark.parametrize("status,body", [
@@ -159,7 +235,9 @@ def test_send_phase_failure_wrapped_in_urlerror_is_uncertain(gateway, monkeypatc
     deadline = time.monotonic() + 5
     while not gateway.calls and time.monotonic() < deadline:  # stub thread records asynchronously
         time.sleep(0.01)
-    assert gateway.calls[0][1] == {"input": "go left"}
+    assert gateway.calls[0][1] == {
+        "input": "go left", "session_id": "sid", "steer_id": "steer-test"
+    }
 
 
 def test_dns_failure_keeps_the_queue_fallback(gateway, monkeypatch):
@@ -181,9 +259,20 @@ def test_uncertain_steer_keeps_the_draft_in_the_browser():
 def test_live_relay_replays_unconsumed_gateway_steer(event):
     events = []
     gateway_chat._relay_gateway_pending_steer(
-        "sid", {"event": event, "pending_steer": "go left"}, lambda e, d: events.append((e, d)))
+        "sid",
+        {
+            "event": event,
+            "pending_steer": "go left",
+            "pending_steer_session_id": "sid",
+            "pending_steer_id": "steer-test",
+        },
+        lambda e, d: events.append((e, d)),
+    )
     gateway_chat._relay_gateway_pending_steer("sid", {"event": event}, lambda e, d: events.append((e, d)))
-    assert events == [("pending_steer_leftover", {"session_id": "sid", "text": "go left"})]
+    assert events == [(
+        "pending_steer_leftover",
+        {"session_id": "sid", "steer_id": "steer-test", "text": "go left"},
+    )]
     src = __import__("inspect").getsource(gateway_chat._relay_gateway_run_events)
     block = src[src.index(f'if payload_event == "{event}":'):]
     assert block.split("\n")[1].strip() == "_relay_gateway_pending_steer(session_id, payload, put_gateway_event)"
@@ -193,7 +282,10 @@ def test_live_relay_replays_unconsumed_gateway_steer(event):
 def test_reattach_status_replays_unconsumed_gateway_steer(monkeypatch, state):
     events = []
     monkeypatch.setattr(gateway_chat, "_get_gateway_run_status",
-                        lambda *a: {"status": state, "output": "ok", "pending_steer": "go left"})
+                        lambda *a: {
+                            "status": state, "output": "ok", "pending_steer": "go left",
+                            "pending_steer_session_id": "sid", "pending_steer_id": "steer-test",
+                        })
     monkeypatch.setattr(gateway_chat, "update_active_run", lambda *a, **k: None)
     monkeypatch.setattr("api.route_approvals.settle_gateway_pending_run", lambda *a, **k: None)
     # The cancelled lane also persists the turn (covered by test_gateway_events_watchdog_7978).
@@ -207,7 +299,10 @@ def test_reattach_status_replays_unconsumed_gateway_steer(monkeypatch, state):
     finally:
         gateway_chat._STREAM_RUN_IDS.pop("rs", None)
         gateway_chat._STREAM_RUN_LIFECYCLE.pop("rs", None)
-    assert events[0] == ("pending_steer_leftover", {"session_id": "sid", "text": "go left"})
+    assert events[0] == (
+        "pending_steer_leftover",
+        {"session_id": "sid", "steer_id": "steer-test", "text": "go left"},
+    )
 
 
 def test_uncertain_steer_warning_is_translated_in_every_non_english_locale():
@@ -238,10 +333,15 @@ def test_status_settle_after_events_eof_replays_unconsumed_gateway_steer(state):
 
     harness = run_turn(
         urlopen_script=[partial_delta("Hello", seq=0)],
-        status_script=[{"status": state, "output": "done", "pending_steer": "go left"}],
+        status_script=[{
+            "status": state, "output": "done", "pending_steer": "go left",
+            "pending_steer_session_id": "sess-watchdog-harness", "pending_steer_id": "steer-test",
+        }],
     )
     leftovers = [d for e, d in harness["events"] if e == "pending_steer_leftover"]
-    assert leftovers == [{"session_id": "sess-watchdog-harness", "text": "go left"}], harness["events"]
+    assert leftovers == [{
+        "session_id": "sess-watchdog-harness", "steer_id": "steer-test", "text": "go left"
+    }], harness["events"]
 
 
 def test_status_settle_without_pending_steer_emits_no_leftover():

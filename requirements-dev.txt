@@ -21,3 +21,13 @@ python-pptx
 # ruamel.yaml: the YAML fallback used when WebUI runs inside a Hermes Agent managed
 # environment that has no PyYAML (api/yaml_compat.py). Installed here so its tests run.
 ruamel.yaml>=0.18
+# Agent-side modules the /api/commands/exec tests import from the Hermes agent home
+# (tools.mcp.manager -> psutil; the agent-command path -> requests). Installed here so
+# tests/test_commands_endpoint.py's requires_agent_modules tests run under the
+# documented ./scripts/test.sh entry point instead of 500-ing on ModuleNotFoundError.
+psutil>=5.9
+requests
+# openai SDK: tests/test_title_reasoning_leaks.py's SDK-classification tests
+# pytest.importorskip it (and pull httpx with it), so without this they skip
+# silently instead of verifying the error-classification path.
+openai

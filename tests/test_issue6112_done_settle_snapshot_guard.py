@@ -414,6 +414,11 @@ def _listener_settle_harness(prev_messages: str, done_session: str, final_answer
         "function msgContent(m){return (m && m.content)||'';}",
         "function _isPreservedCompressionTaskListMarkerOnlyText(t){return /active task list was preserved/i.test(String(t||''));}",
         textwrap.dedent(f"""
+            // The done listener seeds steer tombstones and applies the steer
+            // delete filter through `window` exports (commands.js); a bare node
+            // realm has no window. An empty object keeps those reads inert —
+            // neither export is under test here.
+            const window = {{}};
             const S = {{ messages: {prev_messages} }};
             const d = {{ session: {done_session} }};
             let _doneFinalAnswer = {json.dumps(final_answer)};

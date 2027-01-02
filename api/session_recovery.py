@@ -103,9 +103,15 @@ def _effective_session_payload(p: Path) -> dict | None:
     if not isinstance(data, dict) or not isinstance(data.get('messages'), list):
         return None
     try:
-        from api.models import _deduplicate_exact_stable_messages
+        from api.models import (
+            _deduplicate_exact_stable_messages,
+            _deduplicate_steer_replay_messages,
+        )
 
         guarded_messages, _removed = _deduplicate_exact_stable_messages(data['messages'])
+        guarded_messages, _steer_removed = _deduplicate_steer_replay_messages(
+            guarded_messages, data.get("session_id") or data.get("_session_id")
+        )
     except Exception as exc:
         logger.debug("replay guard failed while reading recovery payload %s", p, exc_info=True)
         raise _ReplayGuardUnavailable(str(p)) from exc

@@ -3216,6 +3216,8 @@ def _settle_result_messages(
         msg_text,
         source=source,
         verification_nudge_provenance=verification_nudge_provenance,
+        deleted_steers=getattr(session, 'deleted_steers', None),
+        session_id=getattr(session, 'session_id', None),
     )
     trusted_agent_input = (
         active_turn_identity.get('trusted_agent_input_text')
@@ -5525,6 +5527,74 @@ def _message_text(value) -> str:
                 parts.append(_message_content_part_text(p))
         return _strip_thinking_markup('\n'.join(parts).strip())
     return _strip_thinking_markup(str(value or '').strip())
+
+
+def _is_steer_row(message):
+    """Whether a row is a steer, without treating its text as its identity."""
+    return bool(
+        isinstance(message, dict)
+        and message.get('role') == 'user'
+        and (
+            message.get('display_kind') == 'steer'
+            or '[OUT-OF-BAND USER MESSAGE' in _message_text(message.get('content'))
+        )
+    )
+
+
+def _steer_composite_identity(session_id, steer_id):
+    """Return the only valid steer identity: ``sessionId:steerId``.
+
+    Missing session or steer IDs invalidate the key.  In particular, two
+    ID-less rows must never compare equal, and a bare steer ID must never be
+    used across sessions.
+    """
+    if session_id is None or isinstance(session_id, bool) or not str(session_id).strip():
+        return None
+    if steer_id is None or isinstance(steer_id, bool) or not str(steer_id).strip():
+        return None
+    return f"{str(session_id).strip()}:{str(steer_id).strip()}"
+
+
+def _steer_display_occurrence_key(message, session_id):
+    """Return ``(steer, sessionId:steerId)`` using explicit session context.
+
+    ``session_id`` is mandatory at this boundary.  A row's explicit owner wins
+    when both are supplied; a missing/None caller context never falls back to
+    the row or to the visible session.
+    """
+    if not _is_steer_row(message):
+        return None
+    if session_id is None or isinstance(session_id, bool) or not str(session_id).strip():
+        return None
+    row_session_id = message.get('session_id') or message.get('_session_id')
+    if row_session_id is not None:
+        session_id = row_session_id
+    identity = _steer_composite_identity(session_id, message.get('steer_id'))
+    return ('steer', identity) if identity is not None else None
+
+
+def _is_deleted_steer_row(m, deleted_set, session_id) -> bool:
+    """Match deletion only by the session-scoped durable steer identity."""
+    if not deleted_set or not _is_steer_row(m):
+        return False
+    if session_id is None or isinstance(session_id, bool) or not str(session_id).strip():
+        return False
+    row_session_id = m.get('session_id') or m.get('_session_id')
+    if row_session_id is not None:
+        session_id = row_session_id
+    identity = _steer_composite_identity(session_id, m.get('steer_id'))
+    return identity is not None and identity in deleted_set
+
+
+def _drop_deleted_steer_rows(messages, deleted_steers, session_id):
+    """Drop rows deleted by their session-scoped durable steer ID."""
+    deleted_set = set(deleted_steers or [])
+    if not deleted_set:
+        return list(messages or [])
+    return [
+        message for message in messages or []
+        if not _is_deleted_steer_row(message, deleted_set, session_id)
+    ]
 
 
 def _assistant_content_part_is_tool_use(part) -> bool:
@@ -8197,9 +8267,23 @@ def _unwrap_steer_row_oob_marker(message: dict) -> None:
     """
     if not isinstance(message, dict):
         return
-    if message.get('role') != 'user' or message.get('display_kind') != 'steer':
+    if message.get('role') != 'user':
+        return
+    # Typed steer row, OR an untyped user row whose content carries the OOB steer marker
+    # (gateway-persisted steers sometimes arrive with display_kind=None but the marker is intact).
+    dk = message.get('display_kind')
+    if dk not in ('steer', None, ''):
         return
     content = message.get('content')
+    # For untyped rows, only proceed if the content actually has the steer marker.
+    if not dk:
+        text = content if isinstance(content, str) else (
+            content[0].get('text', '') if isinstance(content, list) and len(content) == 1
+            and isinstance(content[0], dict) and content[0].get('type') == 'text' else '')
+        if not isinstance(text, str) or '[OUT-OF-BAND USER MESSAGE' not in text:
+            return
+        # Tag it so downstream consumers see it as a steer.
+        message['display_kind'] = 'steer'
     if isinstance(content, str):
         unwrapped = _unwrap_single_oob_frame(content)
         if unwrapped is not None:
@@ -10418,10 +10502,14 @@ def _session_context_messages(session):
     return session.messages or []
 
 
-def _message_identity(msg):
+def _message_identity(msg, session_id=None):
     if not isinstance(msg, dict):
         return None
     role = str(msg.get('role') or '')
+    if role == 'user' and _is_steer_row(msg):
+        # Steer identity is never a normalized text key.  Unidentified rows
+        # deliberately return None so dedup cannot erase one of them.
+        return _steer_display_occurrence_key(msg, session_id)
     content = msg.get('content', '')
     text = _message_text(content)
     if role == 'user':
@@ -12050,6 +12138,8 @@ def _merge_display_messages_after_agent_result(
     msg_text,
     source: str = "webui",
     verification_nudge_provenance=None,
+    deleted_steers=None,
+    session_id=None,
 ):
     """Keep UI transcript durable while allowing model context to compact.
 
@@ -12084,7 +12174,7 @@ def _merge_display_messages_after_agent_result(
     _deduped_rev = []
     for m in reversed(previous_display):
         if isinstance(m, dict) and m.get('_partial'):
-            key = _message_identity(m)
+            key = _message_identity(m, session_id)
             if key is not None:
                 if key in _partial_seen:
                     continue
@@ -12124,7 +12214,9 @@ def _merge_display_messages_after_agent_result(
     previous_context = _drop_synthetic_control_messages(previous_context)
     result_messages = _drop_synthetic_control_messages(result_messages)
     if not result_messages:
-        return previous_display
+        # Even with no agent delta, honor ID-scoped user deletions.  Legacy
+        # handled rows are not stamped or matched by their text here.
+        return _drop_deleted_steer_rows(previous_display, deleted_steers, session_id)
     active_turn_row_index = _find_active_turn_checkpoint_index(
         result_messages, previous_context, _active_turn_identity, msg_text,
     )
@@ -12185,7 +12277,7 @@ def _merge_display_messages_after_agent_result(
                 previous_context,
             )
         )
-        _display_id_set = {_message_identity(m) for m in previous_display}
+        _display_id_set = {_message_identity(m, session_id) for m in previous_display}
         # A context tool row whose durable row is already displayed is the same
         # row (e.g. an Agent-pruned summary of the visible full output), never
         # a context-only turn, regardless of how its content was rewritten.
@@ -12195,7 +12287,7 @@ def _merge_display_messages_after_agent_result(
         for m in previous_display:
             _durable = _durable_tool_row_identity(m)
             if _durable is not None:
-                _display_identity_by_durable_tool_row.setdefault(_durable, _message_identity(m))
+                _display_identity_by_durable_tool_row.setdefault(_durable, _message_identity(m, session_id))
 
         def _is_displayed_native_image_context_row(m):
             return (
@@ -12210,7 +12302,7 @@ def _merge_display_messages_after_agent_result(
             return _display_identity_by_durable_tool_row.get(_durable)
 
         _context_id_set = {
-            _message_identity(m)
+            _message_identity(m, session_id)
             for m in previous_context
             if not _is_displayed_native_image_context_row(m)
             if _displayed_durable_tool_twin_identity(m) is None
@@ -12226,11 +12318,11 @@ def _merge_display_messages_after_agent_result(
                     continue
                 _twin_identity = _displayed_durable_tool_twin_identity(m)
                 context_keys.append(
-                    _twin_identity if _twin_identity is not None else _message_identity(m)
+                    _twin_identity if _twin_identity is not None else _message_identity(m, session_id)
                 )
             # Precompute display keys once; avoids repeated json.dumps calls inside
             # the inner any() loop (was O(D²·C) — see perf fix below).
-            _display_keys = [_message_identity(m) for m in previous_display]
+            _display_keys = [_message_identity(m, session_id) for m in previous_display]
             # Multiset mirror of context_keys[_cursor:] kept in sync as _cursor
             # advances. Enables O(1) membership tests in the any() check instead
             # of an O(N) list scan, while preserving EXACT list-slice semantics:
@@ -12338,7 +12430,7 @@ def _merge_display_messages_after_agent_result(
             )
         current_user_key = _message_identity({'role': 'user', 'content': msg_text})
         current_user_in_candidates = any(
-            _message_identity(m) == current_user_key or _looks_like_current_user_turn(m, msg_text)
+            _message_identity(m, session_id) == current_user_key or _looks_like_current_user_turn(m, msg_text)
             for m in candidates
         )
         assistant_or_tool_only_candidates = bool(candidates) and all(
@@ -12378,10 +12470,17 @@ def _merge_display_messages_after_agent_result(
         candidates = turn_candidates
 
     merged = previous_display[:]
-    seen = {_message_identity(m) for m in merged}
+    # Durable rows already carry steer_id.  Never infer IDs from transcript
+    # text during settlement; an old handled row cannot identify a new send.
+    seen = {_message_identity(m, session_id) for m in merged}
+    seen_steer_occurrences = {
+        occurrence_key
+        for m in merged
+        if (occurrence_key := _steer_display_occurrence_key(m, session_id)) is not None
+    }
     current_user_key = _message_identity({'role': 'user', 'content': msg_text})
     current_user_in_candidates = any(
-        _message_identity(m) == current_user_key or _looks_like_current_user_turn(m, msg_text)
+        _message_identity(m, session_id) == current_user_key or _looks_like_current_user_turn(m, msg_text)
         for m in candidates
     )
     current_user_already_checkpointed = (
@@ -12471,14 +12570,15 @@ def _merge_display_messages_after_agent_result(
                 _mark_active_turn_checkpoint(existing, _active_turn_identity)
                 continue
             msg = display_row
-        key = _message_identity(msg)
+        key = _message_identity(msg, session_id)
+        steer_occurrence_key = _steer_display_occurrence_key(msg, session_id)
         is_current_user_turn = _looks_like_current_user_turn(msg, msg_text)
         if (
             not is_active_image_row
             and ((key is not None and key == current_user_key) or is_current_user_turn)
             and merged
             and (
-                _message_identity(merged[-1]) == current_user_key
+                _message_identity(merged[-1], session_id) == current_user_key
                 or _looks_like_current_user_turn(merged[-1], msg_text)
             )
         ):
@@ -12504,7 +12604,7 @@ def _merge_display_messages_after_agent_result(
             and isinstance(msg, dict)
             and msg.get('role') == 'assistant'
             and merged
-            and _message_identity(merged[-1]) == key
+            and _message_identity(merged[-1], session_id) == key
         ):
             # Some provider/result replay paths can include the same assistant
             # message twice in the current delta. Treat only adjacent identity
@@ -12512,6 +12612,16 @@ def _merge_display_messages_after_agent_result(
             # user turns remain visible.
             continue
         if _is_context_compression_marker(msg) and key is not None and key in seen:
+            continue
+        if (
+            steer_occurrence_key is not None
+            and steer_occurrence_key in seen_steer_occurrences
+        ):
+            # A steer already persisted in the display must not be re-appended
+            # by the settlement merge. The merge races the Stop/cancel path,
+            # which also writes steers; without this gate the same steer lands
+            # twice (observed as idx963 + idx968 in session 9661b053f890).
+            # Match the durable occurrence, not just an older identical label.
             continue
         display_msg = msg
         if (
@@ -12527,7 +12637,70 @@ def _merge_display_messages_after_agent_result(
         merged.append(copy.deepcopy(display_msg))
         if key is not None:
             seen.add(key)
-    return merged
+        if steer_occurrence_key is not None:
+            seen_steer_occurrences.add(steer_occurrence_key)
+    # Drop ID-deleted rows, then deduplicate only durable steer IDs.  An
+    # unidentified legacy row is left alone: guessing its identity from text
+    # could delete or reorder a different, newer steer with the same label.
+    merged = _drop_deleted_steer_rows(merged, deleted_steers, session_id)
+    _seen_steers = set()
+    _deduped = []
+    for _i, m in enumerate(merged):
+        occurrence_key = _steer_display_occurrence_key(m, session_id)
+        if occurrence_key is not None:
+            if occurrence_key in _seen_steers:
+                continue
+            _seen_steers.add(occurrence_key)
+        _deduped.append(m)
+    # Joe's order bug: a new prompt can be appended to the agent context
+    # while the previous turn is still draining its steers, so the merge
+    # can place the newest user row BEFORE the previous turn's steer
+    # rows. Everything from the previous prompt must stay ahead of the
+    # newest prompt. Move steer rows after the current user row that
+    # already existed in previous_display (previous turn's steers) to
+    # just before it, preserving their order. Steers from this turn
+    # (not in previous_display) stay after the prompt.
+    _prev_steer_keys = {
+        occurrence_key
+        for m in (previous_display or [])
+        if (occurrence_key := _steer_display_occurrence_key(m, session_id)) is not None
+    }
+    _cur_idx = next(
+        (i for i, m in enumerate(_deduped)
+         if _active_turn_token_matches(m, _active_turn_identity)),
+        None,
+    )
+    if _cur_idx is None:
+        # Repeated prompts must anchor on the ACTIVE turn, not the first
+        # historical row with the same text.
+        _cur_idx = _looks_like_current_user_turn_scan(_deduped, msg_text)
+    if _cur_idx is None and current_user_key is not None:
+        _cur_idx = next(
+            (i for i in range(len(_deduped) - 1, -1, -1)
+             if _message_identity(_deduped[i], session_id) == current_user_key),
+            None,
+        )
+    if _cur_idx is not None and _prev_steer_keys:
+        _moved = []
+        _kept = []
+        for i, m in enumerate(_deduped):
+            if i > _cur_idx and isinstance(m, dict) and m.get('role') == 'user' \
+               and (m.get('display_kind') == 'steer'
+                    or '[OUT-OF-BAND USER MESSAGE' in _message_text(m.get('content'))) \
+               and _steer_display_occurrence_key(m, session_id) in _prev_steer_keys:
+                _moved.append(m)
+            else:
+                _kept.append(m)
+        if _moved:
+            _insert_at = next(
+                (i for i, m in enumerate(_kept)
+                 if isinstance(m, dict) and m.get('role') == 'user'
+                 and (_message_identity(m, session_id) == current_user_key
+                      or _looks_like_current_user_turn(m, msg_text))),
+                len(_kept),
+            )
+            _deduped = _kept[:_insert_at] + _moved + _kept[_insert_at:]
+    return _deduped
 
 
 def _stamp_missing_message_timestamps(messages, *, now: float | None = None) -> int:
@@ -14641,6 +14814,374 @@ def _refresh_cached_agent_primary_runtime_snapshot(agent) -> None:
             rt['is_anthropic_oauth'] = getattr(agent, '_is_anthropic_oauth')
 
 
+def _handoff_pending_steers(old_agent, candidate, session_id):
+    """Move pending steers between agents using explicit session identity."""
+    if old_agent is None or old_agent is candidate:
+        return 0
+    if not callable(getattr(candidate, "steer", None)):
+        return 0
+    _convert_legacy_pending_steers(old_agent, session_id)
+    _parts = _steer_pending_parts(old_agent)
+    moved = 0
+    moved_indices = set()
+    for index, part in enumerate(_parts):
+        text = _steer_part_text(part)
+        steer_id = _steer_part_steer_id(part, session_id)
+        if not text or not steer_id:
+            continue
+        ticket = _steer_part_control_ticket(part)
+        voice = part.get('voice') if isinstance(part, dict) else getattr(part, 'voice', None)
+        try:
+            accepted, _ = _enqueue_webui_steer(
+                candidate, text, session_id, steer_id, ticket=ticket, voice=voice
+            )
+            if accepted:
+                moved += 1
+                moved_indices.add(index)
+        except Exception:
+            pass
+    if moved_indices:
+        try:
+            from agent.interrupt_control import _ic_lock, _set_steer_parts, _steer_parts
+            moved_part_ids = {id(_parts[index]) for index in moved_indices}
+            with _ic_lock(old_agent, '_pending_steer_lock'):
+                _set_steer_parts(
+                    old_agent,
+                    [part for part in _steer_parts(old_agent) if id(part) not in moved_part_ids],
+                )
+        except Exception:
+            logger.debug('Could not remove transferred pending steers', exc_info=True)
+    return moved
+
+
+def _stale_steer_settlement(session_id, stream_id):
+    """Return True when a terminal steer drain belongs to an older run.
+
+    A reused Agent can contain guidance for a successor turn. Neither a missing
+    owner record nor a snapshot's ``active_stream_id`` is sufficient authority
+    to drain that queue; only the current writeback/active-stream state decides.
+    """
+    if not session_id or not stream_id:
+        return True
+    try:
+        owner = session_writeback_owner(session_id)
+        current = get_session(session_id)
+        active_stream = getattr(current, "active_stream_id", None)
+    except Exception:
+        return True
+    return ((owner is not None and owner != stream_id)
+            or active_stream not in (None, stream_id))
+
+
+def _steer_pending_parts(agent):
+    """Return the original pending parts without joining their text."""
+    try:
+        parts = vars(agent).get('_pending_steer_parts') or getattr(agent, 'pending', None)
+        return list(parts) if isinstance(parts, list) else []
+    except Exception:
+        return []
+
+
+def _steer_part_text(part):
+    text = part.get('text') if isinstance(part, dict) else getattr(part, 'text', part)
+    return str(text).strip() if str(text or '').strip() else ''
+
+
+def _steer_part_control_ticket(part):
+    ticket = part.get('ticket') if isinstance(part, dict) else getattr(part, 'ticket', None)
+    return str(ticket).strip() if ticket is not None and str(ticket).strip() else None
+
+
+def _steer_part_session_id(part):
+    if isinstance(part, dict):
+        return part.get('session_id') or part.get('_session_id')
+    return getattr(part, 'session_id', None) or getattr(part, '_session_id', None)
+
+
+def _steer_part_steer_id(part, session_id):
+    """Return a part's display ID only with explicit session context."""
+    if session_id is None or isinstance(session_id, bool) or not str(session_id).strip():
+        return None
+    part_session = _steer_part_session_id(part)
+    if part_session is not None and str(part_session).strip() != str(session_id).strip():
+        return None
+    steer_id = part.get('steer_id') if isinstance(part, dict) else getattr(part, 'steer_id', None)
+    if steer_id is None or isinstance(steer_id, bool) or not str(steer_id).strip():
+        return None
+    return str(steer_id).strip()
+
+
+def _steer_part_ticket(part, session_id):
+    """Return only the WebUI display ID; gateway tickets are never fallback IDs."""
+    return _steer_part_steer_id(part, session_id)
+
+
+def _steer_part_with_identity(part, session_id, steer_id, clear_ticket=False):
+    """Return *part* stamped with the complete ``(session_id, steer_id)`` pair."""
+    if session_id is None or isinstance(session_id, bool) or not str(session_id).strip():
+        raise ValueError('session_id is required for WebUI steer identity')
+    if steer_id is None or isinstance(steer_id, bool) or not str(steer_id).strip():
+        raise ValueError('steer_id is required for WebUI steer identity')
+    expected_session = str(session_id).strip()
+    part_session = _steer_part_session_id(part)
+    if part_session is not None and str(part_session).strip() != expected_session:
+        raise ValueError('pending steer belongs to a different session')
+    from agent.interrupt_control import SteerPart
+
+    if isinstance(part, dict):
+        converted = dict(part)
+        converted['session_id'] = expected_session
+        converted['steer_id'] = str(steer_id).strip()
+        if clear_ticket:
+            converted['ticket'] = None
+        return converted
+    if hasattr(part, '_replace'):
+        changes = {'session_id': expected_session, 'steer_id': str(steer_id).strip()}
+        if clear_ticket:
+            changes['ticket'] = None
+        return part._replace(**changes)
+    ticket = None if clear_ticket else getattr(part, 'ticket', None)
+    return SteerPart(
+        ticket, _steer_part_text(part), getattr(part, 'voice', None),
+        str(steer_id).strip(), expected_session,
+    )
+
+
+def _convert_legacy_pending_steers(agent, session_id, requested_ids=None):
+    """Convert only pending entries, stamping the complete session/ID pair.
+
+    ``requested_ids`` maps validated queue indices to browser-chosen IDs.  The
+    import endpoint permits only its single-occurrence case; arbitrary browser
+    list positions are not queue identities. Existing non-numeric IDs are retained,
+    while missing/numeric IDs receive a fresh ID.
+    A part explicitly owned by another session is preserved without a response
+    record; no transcript row or gateway ticket is used as display identity.
+    """
+    if session_id is None or isinstance(session_id, bool) or not str(session_id).strip():
+        return []
+    expected_session = str(session_id).strip()
+    try:
+        from uuid import uuid4
+        from agent.interrupt_control import _ic_lock, _set_steer_parts, _steer_parts
+    except Exception:
+        return []
+    if requested_ids is not None:
+        requested_ids = dict(requested_ids)
+        if len(requested_ids) != 1 or set(requested_ids) != {0}:
+            return []
+    try:
+        with _ic_lock(agent, '_pending_steer_lock'):
+            parts = _steer_parts(agent)
+            if requested_ids is not None and len(parts) != 1:
+                return []
+            converted = list(parts)
+            records = []
+            changed = False
+            for index, part in enumerate(parts):
+                if requested_ids is not None and index not in requested_ids:
+                    continue
+                part_session = _steer_part_session_id(part)
+                if part_session is None:
+                    # Never adopt an unowned queue part into a browser session.
+                    continue
+                if str(part_session).strip() != expected_session:
+                    continue
+                old_id = _steer_part_steer_id(part, expected_session)
+                if old_id is not None and not old_id.isdigit():
+                    if part_session is None:
+                        # An existing nonnumeric ID without an owner is ambiguous;
+                        # do not adopt it into this session silently.
+                        continue
+                    records.append({
+                        'index': index, 'session_id': expected_session,
+                        'steer_id': old_id, 'converted': False,
+                    })
+                    continue
+                requested = requested_ids.get(index) if requested_ids is not None else None
+                requested = str(requested).strip() if requested is not None else ''
+                steer_id = requested if requested and not requested.isdigit() else str(uuid4())
+                converted[index] = _steer_part_with_identity(part, expected_session, steer_id)
+                records.append({
+                    'index': index, 'session_id': expected_session,
+                    'steer_id': steer_id, 'converted': True,
+                })
+                changed = True
+            if changed:
+                _set_steer_parts(agent, converted)
+        return records
+    except Exception:
+        logger.debug('Failed to convert legacy pending steers for session %s', expected_session, exc_info=True)
+        return []
+
+
+def _enqueue_webui_steer(agent, text, session_id, steer_id, ticket=None, voice=None):
+    """Enqueue one steer with explicit session, display ID, and gateway ticket."""
+    if session_id is None or isinstance(session_id, bool) or not str(session_id).strip():
+        raise ValueError('session_id is required for WebUI steer delivery')
+    if steer_id is None or isinstance(steer_id, bool) or not str(steer_id).strip():
+        raise ValueError('steer_id is required for WebUI steer delivery')
+    session_id = str(session_id).strip()
+    steer_id = str(steer_id).strip()
+    accepted = bool(agent.steer(
+        text, ticket=ticket, voice=voice, steer_id=steer_id, session_id=session_id
+    ))
+    return accepted, steer_id
+
+
+def _drained_steer_part_records(agent, text, before_parts, session_id):
+    """Return drain text and session-validated IDs without text matching.
+
+    Real agents expose the drained parts directly.  If no part metadata exists,
+    return an unidentified row rather than guessing an occurrence from text or
+    from another queued part.
+    """
+    try:
+        _drained, parts = vars(agent).get('_steer_last_drain', (None, []))
+        if parts:
+            return [
+                (_steer_part_text(part), _steer_part_steer_id(part, session_id))
+                for part in parts
+            ]
+    except Exception:
+        pass
+    return [(str(text or '').strip(), None)]
+
+
+def _take_webui_steer_leftover_parts(agent, text):
+    """Consume and return the original parts recorded for one joined result."""
+    records = getattr(agent, '_webui_steer_leftover_results', None)
+    if not isinstance(records, list):
+        return None
+    for index, record in enumerate(records):
+        if isinstance(record, (tuple, list)) and len(record) == 2 \
+           and record[0] == text:
+            del records[index]
+            return record[1]
+    return None
+
+
+def _install_webui_steer_hooks(agent, put, session_id):
+    """Install per-turn steer emitters on an agent with an explicit owner."""
+    if session_id is None or isinstance(session_id, bool) or not str(session_id).strip():
+        return
+    owner_session_id = str(session_id).strip()
+    existing_owner = getattr(agent, 'session_id', None)
+    if existing_owner is None:
+        try:
+            agent.session_id = owner_session_id
+        except Exception:
+            logger.debug('Could not assign WebUI steer owner session %s', owner_session_id, exc_info=True)
+            return
+    elif str(existing_owner).strip() != owner_session_id:
+        logger.debug('Refusing to install steer hooks for owner %s on agent owned by %s',
+                     owner_session_id, existing_owner)
+        return
+    # Keep the historical wrapper on cached agents, but make it a pass-through. Emitting here
+    # would promote a steer even when no tool result can take it and it is requeued.
+    if not getattr(agent, '_webui_steer_drain_wrapped', False) \
+       and callable(getattr(agent, '_drain_pending_steer', None)):
+        _orig_steer_drain = agent._drain_pending_steer
+
+        def _webui_drain_with_emit():
+            return _orig_steer_drain()
+
+        agent._drain_pending_steer = _webui_drain_with_emit
+        agent._webui_steer_drain_wrapped = True
+
+    # The finalizer can join several leftover steers into one returned string.
+    # Capture the original parts before that drain so terminal hand-back can
+    # restore each steer separately, including text containing newlines.
+    if not getattr(agent, '_webui_steer_leftover_wrapped', False) \
+       and callable(getattr(agent, '_drain_leftover_steer', None)):
+        _orig_leftover_drain = agent._drain_leftover_steer
+
+        def _webui_drain_leftover_with_capture():
+            _before_parts = _steer_pending_parts(agent)
+            _steer_text = _orig_leftover_drain()
+            if _steer_text:
+                _parts = _drained_steer_part_records(agent, _steer_text, _before_parts, session_id)
+                _records = getattr(agent, '_webui_steer_leftover_results', None)
+                if not isinstance(_records, list):
+                    _records = []
+                    try:
+                        agent._webui_steer_leftover_results = _records
+                    except Exception:
+                        pass
+                if isinstance(_records, list):
+                    _records.append((_steer_text, _parts))
+            return _steer_text
+
+        agent._drain_leftover_steer = _webui_drain_leftover_with_capture
+        agent._webui_steer_leftover_wrapped = True
+
+    owner_session_id = str(session_id).strip()
+
+    def _webui_steer_emit(_steer_text, phase='drain', steer_id=None, session_id=None):
+        event_session_id = owner_session_id
+        if steer_id is not None:
+            if session_id is None or isinstance(session_id, bool) or not str(session_id).strip():
+                return
+            event_session_id = str(session_id).strip()
+            if event_session_id != owner_session_id:
+                return
+            steer_id = str(steer_id).strip()
+            if not steer_id:
+                return
+        put('steer_delivered', {
+            'text': _steer_text, 'session_id': event_session_id, 'phase': phase,
+            **({'steer_id': str(steer_id)} if steer_id else {}),
+        })
+
+    agent._webui_steer_emit = _webui_steer_emit
+    agent._webui_steer_emitted = set()
+    agent._webui_steer_unpromoted = []
+    agent._webui_steer_leftover_results = []
+    # These acceptance records are per-turn runtime state. A cached agent can
+    # be reinstalled for a later turn; stale records must not claim a new
+    # same-text attempt. Durable session.steer_ids metadata is separate.
+    agent._webui_steer_acceptance_records = []
+    _convert_legacy_pending_steers(agent, owner_session_id)
+
+    def _webui_steer_activated(_steer_text, session_id=None):
+        if not _steer_text:
+            return
+        if session_id is None or isinstance(session_id, bool) or not str(session_id).strip():
+            return
+        activation_session_id = str(session_id).strip()
+        if activation_session_id != owner_session_id:
+            return
+        _emit = getattr(agent, '_webui_steer_emit', None)
+        _emitted = getattr(agent, '_webui_steer_emitted', None)
+        # The agent's current drain owns the identity.  Do not select an
+        # acceptance record by normalized text: an older turn may contain the
+        # same steer label while this drain is a different occurrence.
+        try:
+            from agent.interrupt_control import last_drained_steer_id
+            _steer_id = last_drained_steer_id(agent, activation_session_id)
+        except Exception:
+            _steer_id = None
+        _identity = _steer_composite_identity(activation_session_id, _steer_id)
+        if not _identity:
+            # Pending entries are converted at hook installation, so an
+            # unidentified post-import activation cannot be safely promoted.
+            return
+        for _rec in getattr(agent, '_webui_steer_acceptance_records', []):
+            if (_rec.get('accepted') and not _rec.get('drained')
+                    and str(_rec.get('session_id') or '') == activation_session_id
+                    and str(_rec.get('steer_id') or '') == str(_steer_id)):
+                _rec['drained'] = True
+                break
+        if not callable(_emit) or (isinstance(_emitted, set) and _identity in _emitted):
+            return
+        try:
+            _emit(_steer_text, phase='drain', steer_id=_steer_id, session_id=activation_session_id)
+            if isinstance(_emitted, set):
+                _emitted.add(_identity)
+        except Exception:
+            logger.debug('[webui] steer activation emit failed for session %s', activation_session_id, exc_info=True)
+
+    agent._webui_steer_activated = _webui_steer_activated
+
 def _run_agent_streaming(
     session_id,
     msg_text,
@@ -15040,12 +15581,19 @@ def _run_agent_streaming(
     _steer_settled = False
     _returned_pending_steer = []
 
-    def _remember_pending_steer_result(value):
+    def _remember_pending_steer_result(value, source_agent=None):
         text = value.get('pending_steer') if isinstance(value, dict) else None
         if isinstance(text, str) and text:
-            _returned_pending_steer.append(text)
+            source = source_agent or agent
+            parts = _take_webui_steer_leftover_parts(source, text)
+            if parts is not None:
+                _returned_pending_steer.extend(parts or [text])
+            else:
+                # Older agents have no part metadata; preserve their joined
+                # result as one fallback rather than splitting on newlines.
+                _returned_pending_steer.append(text)
 
-    def _settle_pending_steer():
+    def _settle_pending_steer(completed, session_id):
         # Single terminal boundary for success, returned errors, exceptions and
         # successful self-heal. Admission closes before the last slot consumer;
         # registry locks never cover SSE writes or Agent drain callbacks.
@@ -15057,25 +15605,94 @@ def _run_agent_streaming(
             target = AGENT_INSTANCES.get(stream_id) or agent
             if stream_id in STREAMS and not cancel_event.is_set():
                 update_active_run(stream_id, phase="finalizing")
+        # A delayed worker must not drain a queue that a successor has since
+        # adopted. Use the same generation guard as the cancel relay.
+        if _stale_steer_settlement(session_id, stream_id):
+            logger.info(
+                "Skipping stale pending-steer drain for session %s stream %s",
+                session_id, stream_id,
+            )
+            return
+        # Unhandled steers use the existing leftover/next-prompt path. They keep
+        # their Steer badge in the composer; completion must not silently drain
+        # them into the current response. Ticketed transfers remain owned by their
+        # withdraw_steer callers on a normal completion.
+        _cancelled = cancel_event.is_set() or not completed
+        _suppressees = [a for a in (agent, target) if a is not None]
+        _prev_emits = {}
+        if _cancelled:
+            for _s in _suppressees:
+                _prev_emits[id(_s)] = getattr(_s, '_webui_steer_emit', None)
+                try:
+                    _s._webui_steer_emit = None
+                except Exception:
+                    pass
         leftovers = list(_returned_pending_steer)
+        # Drain from BOTH the registered instance and the worker's local `agent`:
+        # a self-heal can swap AGENT_INSTANCES while the queue lives on the other
+        # instance. Each drain returns one steer; loop until that queue is empty.
+        _drain_targets = []
+        for _cand in (target, agent):
+            if _cand is not None and _cand not in _drain_targets:
+                _drain_targets.append(_cand)
         try:
-            drain = getattr(target, '_drain_pending_steer', None)
-            text = drain() if callable(drain) else None
-            if text:
-                leftovers.append(str(text))
+            for _dt in _drain_targets:
+                # Prefer the finalizer's ticket-aware drain on every terminal
+                # exit. It returns one ticketless steer at a time and leaves
+                # gateway-owned transfers buffered for their owner.
+                drain = getattr(_dt, '_drain_leftover_steer', None)
+                if not callable(drain):
+                    drain = getattr(_dt, '_drain_pending_steer', None)
+                if not callable(drain):
+                    continue
+                previous_text = None
+                while True:
+                    before_parts = _steer_pending_parts(_dt)
+                    text = drain()
+                    if not isinstance(text, str) or not text.strip():
+                        break
+                    # A broken/legacy drain can return the same text without
+                    # changing its queue. Do not spin forever in that case;
+                    # real duplicate steers still have a changed queue.
+                    if text == previous_text and not before_parts:
+                        break
+                    previous_text = text
+                    _parts = _drained_steer_part_records(_dt, text, before_parts, session_id)
+                    leftovers.extend(_parts)
         except Exception:
             logger.debug("Failed to drain pending steer for session %s", session_id)
-        if leftovers:
+        finally:
+            if _cancelled:
+                for _s in _suppressees:
+                    try:
+                        _s._webui_steer_emit = _prev_emits.get(id(_s))
+                    except Exception:
+                        pass
+        from uuid import uuid4
+        for _leftover in leftovers:
+            if isinstance(_leftover, (tuple, list)) and len(_leftover) == 2:
+                _text, _steer_id = _leftover
+            else:
+                _text, _steer_id = _leftover, None
+            _text = str(_text or '').strip()
+            if not _text:
+                continue
+            # A restored pending row always has an identity.  Older stand-ins
+            # without one get a fresh ID because they have no durable row ID to
+            # reuse; they are never matched by their label.
+            _steer_id = str(_steer_id or uuid4())
             put('pending_steer_leftover', {
-                'session_id': session_id, 'text': '\n'.join(leftovers),
+                'session_id': session_id, 'text': _text, 'steer_id': _steer_id,
             })
 
     def put(event, data):
         nonlocal _stream_end_published
-        if event in ('done', 'apperror', 'stream_end'):
-            _settle_pending_steer()
+        if event in ('done', 'apperror', 'stream_end', 'cancel'):
+            _settle_pending_steer(event in ('done', 'stream_end'), session_id)
         # If cancelled, drop all further events except the cancel event itself
-        if cancel_event.is_set() and not _success_writeback_committed and event not in ('cancel', 'apperror'):
+        # and pending_steer_leftover (terminal settlement must emit leftovers
+        # so the browser can restore them into the prompt box).
+        if cancel_event.is_set() and not _success_writeback_committed and event not in ('cancel', 'apperror', 'pending_steer_leftover'):
             return
         event_id = None
         if run_journal is not None:
@@ -15216,8 +15833,19 @@ def _run_agent_streaming(
                 if cache_signature is not None:
                     from api.config import SESSION_AGENT_CACHE, SESSION_AGENT_CACHE_LOCK
                     with SESSION_AGENT_CACHE_LOCK:
+                        _old_entry = SESSION_AGENT_CACHE.get(session_id)
                         SESSION_AGENT_CACHE[session_id] = (candidate, cache_signature)
                         SESSION_AGENT_CACHE.move_to_end(session_id)
+                    # Steer handoff: if a NEW agent replaced a cached one,
+                    # pending steers accepted into the old agent's queue must
+                    # move to the new agent, or they drain only at settle —
+                    # hours later, appended mid-tool-block near the tail.
+                    # (The dual-target settle drain stays as the safety net.)
+                    try:
+                        _old_agent = _old_entry[0] if _old_entry else None
+                        _handoff_pending_steers(_old_agent, candidate, session_id)
+                    except Exception:
+                        logger.debug("Steer handoff on agent replacement failed", exc_info=True)
                 if not ephemeral:
                     try:
                         # Pure in-memory bookkeeping; no Agent/provider call.
@@ -16790,6 +17418,9 @@ def _run_agent_streaming(
             if not ephemeral:
                 _put_session_memory_status(put, session_id, stream_id, _profile_home)
 
+            _install_webui_steer_hooks(agent, put, session_id)
+
+
             # Cache publication is already fenced with Stop above. Keep LRU
             # eviction and any memory-provider close outside the stream lock.
             if _cache_new_agent:
@@ -17146,7 +17777,7 @@ def _run_agent_streaming(
                 _run_conversation_kwargs.get("conversation_history") or []
             )
             result = agent.run_conversation(**_run_conversation_kwargs)
-            _remember_pending_steer_result(result)
+            _remember_pending_steer_result(result, agent)
             # #7237 review round-N+1 residual (nesquena-hermes, 2026-09-28):
             # wholesale-replacement authority for the settle must come from the
             # PRODUCER, never from marker text or position. The producer's own
@@ -17743,7 +18374,7 @@ def _run_agent_streaming(
                                     _heal_result = agent.run_conversation(**_heal_kwargs)
                                 finally:
                                     _agent_lock.acquire()
-                                _remember_pending_steer_result(_heal_result)
+                                _remember_pending_steer_result(_heal_result, agent)
                                 _active_turn_identity = _resolve_active_turn_authority(
                                     _active_turn_identity,
                                     result=_heal_result,
@@ -18822,7 +19453,7 @@ def _run_agent_streaming(
                 else None
             )
             # (reasoning trace already attached + saved above, before s.save())
-            _settle_pending_steer()
+            _settle_pending_steer(completed=True, session_id=session_id)
             # /goal parity: after a successful assistant turn, run the Hermes
             # GoalManager judge before terminal done/stream_end events. The
             # frontend surfaces the status line and queues continuation_prompt as
@@ -19215,6 +19846,10 @@ def _run_agent_streaming(
                     # Delta callbacks close over `agent`; the replacement, not
                     # the failed original, owns any successful retry output.
                     agent = _heal_agent
+                    # Greptile P2: install the same steer-delivery hooks on
+                    # the replacement, or its steers never emit
+                    # steer_delivered and stay pending until settlement.
+                    _install_webui_steer_hooks(_heal_agent, put, session_id)
                     _agent_sig = _compute_agent_cache_signature(
                         resolved_model,
                         resolved_api_key,
@@ -19305,7 +19940,7 @@ def _run_agent_streaming(
                             _heal_kwargs2.get("conversation_history") or []
                         )
                         _heal_result = _heal_agent.run_conversation(**_heal_kwargs2)
-                        _remember_pending_steer_result(_heal_result)
+                        _remember_pending_steer_result(_heal_result, _heal_agent)
                         _active_turn_identity = _resolve_active_turn_authority(
                             _active_turn_identity,
                             result=_heal_result,
@@ -19615,7 +20250,7 @@ def _run_agent_streaming(
             _error_payload['old_session_id'] = session_id
         put('apperror', _error_payload)
     finally:
-        _settle_pending_steer()
+        _settle_pending_steer(completed=False, session_id=session_id)
         # #4633/#2476: symmetric metering teardown. begin_session() (top of the
         # outer try) had no paired end_session(), so zero-token turns leaked a
         # _sessions[stream_id] entry that get_stats() pruning never reclaims (its
@@ -19770,13 +20405,57 @@ def _run_agent_streaming(
 _LOCAL_STEERABLE_PHASES = frozenset({"starting", "running"})
 
 
-def _steer_bound_stream(sid: str, stream_id: str, text: str) -> dict | None:
-    """Deliver to a verified live worker; None retains cache-only compatibility.
+def _emit_acceptance(agent, text: str, session_id, steer_id) -> None:
+    """Acknowledge a pending steer using its explicit session/steer identity.
+
+    Acceptance is not handling. Runtime records contain both ID halves; text is
+    payload, never a lookup key, and the agent's own session is not a fallback.
+    """
+    if session_id is None or isinstance(session_id, bool) or not str(session_id).strip():
+        logger.debug('[webui] acceptance missing session_id')
+        return
+    if steer_id is None or isinstance(steer_id, bool) or not str(steer_id).strip():
+        logger.debug('[webui] acceptance missing steer_id for session %s', session_id)
+        return
+    _emit = getattr(agent, '_webui_steer_emit', None)
+    if not callable(_emit):
+        return
+    _t = str(text or '').strip()
+    _session_id = str(session_id).strip()
+    _steer_id = str(steer_id).strip()
+    if not _t:
+        return
+    _records = getattr(agent, '_webui_steer_acceptance_records', None)
+    if not isinstance(_records, list):
+        _records = []
+        agent._webui_steer_acceptance_records = _records
+    if not any(
+        str(r.get('session_id') or '') == _session_id
+        and str(r.get('steer_id') or '') == _steer_id
+        for r in _records
+    ):
+        _records.append({'session_id': _session_id, 'steer_id': _steer_id,
+                         'accepted': True, 'drained': False})
+    try:
+        _emit(_t, phase='acceptance', steer_id=_steer_id, session_id=_session_id)
+    except Exception:
+        logger.debug('[webui] acceptance steer_delivered emit failed', exc_info=True)
+
+
+def _steer_bound_stream(session_id: str, stream_id: str, text: str, steer_id: str) -> dict | None:
+    """Deliver to a verified live worker using explicit session/steer identity.
 
     Never perform HTTP writes or cache/database teardown under stream locks.
     """
     from api import config as cfg
 
+    if session_id is None or isinstance(session_id, bool) or not str(session_id).strip():
+        return {"accepted": False, "fallback": "steer_error", "stream_id": stream_id}
+    if steer_id is None or isinstance(steer_id, bool) or not str(steer_id).strip():
+        return {"accepted": False, "fallback": "steer_error", "stream_id": stream_id}
+    session_id = str(session_id).strip()
+    steer_id = str(steer_id).strip()
+    _pending_acceptance = None
     with cfg.STREAMS_LOCK:
         agent = cfg.AGENT_INSTANCES.get(stream_id)
         owner = cfg.stream_owner_session_id(stream_id)
@@ -19786,24 +20465,24 @@ def _steer_bound_stream(sid: str, stream_id: str, text: str) -> dict | None:
         # A reusable local cache entry must never override that authority.
         if run.get("backend") == "gateway":
             if (stream_id not in cfg.STREAMS
-                    or owner != sid or run.get("session_id") != sid
+                    or owner != session_id or run.get("session_id") != session_id
                     or run.get("phase") == "cancelling"):
                 return {"accepted": False, "fallback": "stream_dead", "stream_id": None}
             return {"accepted": False, "fallback": "gateway_steer_queued", "stream_id": stream_id}
-        if (stream_id in cfg.STREAMS and owner == sid
-                and run.get("session_id") == sid
+        if (stream_id in cfg.STREAMS and owner == session_id
+                and run.get("session_id") == session_id
                 and run.get("backend") == WEBUI_LOCAL_CHAT_BACKEND
                 and run.get("phase") == "finalizing"):
             return {"accepted": False, "fallback": "not_running", "stream_id": stream_id}
         if agent is None:
-            if ((owner and owner != sid)
-                    or (run.get("session_id") and run["session_id"] != sid)
+            if ((owner and owner != session_id)
+                    or (run.get("session_id") and run["session_id"] != session_id)
                     or (run and run.get("phase") not in _LOCAL_STEERABLE_PHASES)):
                 return {"accepted": False, "fallback": "stream_dead", "stream_id": None}
             return None
         # A cache hit cannot override missing or conflicting worker ownership.
         if (stream_id not in cfg.STREAMS
-                or owner != sid or run.get("session_id") != sid
+                or owner != session_id or run.get("session_id") != session_id
                 or run.get("phase") not in _LOCAL_STEERABLE_PHASES
                 or run.get("backend") == "gateway"):
             return {"accepted": False, "fallback": "stream_dead", "stream_id": None}
@@ -19812,15 +20491,23 @@ def _steer_bound_stream(sid: str, stream_id: str, text: str) -> dict | None:
         # steer() only stashes input; serializing it with stream teardown keeps
         # cancel from detaching the selected worker before delivery.
         try:
-            accepted = bool(agent.steer(text))
+            accepted, steer_id = _enqueue_webui_steer(agent, text, session_id, steer_id)
         except Exception:
-            logger.debug("Stream-bound steer failed for session %s", sid, exc_info=True)
+            logger.debug("Stream-bound steer failed for session %s", session_id, exc_info=True)
             return {"accepted": False, "fallback": "steer_error", "stream_id": stream_id}
-        return {"accepted": accepted, "fallback": None, "stream_id": stream_id}
+        # Defer acceptance emission until after the stream lock is released.
+        _pending_acceptance = (agent, text, session_id, steer_id) if accepted else None
+        result = {"accepted": accepted, "fallback": None, "stream_id": stream_id}
+    if _pending_acceptance:
+        _emit_acceptance(*_pending_acceptance)
+    return result
 
 
-def _deliver_gateway_steer(sid: str, result: dict, text: str) -> dict:
-    """Forward a Gateway-owned steer to its run; keep the queue fallback on refusal.
+def _deliver_gateway_steer(
+    sid: str, result: dict, text: str, *, session_id: str | None = None,
+    steer_id: str | None = None,
+) -> dict:
+    """Forward a Gateway-owned steer with its explicit identity when supplied.
 
     Called outside registry locks: the Gateway HTTP write must never hold them.
     """
@@ -19839,7 +20526,10 @@ def _deliver_gateway_steer(sid: str, result: dict, text: str) -> dict:
         outcome = None
         if target:
             run_id, base_url, api_key = target
-            outcome = steer_gateway_run(run_id, text, base_url, api_key)
+            outcome = steer_gateway_run(
+                run_id, text, base_url, api_key,
+                session_id=session_id, steer_id=steer_id,
+            )
         if outcome == GATEWAY_STEER_ACCEPTED:
             return {"accepted": True, "fallback": None, "stream_id": stream_id}
         if outcome == GATEWAY_STEER_UNCERTAIN:
@@ -19850,7 +20540,118 @@ def _deliver_gateway_steer(sid: str, result: dict, text: str) -> dict:
     return result
 
 
-def _handle_chat_steer(handler, body: dict) -> bool:
+def _deliver_steer_with_tombstone(session_id: str, result: dict, text: str, steer_id: str) -> dict:
+    """Deliver and persist only a complete ``session_id:steer_id`` identity."""
+    if session_id is None or isinstance(session_id, bool) or not str(session_id).strip():
+        return {"accepted": False, "fallback": "steer_error",
+                "stream_id": result.get("stream_id") if isinstance(result, dict) else None}
+    if steer_id is None or isinstance(steer_id, bool) or not str(steer_id).strip():
+        return {"accepted": False, "fallback": "steer_error",
+                "stream_id": result.get("stream_id") if isinstance(result, dict) else None}
+    session_id = str(session_id).strip()
+    steer_id = str(steer_id).strip()
+    delivered = _deliver_gateway_steer(
+        session_id, result, text, session_id=session_id, steer_id=steer_id
+    )
+    if isinstance(delivered, dict) and delivered.get("accepted"):
+        with _get_session_agent_lock(session_id):
+            _s = get_session(session_id)
+            _ids = list(getattr(_s, 'steer_ids', None) or [])
+            _record = {'session_id': session_id, 'steer_id': steer_id}
+            if _record not in _ids:
+                _ids.append(_record)
+            _s.steer_ids = _ids[-50:]
+            save = getattr(_s, "save", None)
+            if callable(save):
+                save()
+    return delivered
+
+
+def _handle_legacy_pending_steer_import(handler, body: dict, session_id):
+    """Convert only a provably single, explicitly owned current-stream occurrence.
+
+    Browser list positions are not Agent queue identities.  A legacy import is
+    therefore allowed only when the browser and Agent each have exactly one
+    non-permanent pending occurrence, both explicitly belong to this session,
+    and the current stream matches.  Every other shape returns ``ambiguous``
+    without changing either side; text is never used as a fallback identity.
+    """
+    from api.helpers import j, bad
+    from api import config as cfg
+
+    body = body or {}
+    body_sid = str(body.get('session_id', '') or '').strip()
+    sid = str(session_id or '').strip()
+    if not sid or not body_sid or body_sid != sid:
+        return bad(handler, 'session_id required or mismatched')
+    try:
+        current = get_session(sid)
+    except KeyError:
+        return bad(handler, 'Session not found', 404)
+
+    ambiguous = {'ok': True, 'pending_steers': [], 'ambiguous': True}
+    raw_pending = body.get('pending', []) or []
+    if not raw_pending:
+        return j(handler, {'ok': True, 'pending_steers': []})
+    if not isinstance(raw_pending, list) or len(raw_pending) != 1:
+        return j(handler, ambiguous)
+    item = raw_pending[0]
+    if not isinstance(item, dict):
+        return j(handler, ambiguous)
+    try:
+        index = int(item.get('index'))
+    except (TypeError, ValueError):
+        return j(handler, ambiguous)
+    steer_id = str(item.get('steer_id', '') or '').strip()
+    if index != 0 or not steer_id or steer_id.isdigit():
+        return j(handler, ambiguous)
+
+    stream_id = str(body.get('stream_id', '') or '').strip()
+    active_stream = getattr(current, 'active_stream_id', None)
+    if not stream_id or not active_stream or stream_id != str(active_stream):
+        return j(handler, ambiguous)
+
+    # Only the current stream's Agent can be authoritative.  A different cached
+    # Agent is ambiguous even when its session label happens to match.
+    agent = cfg.AGENT_INSTANCES.get(str(active_stream))
+    if agent is None:
+        return j(handler, ambiguous)
+    with cfg.SESSION_AGENT_CACHE_LOCK:
+        cached = cfg.SESSION_AGENT_CACHE.get(sid)
+    if cached and cached[0] is not agent:
+        return j(handler, ambiguous)
+
+    try:
+        from agent.interrupt_control import _set_steer_parts, _steer_parts
+        parts = _steer_parts(agent) or []
+    except Exception:
+        return j(handler, ambiguous)
+    if len(parts) != 1:
+        return j(handler, ambiguous)
+    part = parts[0]
+    part_session = _steer_part_session_id(part)
+    if part_session is None or str(part_session).strip() != sid:
+        return j(handler, ambiguous)
+    old_id = _steer_part_steer_id(part, sid)
+    if old_id is not None and not old_id.isdigit():
+        return j(handler, ambiguous)
+
+    records = _convert_legacy_pending_steers(agent, sid, {0: steer_id})
+    expected = {
+        'index': 0, 'session_id': sid, 'steer_id': steer_id, 'converted': True,
+    }
+    if records != [expected]:
+        # Do not leave a partially converted queue if the helper returned an
+        # unexpected result.  Restore the already validated occurrence list.
+        try:
+            _set_steer_parts(agent, parts)
+        except Exception:
+            logger.debug('Could not restore ambiguous pending-steer import', exc_info=True)
+        return j(handler, ambiguous)
+    return j(handler, {'ok': True, 'pending_steers': records})
+
+
+def _handle_chat_steer(handler, body: dict, session_id) -> bool:
     """Inject a /steer payload into the active agent for a session.
 
     Mirrors the CLI's `/steer <text>` command (cli.py:6140-6155):
@@ -19879,12 +20680,24 @@ def _handle_chat_steer(handler, body: dict) -> bool:
     from api.helpers import j, bad
     from api import config as _cfg
 
-    sid = str((body or {}).get("session_id", "") or "").strip()
+    body_sid = str((body or {}).get("session_id", "") or "").strip()
+    sid = str(session_id or "").strip()
     text = str((body or {}).get("text", "") or "").strip()
-    if not sid:
-        return bad(handler, "session_id required")
+    raw_steer_id = (body or {}).get("steer_id")
+    if not sid or not body_sid or body_sid != sid:
+        return bad(handler, "session_id required or mismatched")
     if not text:
         return bad(handler, "text required")
+    if raw_steer_id is None or isinstance(raw_steer_id, bool) or not str(raw_steer_id).strip():
+        return bad(handler, "steer_id required")
+    # Acceptance, persistence, and the browser all use this same explicit ID.
+    steer_id = str(raw_steer_id).strip()
+
+    # Legacy text-only tombstones are cleared ONLY after accepted delivery;
+    # ID-scoped deletion markers are preserved so a resend cannot revive an
+    # earlier deleted row. A rejected re-send and a concurrent delete from
+    # another tab therefore keep their deletion. The frontend already clears
+    # its own browser tombstone on a fresh send.
 
     # A compression rotates agent.session_id without replacing the running
     # worker. Resolve the stream-bound instance BEFORE consulting the reusable
@@ -19895,9 +20708,9 @@ def _handle_chat_steer(handler, body: dict) -> bool:
         session = None
     stream_id = getattr(session, "active_stream_id", None) or None
     if stream_id:
-        result = _steer_bound_stream(sid, stream_id, text)
+        result = _steer_bound_stream(sid, stream_id, text, steer_id)
         if result is not None:
-            return j(handler, _deliver_gateway_steer(sid, result, text))
+            return j(handler, _deliver_steer_with_tombstone(sid, result, text, steer_id))
 
     with _cfg.SESSION_AGENT_CACHE_LOCK:
         cached = _cfg.SESSION_AGENT_CACHE.get(sid)
@@ -19917,9 +20730,9 @@ def _handle_chat_steer(handler, body: dict) -> bool:
                     with _cfg.ACTIVE_RUNS_LOCK:
                         active_run = dict((_cfg.ACTIVE_RUNS or {}).get(str(active_stream_id)) or {})
                     if active_run.get("backend") == "gateway":
-                        return j(handler, _deliver_gateway_steer(sid, {
+                        return j(handler, _deliver_steer_with_tombstone(sid, {
                             "accepted": False, "fallback": "gateway_steer_queued",
-                            "stream_id": active_stream_id}, text))
+                            "stream_id": active_stream_id}, text, steer_id))
                 except Exception:
                     logger.warning(
                         "Gateway ownership lookup failed before steer fallback for session=%s stream_id=%s",
@@ -19968,6 +20781,7 @@ def _handle_chat_steer(handler, body: dict) -> bool:
     # owns this run: Gateway resolves to its own outcome, the explicit local
     # tag may enqueue, and a missing, empty, or foreign backend fails closed.
     result = {"accepted": False, "fallback": "stream_dead", "stream_id": None}
+    _pending_acceptance = None
     with _cfg.STREAMS_LOCK:
         if active_stream_id in _cfg.STREAMS:
             owner = _cfg.stream_owner_session_id(active_stream_id)
@@ -19987,16 +20801,20 @@ def _handle_chat_steer(handler, body: dict) -> bool:
                 elif (backend == WEBUI_LOCAL_CHAT_BACKEND
                       and run.get("phase") in _LOCAL_STEERABLE_PHASES):
                     try:
-                        accepted = bool(agent.steer(text))
+                        accepted, steer_id = _enqueue_webui_steer(agent, text, sid, steer_id)
                     except Exception as exc:
                         logger.debug("agent.steer() raised for session=%s: %s", sid, exc)
                         result = {"accepted": False, "fallback": "steer_error",
                                   "stream_id": active_stream_id}
                     else:
+                        # Greptile P1: defer _emit_acceptance() until after
+                        # STREAMS_LOCK is released (put() does journal writes).
+                        _pending_acceptance = (agent, text, sid, steer_id) if accepted else None
                         result = {"accepted": accepted, "fallback": None,
                                   "stream_id": active_stream_id}
-
-    return j(handler, _deliver_gateway_steer(sid, result, text))
+    if _pending_acceptance:
+        _emit_acceptance(*_pending_acceptance)
+    return j(handler, _deliver_steer_with_tombstone(sid, result, text, steer_id))
 
 
 # Bound on how long a server settle waits for the owning session's lock before
@@ -20097,6 +20915,143 @@ def cancel_stream(
                 _agent.interrupt(reason or "Cancelled by user")
             except Exception:
                 logger.debug("Failed to interrupt agent for stream %s", stream_id, exc_info=True)
+
+
+def _emit_cancel_pending_steer_leftovers(agent, q, session_id, stream_id):
+    """Queue pending_steer_leftover frames BEFORE the cancel frame.
+
+    Stop can finish while the provider call is still unwinding: the
+    worker's finally may queue leftovers after the SSE relay has
+    already stopped and the browser has closed its EventSource. The
+    cancel path must settle accepted pending steers itself, before
+    queuing 'cancel', so the browser can restore them into the
+    prompt box."""
+    if not agent or not q:
+        return
+    if _stale_steer_settlement(session_id, stream_id):
+        logger.info(
+            "Skipping stale cancel steer drain for session %s stream %s",
+            session_id, stream_id,
+        )
+        return
+    def _emit_leftover(record, session_id):
+        if not isinstance(record, (tuple, list)) or len(record) != 2:
+            return
+        text, steer_id = record
+        if not text or steer_id is None or not str(steer_id).strip():
+            return
+        try:
+            q.put_nowait(('pending_steer_leftover', {
+                'session_id': session_id, 'text': text, 'steer_id': str(steer_id),
+            }))
+        except Exception:
+            pass
+
+    # Restore any parts left by an older drain wrapper, then drain the agent
+    # itself one steer at a time. The finalizer's leftover drain leaves
+    # ticketed gateway transfers buffered for their owning caller.
+    _queue = getattr(agent, '_webui_steer_unpromoted', None)
+    if isinstance(_queue, list) and _queue:
+        for _leftover in list(_queue):
+            _emit_leftover(_leftover, session_id)
+        _queue.clear()
+
+    drain = getattr(agent, '_drain_leftover_steer', None)
+    if not callable(drain):
+        drain = getattr(agent, '_drain_pending_steer', None)
+    if not callable(drain):
+        return
+
+    _previous_emit = getattr(agent, '_webui_steer_emit', None)
+    try:
+        # A legacy drain wrapper may emit as a side effect. Terminal leftovers
+        # are restoration events, never new stream promotions.
+        agent._webui_steer_emit = None
+        previous_text = None
+        while True:
+            before_parts = _steer_pending_parts(agent)
+            text = drain()
+            if not isinstance(text, str) or not text.strip():
+                break
+            if text == previous_text and not before_parts:
+                break
+            previous_text = text
+            for _leftover in _drained_steer_part_records(agent, text, before_parts, session_id):
+                _emit_leftover(_leftover, session_id)
+    except Exception:
+        pass
+    finally:
+        try:
+            agent._webui_steer_emit = _previous_emit
+        except Exception:
+            pass
+
+
+def _recover_cancel_pending_user_turn(
+    messages: list,
+    pending_user: str,
+    pending_started: float,
+    *,
+    pending_source=None,
+    pending_attachments=None,
+    turn_token=None,
+) -> int:
+    """Recover the pending user row during cancel without duplicating it.
+
+    The current turn's token-owned row is preferred over a newer steer row.
+    If no matching row is persisted, append the pending prompt with its own
+    recovery timestamp and turn identity.  The caller owns the surrounding
+    cancel/session cleanup; this helper only mutates the supplied message list.
+    """
+    last_user = None
+    last_user_idx = None
+    if turn_token:
+        for idx in range(len(messages) - 1, -1, -1):
+            message = messages[idx]
+            if (
+                isinstance(message, dict)
+                and message.get("role") == "user"
+                and message.get("_active_turn_token") == turn_token
+            ):
+                last_user = message
+                last_user_idx = idx
+                break
+    if last_user is None:
+        for idx in range(len(messages) - 1, -1, -1):
+            message = messages[idx]
+            if isinstance(message, dict) and message.get("role") == "user":
+                last_user = message
+                last_user_idx = idx
+                break
+
+    already_persisted = False
+    if last_user is not None:
+        last_content = last_user.get("content")
+        last_ts = last_user.get("timestamp") or 0
+        if isinstance(last_content, str) and last_ts >= pending_started:
+            if pending_user == last_content or pending_user in last_content:
+                row_token = last_user.get("_active_turn_token")
+                if turn_token and row_token and row_token != turn_token:
+                    already_persisted = False
+                else:
+                    already_persisted = True
+    if already_persisted:
+        return last_user_idx
+
+    user_turn = {
+        "role": "user",
+        "content": pending_user,
+        "timestamp": _recovered_pending_timestamp(pending_started),
+    }
+    stamp_message_source(
+        user_turn,
+        pending_source,
+        active_turn_token=turn_token,
+    )
+    if pending_attachments:
+        user_turn["attachments"] = pending_attachments
+    messages.append(user_turn)
+    return len(messages) - 1
 
 
 def _cancel_stream_impl(
@@ -20436,60 +21391,14 @@ def _cancel_stream_impl(
                     _cancel_turn_token = build_active_turn_token(stream_id, _pending_started)
                     _msgs_for_recovery = _cs.messages if isinstance(_cs.messages, list) else None
                     if _pending_user and _msgs_for_recovery is not None:
-                        _last_user = None
-                        _last_user_idx = None
-                        for _idx in range(len(_msgs_for_recovery) - 1, -1, -1):
-                            _m = _msgs_for_recovery[_idx]
-                            if isinstance(_m, dict) and _m.get('role') == 'user':
-                                _last_user = _m
-                                _last_user_idx = _idx
-                                break
-                        _already_persisted = False
-                        if _last_user is not None:
-                            _last_content = _last_user.get('content')
-                            _last_ts = _last_user.get('timestamp') or 0
-                            # Only treat as already-persisted if the latest user turn
-                            # was created AT OR AFTER the current turn's pending_started_at.
-                            # An earlier turn whose content happens to be a substring
-                            # (e.g. prior reply was "ok", user now types "ok please continue")
-                            # must NOT short-circuit synthesis — that would re-introduce
-                            # the data-loss bug this guard is supposed to prevent.
-                            if isinstance(_last_content, str) and _last_ts >= _pending_started:
-                                # Tolerate the workspace prefix the streaming thread prepends.
-                                if _pending_user == _last_content or _pending_user in _last_content:
-                                    _row_token = _last_user.get('_active_turn_token')
-                                    if (
-                                        _cancel_turn_token
-                                        and _row_token
-                                        and _row_token != _cancel_turn_token
-                                    ):
-                                        # Content + recency is not turn ownership (re-gate
-                                        # 2026-10-06 item 3): a second interrupt of the same
-                                        # prompt inside one second must synthesize its OWN
-                                        # row (with its own token), not bind this turn's
-                                        # cancel identity to the previous interrupt's row.
-                                        # Token-less rows keep the established check.
-                                        _already_persisted = False
-                                    else:
-                                        _already_persisted = True
-                        if _already_persisted:
-                            _cancel_turn_start = _last_user_idx
-                        else:
-                            _recovered_ts = _recovered_pending_timestamp(_pending_started)
-                            _user_turn: dict = {
-                                'role': 'user',
-                                'content': _pending_user,
-                                'timestamp': _recovered_ts,
-                            }
-                            stamp_message_source(
-                                _user_turn,
-                                _pending_source,
-                                active_turn_token=_cancel_turn_token,
-                            )
-                            if _pending_atts:
-                                _user_turn['attachments'] = _pending_atts
-                            _msgs_for_recovery.append(_user_turn)
-                            _cancel_turn_start = len(_msgs_for_recovery) - 1
+                        _cancel_turn_start = _recover_cancel_pending_user_turn(
+                            _msgs_for_recovery,
+                            _pending_user,
+                            _pending_started,
+                            pending_source=_pending_source,
+                            pending_attachments=_pending_atts,
+                            turn_token=_cancel_turn_token,
+                        )
 
                         if isinstance(_cancel_turn_start, int):
                             # Bind the durable cancel hook to the same exact turn
@@ -20741,6 +21650,10 @@ def _cancel_stream_impl(
             except Exception:
                 logger.debug("Failed to note cancel event_id %s for stream %s", _cancel_event_id, stream_id, exc_info=True)
         try:
+            # Settle accepted pending steers BEFORE the cancel frame — the
+            # relay stops on 'cancel' and the browser closes its
+            # EventSource, so leftovers queued later are never received.
+            _emit_cancel_pending_steer_leftovers(agent, q, _cancel_session_id, stream_id)
             _payload = _cancel_event_payload('Cancelled by user', session=_cancel_session_payload)
             if reason:
                 _payload['message'] = str(reason)

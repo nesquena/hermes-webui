@@ -99,9 +99,11 @@ class TestSlashCommandHandlers:
         """/steer delegates to _trySteer which calls /api/chat/steer.
         Fallback behavior is covered in test_real_steer.py; this test pins
         delegation and blocks the old cancel-on-failure path."""
-        idx = COMMANDS_JS.find("async function cmdSteer(")
-        assert idx >= 0
-        body = COMMANDS_JS[idx:idx + 800]
+        body = _source_between(
+            COMMANDS_JS,
+            "async function cmdSteer(",
+            "\nfunction _steerFailureMessageKey",
+        )
         # cmdSteer delegates to _trySteer; fallback must not cancel.
         assert "_trySteer" in body, "cmdSteer must call _trySteer to use the real /api/chat/steer endpoint"
         # The shared helper must contain the non-cancelling fallback path.
@@ -114,7 +116,7 @@ class TestSlashCommandHandlers:
         assert gateway_fallback_idx >= 0
         assert gateway_queue_idx > gateway_fallback_idx
         assert "inp.value" in helper_body
-        assert "if(result&&result.accepted)" in helper_body
+        assert "if(result&&result.accepted&&!inflight.leftover)" in helper_body
         assert "S.pendingFiles=_remaining" in helper_body
         # Toast should differ from interrupt to signal it's the steer path
         assert "_steerFailureMessageKey" in helper_body or "steer_fail_" in helper_body
@@ -147,7 +149,12 @@ class TestSlashCommandHandlers:
         # by identity so files staged during the upload await are preserved. The
         # fallback path restores the draft and keeps staged files available.
         try_body = _source_between(COMMANDS_JS, "async function _trySteer(", "\nasync function cmdTitle")
-        accepted_idx = try_body.find("if(result&&result.accepted)")
+        claim_idx = try_body.find("claim this request's staged files NOW")
+        upload_idx = try_body.find("await _steerTextWithPendingFiles")
+        assert 0 <= claim_idx < upload_idx, (
+            "staged files must be claimed before the slow upload await"
+        )
+        accepted_idx = try_body.find("if(result&&result.accepted&&!inflight.leftover)")
         failure_idx = try_body.find("// Do not fall back to interrupt")
         # Identity-based removal of the delivered snapshot on accepted steer.
         clear_idx = try_body.find("S.pendingFiles=_remaining", accepted_idx)
@@ -329,12 +336,21 @@ class TestSendBusyBranchDispatch:
         branch_end = MESSAGES_JS.find("} else if(defaultMessageMode==='interrupt')", steer_idx)
         assert branch_end > steer_idx, "busy steer branch end not found"
         branch = MESSAGES_JS[steer_idx:branch_end]
-        assert "await _trySteer(text, /*explicitSteer=*/false)" in branch
+        # Background delivery: send() fires _trySteer WITHOUT awaiting the steer
+        # round-trip (immediate composer feedback), then returns. _trySteer owns
+        # failure recovery — draft restore and staged-file restore on failure —
+        # and clears staged files only after /api/chat/steer accepts.
+        steer_call = "_trySteer(text, /*explicitSteer=*/false, _steerAttempt?_steerAttempt.id:null)"
+        assert steer_call in branch
+        assert f"await {steer_call}" not in branch, (
+            "busy-steer dispatch must stay fire-and-forget: awaiting the upload "
+            "round-trip blocks the composer for the duration of the steer send"
+        )
         assert "_trySteer captures the owner session/files before awaiting uploads" in branch
         assert "_trySteer clears staged files only after /api/chat/steer accepts" in branch
         assert "_clearComposerDraft(S.session.session_id,text" not in branch
         try_body = _source_between(COMMANDS_JS, "async function _trySteer(", "\nasync function cmdTitle")
-        accepted_idx = try_body.find("if(result&&result.accepted)")
+        accepted_idx = try_body.find("if(result&&result.accepted&&!inflight.leftover)")
         failure_idx = try_body.find("// Do not fall back to interrupt")
         clear_idx = try_body.find("S.pendingFiles=_remaining", accepted_idx)
         assert accepted_idx >= 0 and clear_idx > accepted_idx

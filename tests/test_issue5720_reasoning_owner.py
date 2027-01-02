@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
+from tests._jsfn import node_config
 import subprocess
 from pathlib import Path
 
@@ -12,7 +12,7 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-NODE = shutil.which("node")
+NODE, NODE_AVAILABLE = node_config()
 
 
 def _run_reasoning_scene(
@@ -29,6 +29,8 @@ def _run_reasoning_scene(
     reasoning_boundary: str = "",
     lifecycle_case: str = "",
 ) -> dict:
+    if not NODE_AVAILABLE:
+        pytest.skip("node not available")
     assert NODE, "node is required for the #5720 browser-chain regression"
     env = os.environ.copy()
     env.setdefault("ISSUE5720_UI_JS", str(ROOT / "static" / "ui.js"))
@@ -71,7 +73,7 @@ def _run_reasoning_scene(
     return json.loads(result.stdout)
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_deepseek_reasoning_deltas_keep_one_live_row_owner():
     result = _run_reasoning_scene()
 
@@ -85,7 +87,30 @@ def test_deepseek_reasoning_deltas_keep_one_live_row_owner():
     assert result["inflight_reasoning_text"] == "Plan step"
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
+def test_compact_reasoning_deltas_keep_same_live_row_owner():
+    """Compact Worklog reasoning must not detach/reappend its live row per delta."""
+    result = _run_reasoning_scene(activity_mode="compact_worklog")
+
+    assert result["first_text"] == "Plan"
+    assert result["second_text"] == "Plan step"
+    assert result["same_node"] is True
+    assert result["live_reasoning_rows"] == 1
+
+
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
+def test_compact_reasoning_reuses_row_with_stream_attribute():
+    """Stream-scoped DOM identity must not force a thinking-row rebuild."""
+    result = _run_reasoning_scene()
+
+    assert result["no_stream_attribute_same_node"] is True
+    assert result["stream_attribute_same_node"] is True, (
+        "A stream-scoped existing row must be reused; replacing it on each "
+        "reasoning delta causes the visible vibration."
+    )
+
+
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_reasoning_uses_visible_fallback_when_anchor_declines_first_paint():
     result = _run_reasoning_scene(fail_first_anchor_render=True)
 
@@ -99,7 +124,7 @@ def test_reasoning_uses_visible_fallback_when_anchor_declines_first_paint():
     assert result["inflight_reasoning_text"] == "Plan step"
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_stale_stream_reasoning_cannot_claim_the_active_turn():
     result = _run_reasoning_scene(stale_active_stream=True)
 
@@ -110,7 +135,7 @@ def test_stale_stream_reasoning_cannot_claim_the_active_turn():
     assert result["inflight_reasoning_text"] == ""
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_reasoning_fallback_respects_show_thinking_false():
     result = _run_reasoning_scene(
         fail_first_anchor_render=True,
@@ -123,7 +148,7 @@ def test_reasoning_fallback_respects_show_thinking_false():
     assert result["anchor_reasoning_events"] == 0
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_reasoning_rebuilds_when_another_sessions_live_turn_blocks_anchor():
     result = _run_reasoning_scene(stale_live_turn=True)
 
@@ -136,7 +161,7 @@ def test_reasoning_rebuilds_when_another_sessions_live_turn_blocks_anchor():
     assert result["inflight_reasoning_text"] == "Plan step"
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_reasoning_fallback_rebuilds_from_another_sessions_live_turn():
     result = _run_reasoning_scene(
         fail_first_anchor_render=True,
@@ -153,7 +178,7 @@ def test_reasoning_fallback_rebuilds_from_another_sessions_live_turn():
     assert result["inflight_reasoning_text"] == "Plan step"
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 @pytest.mark.parametrize("activity_mode", ["transparent_stream", "compact_worklog"])
 def test_later_deferred_anchor_paint_updates_existing_reasoning_owner(activity_mode):
     result = _run_reasoning_scene(
@@ -173,7 +198,7 @@ def test_later_deferred_anchor_paint_updates_existing_reasoning_owner(activity_m
     assert result["inflight_reasoning_text"] == "Plan step"
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 @pytest.mark.parametrize("activity_mode", ["transparent_stream", "compact_worklog"])
 def test_later_deferred_anchor_paint_updates_exact_reasoning_owner(activity_mode):
     result = _run_reasoning_scene(
@@ -194,7 +219,7 @@ def test_later_deferred_anchor_paint_updates_exact_reasoning_owner(activity_mode
     assert exact["fallback_rows"] == 0
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_later_deferred_anchor_paint_remains_hidden_in_final_answer_only_mode():
     result = _run_reasoning_scene(
         activity_mode="hide_all_activity",
@@ -211,7 +236,7 @@ def test_later_deferred_anchor_paint_remains_hidden_in_final_answer_only_mode():
     assert result["anchor_reasoning_text"] == "Plan step"
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_reasoning_replay_burst_coalesces_paint_without_losing_text():
     result = _run_reasoning_scene(reasoning_burst=True)
     assert result["renders_before_frame"] == 0
@@ -220,7 +245,7 @@ def test_reasoning_replay_burst_coalesces_paint_without_losing_text():
     assert result["anchor_chars"] == 226_748
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_reasoning_frame_from_previous_session_cannot_paint_current_pane():
     result = _run_reasoning_scene(reasoning_burst=True, switch_before_frame=True)
     assert result["renders_after_frame"] == 0
@@ -228,7 +253,7 @@ def test_reasoning_frame_from_previous_session_cannot_paint_current_pane():
     assert result["anchor_chars"] == 226_748
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 @pytest.mark.parametrize("boundary", ["tool", "done", "cancel", "apperror", "interim"])
 def test_reasoning_boundary_flushes_tail_before_pending_frame(boundary):
     result = _run_reasoning_scene(reasoning_burst=True, reasoning_boundary=boundary)
@@ -241,7 +266,7 @@ def test_reasoning_boundary_flushes_tail_before_pending_frame(boundary):
         assert result["inflight_cleared"] is True
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_echo_before_frame_does_not_persist_a_thinking_placeholder():
     result = _run_reasoning_scene(reasoning_burst=True, lifecycle_case="echo")
     assert result["texts"] == []
@@ -249,7 +274,7 @@ def test_echo_before_frame_does_not_persist_a_thinking_placeholder():
     assert result["settled"] is True
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 @pytest.mark.parametrize("transport", ["reattach", "reconnect"])
 def test_closed_attachment_frame_cannot_overwrite_new_reasoning(transport):
     result = _run_reasoning_scene(reasoning_burst=True, lifecycle_case=transport)
@@ -258,14 +283,14 @@ def test_closed_attachment_frame_cannot_overwrite_new_reasoning(transport):
     assert result["renders_after_old_frame"] == result["renders_before_old_frame"]
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 def test_sse_error_with_first_reasoning_pending_keeps_one_reasoning_event():
     result = _run_reasoning_scene(reasoning_burst=True, lifecycle_case="sse_error")
     assert result["texts"] == ["OLD reasoning"]
     assert result["settled"] is True
 
 
-@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not on PATH")
 @pytest.mark.parametrize("activity_mode", ["transparent_stream", "compact_worklog"])
 def test_transport_recovery_paints_pending_token_before_retry(activity_mode):
     result = _run_reasoning_scene(
@@ -275,8 +300,13 @@ def test_transport_recovery_paints_pending_token_before_retry(activity_mode):
     )
     assert "LAST WORDS BEFORE DROP" not in result["before_error"]
     assert "LAST WORDS BEFORE DROP" in result["during_reconnect"]
-    assert result["pending_frames"] == 0
     assert result["old_source_closed"] is True
+    # transparent_stream paints the live scene synchronously, so no frame is left
+    # dangling. compact_worklog defers the legacy prose-bubble hide into one rAF
+    # (incremental fold, 4b3959b4e) so the answer never blanks at the paragraph
+    # -> tool boundary; that single pending frame is the deferred hide.
+    expected_pending_frames = 0 if activity_mode == "transparent_stream" else 1
+    assert result["pending_frames"] == expected_pending_frames
     assert result["inflight_text"] == "LAST WORDS BEFORE DROP NEW connection"
     assert "LAST WORDS BEFORE DROP NEW connection" in result["after_reconnect"]
 
@@ -880,11 +910,33 @@ if(process.env.ISSUE5720_MULTI_SEGMENT_FALLBACK==='1'){
   };
 }
 
+const runProbe=(withStream)=>{
+  const probeTurn=new FakeElement('div');
+  const probeGroup=ensureActivityGroup(probeTurn,{activityKey:'live:probe'});
+  probeGroup.setAttribute('data-live-anchor-scene-owner','1');
+  const probeList=_toolWorklogListEl(probeGroup);
+  const old=global._thinkingActivityNode('Plan');
+  old.setAttribute('data-anchor-scene-row','1');
+  old.setAttribute('data-anchor-row-id','live-reasoning:stream-1:1');
+  old.setAttribute('data-anchor-local-id','live-reasoning:stream-1:1');
+  old.setAttribute('data-anchor-row-role','thinking');
+  old.setAttribute('data-anchor-source-event-type','reasoning');
+  old.setAttribute('data-live-thinking-row','1');
+  if(withStream) old.setAttribute('data-anchor-stream-id','stream-1');
+  probeList.appendChild(old);
+  const input={row_id:'live-reasoning:stream-1:1',local_id:'live-reasoning:stream-1:1',role:'thinking',source_event_type:'reasoning',text:'Plan step'};
+  _renderAnchorSceneRowsIntoWorklog(probeGroup,[input],{live:true,settled:false});
+  return probeList.children[0]===old;
+};
+const probeStreamSame=runProbe(true);
+const probeNoStreamSame=runProbe(false);
 process.stdout.write(JSON.stringify({
   first_text:firstText,
   first_fallback_text:firstFallbackText,
   second_text:secondText,
   same_node:first===second,
+  stream_attribute_same_node:probeStreamSame,
+  no_stream_attribute_same_node:probeNoStreamSame,
   live_reasoning_rows:anchorRowsAfterRecovery.length,
   fallback_rows_after_recovery:fallbackRowsAfterRecovery.length,
   visible_reasoning_owners:anchorRowsAfterRecovery.length+fallbackRowsAfterRecovery.length,

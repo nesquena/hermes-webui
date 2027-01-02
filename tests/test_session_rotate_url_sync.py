@@ -53,6 +53,10 @@ const localStorage={setItem(key,value){
   stored.set(key,value);
 }};
 const _setActiveSessionUrl=URL_HELPER_AVAILABLE?(sid=>urls.push(sid)):undefined;
+// The completion block's steer-tombstone seed (tombstone commit) reads
+// window._seedSteerTombstonesFromSession behind a truthiness guard; the vm
+// realm has no window, so stub it like the other transcript helpers.
+const window={};
 """ + block + """
 assert.equal(S.session.session_id,'B');
 assert.equal(stored.get('hermes-webui-session'),STORAGE_BLOCKED?'A':'B');

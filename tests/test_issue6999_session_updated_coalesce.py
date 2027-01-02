@@ -22,14 +22,16 @@ the old SID -> no follow-up), duplicate events (max latched -> ONE follow-up).
 from __future__ import annotations
 
 import json
-import shutil
+from tests._jsfn import node_config
 import subprocess
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 SESSIONS_JS = (REPO / "static" / "sessions.js").read_text(encoding="utf-8")
 MESSAGES_JS = (REPO / "static" / "messages.js").read_text(encoding="utf-8")
-NODE = shutil.which("node")
+NODE, NODE_AVAILABLE = node_config()
 
 
 def _function_source(src: str, name: str) -> str:
@@ -90,6 +92,8 @@ def test_messages_handler_latches_instead_of_dropping_when_guard_held():
 
 
 def _run_node(script: str) -> dict:
+    if not NODE_AVAILABLE:
+        pytest.skip("node not available")
     assert NODE, "node is required for the coalesce harness"
     result = subprocess.run([NODE, "-e", script], text=True, capture_output=True, check=False)
     assert result.returncode == 0, result.stderr
@@ -246,3 +250,63 @@ console.log(JSON.stringify({{afterHeld, full: record}}));
         ["latch", "s1", 9],
         ["load", "s1", {"force": True, "externalRefreshReason": "session-updated", "keepStaleUntilLoaded": True}],
     ], out["full"]
+
+
+def test_session_updated_skips_optimistic_busy_handoff_but_still_loads_idle():
+    """busy=true/activeStreamId=null is a live handoff, not an idle refresh."""
+    start = MESSAGES_JS.index("es.addEventListener('session-updated', e => {")
+    end = MESSAGES_JS.index("\n    });", start)
+    body = MESSAGES_JS[start + len("es.addEventListener('session-updated', e => {") : end]
+    script = f"""
+const record = [];
+const sid = 's1';
+const S = {{session: {{session_id: 's1', message_count: 5}}, messages: [], busy: true, activeStreamId: null}};
+let _activeSessionExternalRefreshInFlight = false;
+const _coalesceSessionUpdatedWhileRefreshHeld = () => false;
+const _isSessionCurrentPane = () => true;
+const loadSession = (sid, opts) => record.push(['load', sid, opts]);
+global.S = S;
+const handler = (e) => {{
+{body}
+}};
+handler({{data: JSON.stringify({{session_id: 's1', message_count: 9}})}});
+const duringBusy = record.slice();
+S.busy = false;
+handler({{data: JSON.stringify({{session_id: 's1', message_count: 9}})}});
+console.log(JSON.stringify({{duringBusy, afterIdle: record}}));
+"""
+    out = _run_node(script)
+    assert out["duringBusy"] == [], out
+    assert out["afterIdle"] == [
+        ["load", "s1", {"force": True, "externalRefreshReason": "session-updated", "keepStaleUntilLoaded": True}]
+    ], out
+
+
+def test_guarded_session_updated_followup_uses_stale_swap():
+    """A coalesced update must not take the destructive clear-and-refetch path."""
+    owner = "async " + _function_source(SESSIONS_JS, "refreshActiveSessionIfExternallyUpdated")
+    script = f"""
+const record = [];
+const S = {{session: {{session_id: 's1', message_count: 3, active: false}}, messages: [{{role: 'user', content: 'old'}}], busy: false, activeStreamId: null}};
+let _activeSessionExternalRefreshInFlight = false;
+let _loadingSessionId = null;
+const _isMessageReaderUnpinned = () => false;
+const _drainSessionUpdatedPendingCount = () => {{}};
+const _isExternalSession = () => false;
+const _isDelegatedSubagentRow = () => false;
+const api = async () => ({{session: {{session_id: 's1', message_count: 5, last_message_at: 2, updated_at: 2, active: false}}}});
+const loadSession = async (sid, opts) => {{ record.push({{sid, opts}}); }};
+const renderSessionList = async () => {{}};
+{owner}
+(async () => {{
+  const result = await refreshActiveSessionIfExternallyUpdated('session-updated');
+  console.log(JSON.stringify({{result, record}}));
+}})();
+"""
+    out = _run_node(script)
+    assert out["record"], out
+    assert out["record"][0]["opts"] == {
+        "force": True,
+        "externalRefreshReason": "session-updated",
+        "keepStaleUntilLoaded": True,
+    }, out

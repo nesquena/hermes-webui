@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from api import config, streaming
-from tests.test_real_steer import _make_handler, _captured_response
+from tests.test_real_steer import _make_handler, _captured_response, _post_chat_steer
 
 
 @pytest.fixture
@@ -31,7 +31,7 @@ def scene(monkeypatch):
 
 def steer():
     h = _make_handler()
-    streaming._handle_chat_steer(h, {"session_id": "original", "text": "updated guidance"})
+    _post_chat_steer(h, {"session_id": "original", "text": "updated guidance"})
     return _captured_response(h)
 
 
@@ -44,7 +44,10 @@ def test_active_worker_accepts_after_compression_without_cache_mutation(scene, c
         config.SESSION_AGENT_CACHE["original"] = (other, "sig")
     before = dict(config.SESSION_AGENT_CACHE)
     assert steer() == {"accepted": True, "fallback": None, "stream_id": "run"}
-    agent.steer.assert_called_once_with("updated guidance")
+    agent.steer.assert_called_once_with(
+        "updated guidance", ticket=None, voice=None,
+        steer_id="steer-test", session_id="original",
+    )
     other.steer.assert_not_called()
     agent._session_db.close.assert_not_called()
     other._session_db.close.assert_not_called()
@@ -163,7 +166,10 @@ def test_cache_only_steer_requires_positive_stream_and_run_ownership(scene, owne
     result = steer()
     if ownership in ("both", "local-backend"):
         assert result == {"accepted": True, "fallback": None, "stream_id": "run"}
-        agent.steer.assert_called_once_with("updated guidance")
+        agent.steer.assert_called_once_with(
+            "updated guidance", ticket=None, voice=None,
+            steer_id="steer-test", session_id="original",
+        )
     elif ownership == "gateway-backend":
         assert result == {"accepted": False, "fallback": "gateway_steer_queued", "stream_id": "run"}
         agent.steer.assert_not_called()
@@ -215,7 +221,7 @@ def test_http_response_is_written_after_stream_lock_release(scene, monkeypatch):
         return payload
 
     monkeypatch.setattr(helpers, "j", respond)
-    result = streaming._handle_chat_steer(None, {"session_id": "original", "text": "hint"})
+    result = _post_chat_steer(None, {"session_id": "original", "text": "hint"})
     assert result["accepted"] is True
 
 

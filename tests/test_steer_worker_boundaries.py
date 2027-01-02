@@ -15,7 +15,7 @@ import pytest
 
 from api import config, models, streaming
 from api.models import Session
-from tests.test_real_steer import _captured_response, _make_handler
+from tests.test_real_steer import _captured_response, _make_handler, _post_chat_steer
 from tests.test_steer_cancel_ordering import ObservedLock
 
 
@@ -30,6 +30,7 @@ def worker_scene(tmp_path, monkeypatch):
         "SESSIONS", "STREAMS", "CANCEL_FLAGS", "AGENT_INSTANCES",
         "STREAM_PARTIAL_TEXT", "STREAM_REASONING_TEXT", "STREAM_LIVE_TOOL_CALLS",
         "STREAM_SESSION_OWNERS", "ACTIVE_RUNS", "SESSION_AGENT_LOCKS",
+        "SESSION_WRITEBACK_OWNERS",
     )}
     maps["SESSION_AGENT_CACHE"] = OrderedDict()
     maps["SESSIONS"] = OrderedDict()
@@ -82,16 +83,32 @@ def worker_scene(tmp_path, monkeypatch):
             assert lock.owner != threading.get_ident(), "interrupt under stream lock"
             scene.calls.append("interrupt")
 
-        def steer(self, text):
+        def steer(self, text, *, ticket=None, voice=None, steer_id=None, session_id=None):
+            from agent.interrupt_control import SteerPart
+
+            if steer_id is None or session_id is None:
+                raise ValueError("steer_id and session_id are required")
+            part = SteerPart(
+                ticket, text, voice, str(steer_id), str(session_id),
+            )
             with self.pending_lock:
-                self.pending.append(text)
+                self.pending.append(part)
+                self._pending_steer_parts = self.pending
+                self._pending_steer = "\n".join(p.text for p in self.pending) or None
             scene.calls.append("steer")
             return True
 
         def _drain_pending_steer(self):
             with self.pending_lock:
-                text = "\n".join(self.pending)
-                self.pending.clear()
+                if self.pending:
+                    part = self.pending.pop(0)
+                    text = part.text
+                    self._steer_last_drain = (text, [part])
+                else:
+                    text = ""
+                    self._steer_last_drain = (None, [])
+                self._pending_steer_parts = self.pending
+                self._pending_steer = "\n".join(p.text for p in self.pending) or None
             scene.drained.append(text)
             scene.on_drain()
             return text or None
@@ -221,6 +238,7 @@ def test_stop_during_agent_creation_prevents_provider_run(worker_scene, monkeypa
 @pytest.mark.parametrize("registered,rotated", [(True, True), (True, False), (False, False)])
 @pytest.mark.parametrize("first", ["steer", "drain"])
 def test_final_drain_fences_steer(worker_scene, monkeypatch, registered, rotated, first):
+    pytest.importorskip("agent.interrupt_control")
     scene = worker_scene
     reached, release = threading.Event(), threading.Event()
     request_thread = threading.get_ident()
@@ -260,7 +278,7 @@ def test_final_drain_fences_steer(worker_scene, monkeypatch, registered, rotated
         try:
             assert reached.wait(5), "worker never reached the requested boundary"
             handler = _make_handler()
-            streaming._handle_chat_steer(handler, {"session_id": "original", "text": "guidance"})
+            _post_chat_steer(handler, {"session_id": "original", "text": "guidance"})
             result = _captured_response(handler)
             if first == "steer":
                 assert result == {"accepted": True, "fallback": None, "stream_id": "run"}
@@ -272,9 +290,18 @@ def test_final_drain_fences_steer(worker_scene, monkeypatch, registered, rotated
         worker.result(timeout=10)
     emitted = list(scene.events.queue)
     assert not [payload for event, payload in emitted if event == "apperror"]
+    # Unhandled steers at completion are handed back as leftovers, not promoted
+    # into the current response. Acceptance remains pending-only.
     leftovers = [payload["text"] for event, payload in emitted if event == "pending_steer_leftover"]
-    assert leftovers == (["guidance"] if first == "steer" else [])
-    assert scene.drained == (["guidance"] if first == "steer" else [""])
+    delivered = [(payload["text"], payload.get("phase", "drain"))
+                 for event, payload in emitted if event == "steer_delivered"]
+    if first == "steer":
+        assert leftovers == ["guidance"]
+        assert delivered == [("guidance", "acceptance")]
+    else:
+        assert leftovers == []
+        assert delivered == []
+    assert 'guidance' in scene.drained if first == 'steer' else scene.drained == [""]
     assert scene.agent.pending == []
     assert finalizing_edges == [True], "final drain admission must close under the stream lock"
     assert "run" not in config.ACTIVE_RUNS

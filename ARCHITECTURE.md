@@ -929,6 +929,18 @@ to the active conversation rather than a global app setting.
     // Purpose: if user switches sessions while a request is pending,
     //   switching back shows the in-progress state instead of the saved state
 
+### 5.2.1 Steer identity invariant
+
+`steer_id` is unique **only within a single session**; it is not a globally
+unique identifier. Every identity used to compare, delete, deduplicate, replay,
+order, or render a steer must include both halves as **`session_id:steer_id`**
+(`sessionId:steerId` in JavaScript). Separate `session_id` and `steer_id` fields
+in an API payload are valid only when the consumer uses them together. A bare
+`steer_id`, message text, timestamp, or stream ID must never substitute for the
+session half. If either half is missing, preserve the record as ambiguous rather
+than matching it by text; this prevents inter-session collisions when IDs restart
+or are reused in another chat.
+
 ### 5.3 Key Functions Reference
 
 Session management:
@@ -1917,6 +1929,15 @@ Complete list of all HTTP endpoints as of Sprint 1 (v0.3).
                                stale one.
     /api/approval/respond      {"session_id", "choice": once|session|always|deny}
                                -> {"ok": true, "choice": choice}
+
+### Current steer routes
+
+    /api/chat/steer           {"session_id", "text", "steer_id"}
+                               -> {"accepted", "fallback", "stream_id"}; both identity fields are required.
+    /api/session/delete-steer {"session_id", "steer_id"}
+                               -> removes only that session's durable steer row and records the composite tombstone.
+    /api/session/import-pending-steers {"session_id", "stream_id", "pending":[{"index":0,"steer_id"}]}
+                               -> converts one explicitly owned current-stream occurrence only; multiple entries, missing ownership, or queue/stream drift return `ambiguous` without mutation. Handled transcript rows are not rewritten.
 
 ### GET Endpoints Added in Sprint 3
 

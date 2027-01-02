@@ -5,49 +5,14 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from tests._jsfn import function_body as _function_body
+from tests._jsfn import function_body as _function_decl
+
 REPO_ROOT = Path(__file__).parent.parent
 MESSAGES_JS = (REPO_ROOT / "static" / "messages.js").read_text(encoding="utf-8")
 SESSIONS_JS = (REPO_ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
 UI_JS = (REPO_ROOT / "static" / "ui.js").read_text(encoding="utf-8")
 NODE = shutil.which("node")
-
-
-def _function_body(src: str, name: str) -> str:
-    marker = f"function {name}("
-    start = src.find(marker)
-    assert start != -1, f"{name}() not found"
-    brace = src.find("){", start)
-    assert brace != -1, f"{name}() body not found"
-    brace += 1
-    depth = 1
-    i = brace + 1
-    while i < len(src) and depth:
-        if src[i] == "{":
-            depth += 1
-        elif src[i] == "}":
-            depth -= 1
-        i += 1
-    assert depth == 0, f"{name}() body did not close"
-    return src[brace + 1 : i - 1]
-
-
-def _function_decl(src: str, name: str) -> str:
-    marker = f"function {name}("
-    start = src.find(marker)
-    assert start != -1, f"{name}() not found"
-    brace = src.find("){", start)
-    assert brace != -1, f"{name}() body not found"
-    brace += 1
-    depth = 1
-    i = brace + 1
-    while i < len(src) and depth:
-        if src[i] == "{":
-            depth += 1
-        elif src[i] == "}":
-            depth -= 1
-        i += 1
-    assert depth == 0, f"{name}() body did not close"
-    return src[start:i]
 
 
 def test_attach_live_stream_reuses_existing_same_stream_transport():
@@ -730,6 +695,46 @@ def test_upsert_live_tool_call_complete_matches_by_name_burst_without_tid():
         "assert.strictEqual(INFLIGHT[activeSid].toolCalls.length, 1);\n"
     )
     result = subprocess.run([NODE, '-e', script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_upsert_distinct_explicit_tids_do_not_merge_same_signature():
+    """Explicit tool-call ids are authoritative. Two starts with different tids
+    but identical name/args must remain separate live rows; signature fallback is
+    for events without a stable id, not for merging two identified calls."""
+    assert NODE, "node not on PATH"
+    helper_defs = "\n".join([
+        _function_decl(MESSAGES_JS, "_stableStringify"),
+        _function_decl(MESSAGES_JS, "_hashString"),
+        _function_decl(MESSAGES_JS, "_toolCallSignature"),
+        _function_decl(MESSAGES_JS, "_liveToolTid"),
+        _function_decl(MESSAGES_JS, "_coerceLiveToolCallSignature"),
+        _function_decl(MESSAGES_JS, "_coerceLiveToolCallSeq"),
+        _function_decl(MESSAGES_JS, "_currentLiveToolAnchor"),
+        _function_decl(MESSAGES_JS, "_findPendingLiveToolCallIndex"),
+        _function_decl(MESSAGES_JS, "upsertLiveToolCall"),
+    ])
+    script = (
+        "const assert = require('assert');\n"
+        f"{helper_defs}\n"
+        "const uploaded=[]; let activeSid='sid'; const INFLIGHT={};\n"
+        "const S={toolCalls:[],messages:[]};\n"
+        "let assistantRow={getAttribute:()=> '7'};\n"
+        "let _assistantSegmentSeq=7; let _currentLiveSegmentSeq=7;\n"
+        "let _currentActivityBurstId=1; const assistantBody=null;\n"
+        "global.persistInflightState=()=>{}; global.S=S; global.INFLIGHT=INFLIGHT;\n"
+        "global.activeSid=activeSid; global.uploaded=uploaded;\n"
+        "global.assistantRow=assistantRow; global.assistantBody=assistantBody;\n"
+        "global._assistantSegmentSeq=_assistantSegmentSeq;\n"
+        "global._currentLiveSegmentSeq=_currentLiveSegmentSeq;\n"
+        "global._currentActivityBurstId=_currentActivityBurstId;\n"
+        "const first=upsertLiveToolCall({name:'read_file',args:{path:'/tmp/a'},tid:'T1'},'start');\n"
+        "const second=upsertLiveToolCall({name:'read_file',args:{path:'/tmp/a'},tid:'T2'},'start');\n"
+        "assert.strictEqual(INFLIGHT[activeSid].toolCalls.length,2);\n"
+        "assert.notStrictEqual(first,second);\n"
+        "assert.strictEqual(first.tid,'T1'); assert.strictEqual(second.tid,'T2');\n"
+    )
+    result = subprocess.run([NODE, "-e", script], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
 
 

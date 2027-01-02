@@ -2,25 +2,12 @@
 
 from pathlib import Path
 
+from tests._jsfn import function_body as _extract_function
+
 REPO = Path(__file__).parent.parent
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
 MESSAGES_JS = (REPO / "static" / "messages.js").read_text(encoding="utf-8")
 STYLE_CSS = (REPO / "static" / "style.css").read_text(encoding="utf-8")
-
-
-def _extract_function(src: str, name: str) -> str:
-    marker = f"function {name}("
-    idx = src.find(marker)
-    assert idx != -1, f"{name} not found"
-    depth = 0
-    for i, ch in enumerate(src[idx:], idx):
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return src[idx:i + 1]
-    raise AssertionError(f"Could not extract {name}")
 
 
 def test_messages_scroller_disables_browser_scroll_anchoring_on_desktop():
@@ -28,19 +15,18 @@ def test_messages_scroller_disables_browser_scroll_anchoring_on_desktop():
     # the transcript while the user reads earlier content.
     assert "@media (hover:hover) and (pointer:fine){.messages{overflow-anchor:none;}}" in STYLE_CSS, (
         "On desktop (mouse-driven devices) #messages must disable browser scroll "
-        "anchoring so tool/card inserts cannot yank the transcript. "
-        "On mobile (touch devices) overflow-anchor:auto is used instead to prevent "
-        "scrollTop=0 jank during innerHTML rebuild (#MOBILESCROLL)."
-    )
+        "anchoring so tool/card inserts cannot yank the transcript. The base "
+        "mobile rule uses the same overflow-anchor:none contract.")
 
 
-def test_messages_scroller_uses_overflow_anchor_auto_on_mobile():
-    # Mobile (touch): overflow-anchor:auto — prevents scrollTop=0 jank during
-    # innerHTML rebuild and streaming DOM updates (#MOBILESCROLL).
-    assert "overflow-anchor:auto;" in STYLE_CSS, (
-        "On mobile/touch devices #messages must default to overflow-anchor:auto "
-        "to prevent the browser painting a frame with scrollTop=0 between "
-        "innerHTML='' and snapshot restore."
+def test_messages_scroller_disables_browser_scroll_anchoring_on_mobile():
+    # The base .messages rule applies to touch/mobile as well as desktop:
+    # overflow-anchor:none prevents browser re-anchoring during rebuilds.
+    base_start = STYLE_CSS.index(".messages{")
+    base_rule = STYLE_CSS[base_start:STYLE_CSS.index("}", base_start) + 1]
+    assert "overflow-anchor:none;" in base_rule, (
+        "The base #messages rule must disable browser scroll anchoring on mobile "
+        "so innerHTML rebuilds cannot paint a transient scrollTop=0 frame."
     )
 
 

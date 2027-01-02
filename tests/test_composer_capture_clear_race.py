@@ -53,23 +53,33 @@ def _function_body(src: str, name: str) -> str:
 
 
 def test_composer_captured_and_cleared_before_upload_await():
-    """The fix: capture + textarea wipe must run before uploadPendingFiles()."""
+    """The fix: capture must run before uploadPendingFiles()."""
     body = _function_body(MESSAGES_JS, "send")
 
     capture_idx = body.index("const _submittedDraftTextForClear=$('msg').value||'';")
-    # The wipe sits immediately after the capture.
-    wipe_rel = body.index("$('msg').value='';autoResize();", capture_idx)
-    assert wipe_rel - capture_idx < 120, "the textarea wipe must sit immediately after the capture"
+    # The send-time draft signature is bound IMMEDIATELY after the capture
+    # (before any await). The textarea wipe itself moved DOWN to the optimistic
+    # pass (instant-feedback reorder): the prompt stays visible/yellow while the
+    # turn is admitted, and is cleared there only if the draft is unchanged or
+    # was appended to (greptile P1 #4995485848).
+    bind_rel = body.index("_inflightSubmittedText=_submittedDraftTextForClear;", capture_idx)
+    assert bind_rel - capture_idx < 120, (
+        "the send-time draft signature must be bound immediately after the capture"
+    )
+    guarded_clear_idx = body.index("if(_currentDraftVal===_submittedDraftTextForClear){")
+    assert guarded_clear_idx > capture_idx, (
+        "the optimistic pass must clear the UNCHANGED submitted draft"
+    )
 
     upload_idx = body.index("uploaded=await uploadPendingFiles(")
     directive_await_idx = body.index("const _directivePayload = await _pending.promise;")
 
     assert capture_idx < upload_idx, (
-        "composer capture+clear must happen BEFORE the uploadPendingFiles() await "
+        "composer capture must happen BEFORE the uploadPendingFiles() await "
         "(salvage of #4750 — closes the re-entrant double-send race)"
     )
     assert capture_idx < directive_await_idx, (
-        "composer capture+clear must happen BEFORE the forced-skill-directive await too"
+        "composer capture must happen BEFORE the forced-skill-directive await too"
     )
 
 
@@ -169,6 +179,10 @@ def _run_reentrant_guard_in_node(composer_value: str):
         // token (there is no shared in-flight slot), so the harness supplies the
         // binding send() would have snapshotted from its own argument.
         let _goalContinuationId = '';
+        // The instant-feedback reorder made the guard's swallow branch read the
+        // in-flight draft signature. Null keeps the branch inert (the signature
+        // never matches), so the stale-composer demo still reproduces queued==1.
+        let _inflightSubmittedText = null;
         const S = { session: { session_id: 'sid-1' }, pendingFiles: [], activeProfile: 'default' };
 
         // Stubs the guard branch touches.
