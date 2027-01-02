@@ -1059,6 +1059,25 @@ class TestBulletListItalicCollision:
         assert "<em>italic</em>" in out
 
 
+class TestNestedEmphasis:
+    """Bold and italic markers must nest without escaping generated tags."""
+
+    def test_italic_outer_bold_inner(self, driver_path):
+        out = _render(driver_path, "*italic with **bold** inside*")
+        assert "<em>italic with <strong>bold</strong> inside</em>" in out
+        assert "&lt;strong&gt;" not in out
+
+    def test_bold_outer_italic_inner(self, driver_path):
+        out = _render(driver_path, "**bold with *italic* inside**")
+        assert "<strong>bold with <em>italic</em> inside</strong>" in out
+        assert "&lt;em&gt;" not in out
+
+    def test_list_item_inline_md_preserves_nested_emphasis(self, driver_path):
+        out = _render(driver_path, "* *italic with **bold** inside*")
+        assert "<li><em>italic with <strong>bold</strong> inside</em></li>" in out
+        assert "&lt;strong&gt;" not in out
+
+
 class TestRendererGateRegressions7618:
     """Regressions for the two defects the release gate found in the #7618 fix.
 
