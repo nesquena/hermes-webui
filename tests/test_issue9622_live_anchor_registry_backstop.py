@@ -18,7 +18,8 @@ registry from under the reattached stream.
 
 The node harness reuses the #5720 attachLiveStream harness (stubs, fake DOM,
 FakeEventSource) up to its attach step and swaps in a timer stub that registers
-every timeout, including the 600000 ms backstop the #5720 harness drops.
+every timeout, including the backstop the #5720 harness drops. Registry timers
+are tagged by the scheduling helper and stream owner, not by their delay.
 """
 
 from __future__ import annotations
@@ -36,7 +37,6 @@ from tests.test_issue5720_reasoning_owner import _NODE_SCENE as _ISSUE5720_SCENE
 
 ROOT = Path(__file__).resolve().parents[1]
 NODE = shutil.which("node")
-BACKSTOP_MS = 600000
 _HARNESS_MARKER = "\nconst attachStart="
 
 
@@ -170,6 +170,44 @@ def test_backstop_ignores_replaced_registry_entry(live):
     assert after["rearmed"] == 0
 
 
+def _assert_cleanup_keeps_replacement(result: dict) -> None:
+    assert result["before_cleanup"]["entry_is_replacement"] is True
+    assert result["before_cleanup"]["explicit_cleanups"] == 1
+    assert result["after_cleanup"]["entry_is_replacement"] is True, (
+        "explicit cleanup removed a replacement registry"
+    )
+    assert result["after_cleanup"]["explicit_cleanups"] == 0
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_explicit_cleanup_ignores_replaced_registry_entry():
+    _assert_cleanup_keeps_replacement(_run_backstop_scene("cleanup_identity"))
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_cleanup_identity_guard_negative_control():
+    result = _run_backstop_scene("cleanup_identity", remove_cleanup_identity="1")
+    with pytest.raises(AssertionError, match="explicit cleanup removed a replacement"):
+        _assert_cleanup_keeps_replacement(result)
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.parametrize("ending", ["external_cancel", "terminal"])
+def test_one_session_cleanup_keeps_other_inflight_registry_and_projection(ending):
+    result = _run_backstop_scene("two_inflight", ending=ending)
+    before = result["before_first_cleanup"]
+    assert before["inflight"] == {"sid-1": "stream-1", "sid-2": "stream-2"}
+    assert before["registries"] == ["stream-1", "stream-2"]
+    assert before["second_tools"] == ["second-tool-1"]
+    after = result["after_first_cleanup"]
+    assert after["registries"] == ["stream-2"]
+    assert after["same_second_registry"] is True
+    assert after["inflight"] == {"sid-2": "stream-2"}
+    assert after["second_backstops"] == before["second_backstops"] == 1
+    assert after["second_tools"] == ["second-tool-1"]
+    assert result["after_second_tool"]["second_tools"] == ["second-tool-1", "second-tool-2"]
+
+
 @pytest.mark.skipif(NODE is None, reason="node not on PATH")
 def test_reconnected_stream_keeps_one_backstop_chain_and_stops_once_stream_ends():
     """A reconnect reuses the registry, so both closures arm a backstop. Only
@@ -287,12 +325,15 @@ def test_superseded_attach_give_up_cleanup_keeps_reattached_stream_registry():
 
 
 _BACKSTOP_SCENE = r"""
-const BACKSTOP_MS=600000;
-const GIVE_UP_CLEANUP_MS=120000;
 const allTimers=new Map();
 let nextTimerId=1000000;
 global.setTimeout=(fn,ms)=>{ const id=nextTimerId++; allTimers.set(id,{fn,ms:Number(ms)||0}); return id; };
 global.clearTimeout=id=>{ allTimers.delete(id); };
+global._registryTestTimeout=(kind,streamId,sessionId,fn,ms)=>{
+  const id=setTimeout(fn,ms);
+  Object.assign(allTimers.get(id),{kind,streamId,sessionId});
+  return id;
+};
 
 // Extra ui.js helpers so live tool rows paint through the anchor scene.
 for(const name of [
@@ -338,7 +379,21 @@ eval(extractFunc(messagesSrc,'_isSessionCurrentPane'));
 eval(extractFunc(messagesSrc,'_isSessionActivelyViewed'));
 eval(extractFunc(messagesSrc,'_dispatchExtensionTurnLifecycle'));
 eval(extractFunc(messagesSrc,'closeLiveStream'));
-eval(messagesSrc.slice(attachStart,attachEnd));
+let attachSource=messagesSrc.slice(attachStart,attachEnd);
+if(process.env.ISSUE9622_REMOVE_CLEANUP_IDENTITY==='1'){
+  const original=extractFunc(attachSource,'_scheduleAnchorRegistryCleanup');
+  const guarded='if(_anchorRegistryMap.get(streamId)===_anchorRegistry) _anchorRegistryMap.delete(streamId);';
+  if(original.split(guarded).length!==2) throw new Error('cleanup identity guard mutation boundary changed');
+  attachSource=attachSource.replace(original,original.replace(guarded,'_anchorRegistryMap.delete(streamId);'));
+}
+// Instrument only timeout registration in the two real scheduling helpers.
+// The callback objects, guards, delays and lifecycle decisions stay intact.
+for(const [name,kind] of [['_scheduleAnchorRegistryCleanup','cleanup'],['_scheduleAnchorRegistryBackstop','backstop']]){
+  const original=extractFunc(attachSource,name);
+  if(original.split('setTimeout(').length!==2) throw new Error('expected one timeout registration in '+name);
+  attachSource=attachSource.replace(original,original.replace('setTimeout(',"_registryTestTimeout('"+kind+"',streamId,activeSid,"));
+}
+eval(attachSource);
 
 const MODE=window._chatActivityDisplayMode;
 // Any render warning means a harness stub is missing and painting silently fell
@@ -347,21 +402,21 @@ const consoleWarnings=[];
 console.warn=(...args)=>{ consoleWarnings.push(args.map(String).join(' ')); };
 let originalRegistry=null;
 let replacementRegistry=null;
+let giveUpCleanupIds=[];
 function registryMap(){ return window._liveAnchorRegistries||null; }
-function timerIds(ms){
-  return Array.from(allTimers).filter(([,t])=>t.ms===ms).map(([id])=>id);
+function timerIds(kind,streamId=null){
+  return Array.from(allTimers).filter(([,t])=>t.kind===kind&&(streamId===null||t.streamId===streamId)).map(([id])=>id);
 }
-// Every 600000 ms timer: backstop-chain timers and any explicit cleanup that
-// uses the helper's default delay. Cases that must tell them apart pick the
-// explicit cleanups by the event that scheduled them (newTimerIds).
-function backstopIds(){ return timerIds(BACKSTOP_MS); }
-function newTimerIds(beforeIds, ms){ return timerIds(ms).filter(id=>!beforeIds.has(id)); }
+// Legacy snapshot counts include both kinds of registry timer. Tests that
+// exercise one lifecycle decision select its helper/owner or scheduling event.
+function backstopIds(){ return timerIds('backstop').concat(timerIds('cleanup')); }
+function newTimerIds(beforeIds,kind){ return timerIds(kind).filter(id=>!beforeIds.has(id)); }
 async function flushAsync(){ await new Promise(resolve=>setImmediate(resolve)); }
 // Run the short timers (reconnect probes, restore timer) one at a time until
 // `done()` holds; never the backstop chain or a 120 s explicit cleanup.
 async function drainShortTimers(done){
   for(let i=0;i<100&&!done();i++){
-    const next=Array.from(allTimers).find(([,t])=>t.ms!==BACKSTOP_MS&&t.ms!==GIVE_UP_CLEANUP_MS);
+    const next=Array.from(allTimers).find(([,t])=>t.kind!=='backstop'&&t.kind!=='cleanup');
     if(!next) break;
     fireTimers([next[0]]);
     await flushAsync();
@@ -396,7 +451,7 @@ function snapshot(previousIds){
     entry_is_replacement:!!replacementRegistry&&entry===replacementRegistry,
     backstops:ids.length,
     rearmed:previousIds?ids.filter(id=>!previousIds.includes(id)).length:0,
-    give_up_cleanups:timerIds(GIVE_UP_CLEANUP_MS).length,
+    give_up_cleanups:giveUpCleanupIds.filter(id=>allTimers.has(id)).length,
     projected_tools:projectedTools(),
     painted_tools:paintedTools(),
     fallback_tools:fallbackToolCards.slice(),
@@ -481,6 +536,49 @@ async function settle(){ for(let i=0;i<10;i++) await Promise.resolve(); }
     }
     out.before_fire=snapshot();
     out.after_first_fire=fireAllBackstops();
+  }else if(CASE==='cleanup_identity'){
+    await doneEvent(source);
+    await settle();
+    const cleanups=timerIds('cleanup','stream-1');
+    if(cleanups.length!==1) throw new Error('terminal event did not schedule one explicit cleanup');
+    replacementRegistry=window.HermesAssistantTurnAnchors.createAssistantTurnAnchorRegistry({
+      session_id:'sid-1',stream_id:'stream-1',run_id:null,
+    });
+    registryMap().set('stream-1',replacementRegistry);
+    out.before_cleanup=Object.assign(snapshot(),{explicit_cleanups:cleanups.length});
+    fireTimers(cleanups);
+    out.after_cleanup=Object.assign(snapshot(),{explicit_cleanups:timerIds('cleanup','stream-1').length});
+  }else if(CASE==='two_inflight'){
+    S.session={session_id:'sid-2',messages:[{role:'user',content:'second question'}]};
+    S.activeStreamId='stream-2';
+    attachLiveStream('sid-2','stream-2');
+    const second=FakeEventSource.instances.at(-1);
+    if(second===source) throw new Error('second session did not open its own transport');
+    const secondRegistry=registryMap().get('stream-2');
+    await tool(second,'second-tool-1');
+    function concurrentSnapshot(){
+      const scene=_projectLiveAnchorActivitySceneForStream('stream-2',MODE);
+      return {
+        inflight:Object.fromEntries(Object.entries(INFLIGHT).map(([sid,state])=>[sid,state.streamId])),
+        registries:Array.from(registryMap().keys()).sort(),
+        same_second_registry:registryMap().get('stream-2')===secondRegistry,
+        second_backstops:timerIds('backstop','stream-2').length,
+        second_tools:scene?uniq(scene.activity_rows.filter(row=>row&&row.role==='tool').map(row=>row.local_id)):null,
+      };
+    }
+    out.before_first_cleanup=concurrentSnapshot();
+    if(process.env.ISSUE9622_ENDING==='terminal'){
+      await doneEvent(source);
+      await settle();
+      fireTimers(timerIds('cleanup','stream-1'));
+    }else{
+      closeLiveStream('sid-1','stream-1');
+      delete INFLIGHT['sid-1'];
+      fireTimers(timerIds('backstop','stream-1'));
+    }
+    out.after_first_cleanup=concurrentSnapshot();
+    await tool(second,'second-tool-2');
+    out.after_second_tool=concurrentSnapshot();
   }else if(CASE==='reconnect'){
     // Same reattach sequence as the #5720 reattach lifecycle case.
     S.session={session_id:'sid-2'};
@@ -528,7 +626,7 @@ async function settle(){ for(let i=0;i<10;i++) await Promise.resolve(); }
     await doneEvent(reconnected);
     await settle();
     INFLIGHT['sid-1']={messages:[],uploaded:[],toolCalls:[],streamId:'stream-1'};
-    const doneCleanups=new Set(newTimerIds(beforeDone,BACKSTOP_MS));
+    const doneCleanups=new Set(newTimerIds(beforeDone,'cleanup'));
     const chainIds=backstopIds().filter(id=>!doneCleanups.has(id));
     out.after_done=Object.assign(snapshot(),{done_cleanups:doneCleanups.size,chain_timers:chainIds.length});
     // Fire only the two creation backstop chains: done's explicit cleanup
@@ -542,7 +640,8 @@ async function settle(){ for(let i=0;i<10;i++) await Promise.resolve(); }
     // The transport errors and every status probe fails, so this attach gives
     // up: it schedules its 120 s explicit cleanup and surfaces the error.
     await source.emit('error',{});
-    await drainShortTimers(()=>timerIds(GIVE_UP_CLEANUP_MS).length>0);
+    await drainShortTimers(()=>timerIds('cleanup').length>0);
+    giveUpCleanupIds=timerIds('cleanup');
     out.after_give_up=snapshot();
     // Within that window the session reattaches to the same, still-running
     // stream; the new attach reuses the registry.
@@ -553,14 +652,14 @@ async function settle(){ for(let i=0;i<10;i++) await Promise.resolve(); }
     const reconnected=FakeEventSource.instances.at(-1);
     if(reconnected===source) throw new Error('reattach did not open a new EventSource');
     out.after_reattach=snapshot();
-    fireTimers(timerIds(GIVE_UP_CLEANUP_MS));
+    fireTimers(giveUpCleanupIds);
     out.after_give_up_cleanup=snapshot();
     await tool(reconnected,'tool-2');
     out.after_tool_2=snapshot();
     const beforeDone=new Set(allTimers.keys());
     await doneEvent(reconnected);
     await settle();
-    const doneCleanups=newTimerIds(beforeDone,BACKSTOP_MS);
+    const doneCleanups=newTimerIds(beforeDone,'cleanup');
     out.after_done=Object.assign(snapshot(),{done_cleanups:doneCleanups.length});
     // The newest attach's own explicit cleanup still deletes the entry.
     fireTimers(doneCleanups);
