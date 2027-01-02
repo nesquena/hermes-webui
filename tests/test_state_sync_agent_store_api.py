@@ -152,15 +152,20 @@ def test_open_state_db_picks_the_store_api_this_agent_has(tmp_path):
 
 
 class _MockChat(BaseHTTPRequestHandler):
-    """OpenAI-compatible chat completions with fixed usage (prompt 11, completion 7)."""
+    """OpenAI-compatible chat completions with fixed usage (prompt 11, completion 7).
+
+    Each request's path and Authorization header are appended to the server's ``seen`` list, so a test
+    can check which credential the installed Agent actually sent and to which endpoint."""
 
     def log_message(self, *_a):
         pass
 
     def do_GET(self):
+        self._record()
         self._json({"object": "list", "data": [{"id": "probe-model", "object": "model"}]})
 
     def do_POST(self):
+        self._record()
         req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         usage = {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
         base = {"id": "c1", "created": int(time.time()), "model": "probe-model"}
@@ -180,6 +185,11 @@ class _MockChat(BaseHTTPRequestHandler):
             self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
         self.wfile.write(b"data: [DONE]\n\n")
 
+    def _record(self):
+        server = self.server
+        assert isinstance(server, _RecordingServer)
+        server.seen.append((self.command, self.path, self.headers.get("Authorization")))
+
     def _json(self, payload):
         body = json.dumps(payload).encode()
         self.send_response(200)
@@ -189,13 +199,21 @@ class _MockChat(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class _RecordingServer(ThreadingHTTPServer):
+    """The mock chat server, keeping each request's (method, path, Authorization) for assertions."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.seen: list[tuple[str, str, str | None]] = []
+
+
 def _mock_server():
     for port in range(18940, 18960):
         with socket.socket() as probe:
             if probe.connect_ex(("127.0.0.1", port)) == 0:
                 continue
         try:
-            server = ThreadingHTTPServer(("127.0.0.1", port), _MockChat)
+            server = _RecordingServer(("127.0.0.1", port), _MockChat)
         except OSError:
             continue
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -203,9 +221,10 @@ def _mock_server():
     pytest.skip("no free port in 18940-18959 for the mock chat server")
 
 
-def _run_webui_turns(tmp_path, sid):
+def _run_webui_turns(tmp_path, sid, api_key="dummy-key", seen=None):
     """Two WebUI-shaped AIAgent turns (platform='webui', session_db=SessionDB(path)) against the mock
-    server; returns the state.db path. The Agent's own aux title call names the row ('Agent reply', llm)."""
+    server; returns the state.db path. The Agent's own aux title call names the row ('Agent reply', llm).
+    When ``seen`` is a list, the mock server's (method, path, Authorization) records are copied into it."""
     run_agent = pytest.importorskip("run_agent")
     hermes_state = pytest.importorskip("hermes_state")
     db_path = tmp_path / "state.db"
@@ -213,7 +232,7 @@ def _run_webui_turns(tmp_path, sid):
     session_db = hermes_state.SessionDB(db_path=db_path)
     try:
         agent = run_agent.AIAgent(
-            model="probe-model", provider="custom", api_key="dummy-key",
+            model="probe-model", provider="custom", api_key=api_key,
             base_url=f"http://127.0.0.1:{server.server_address[1]}/v1",
             platform="webui", quiet_mode=True, enabled_toolsets=[], session_id=sid, session_db=session_db,
             stream_delta_callback=lambda *_a, **_k: None,
@@ -226,6 +245,8 @@ def _run_webui_turns(tmp_path, sid):
     finally:
         session_db.close()
         server.shutdown()
+        if seen is not None:
+            seen.extend(server.seen)
     return db_path
 
 
@@ -449,3 +470,24 @@ def test_background_title_syncs_a_local_fallback_as_derived(monkeypatch, model_t
     statuses = [data["status"] for kind, data in events if kind == "title_status"]
     assert statuses == (["fallback"] if model_title is None else [status])
     assert [source for _title, source in synced] == [expected_source]
+
+
+@pytest.mark.requires_agent_modules
+def test_agent_sends_the_constructor_key_to_the_constructor_endpoint(tmp_path, monkeypatch):
+    """Cross-layer contract WebUI relies on: the installed AIAgent sends the ``api_key`` WebUI passes to
+    its constructor, as a Bearer header, to the constructor's ``base_url``, and never an ambient
+    environment key. WebUI's custom-provider resolution (e.g. #8841/#9255 alias-collision refusal) only
+    decides which key/endpoint pair is handed to the constructor; this pins that the Agent really uses
+    that pair on the wire, on every supported Agent."""
+    decoy = "ambient-decoy-credential-0000"
+    for var in ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "CUSTOM_API_KEY"):
+        monkeypatch.setenv(var, decoy)
+    key = "constructor-key-for-adoption-check"
+    seen = []
+    _run_webui_turns(tmp_path, "webui-key-adoption", api_key=key, seen=seen)
+
+    posts = [(path, auth) for method, path, auth in seen if method == "POST" and path.endswith("/chat/completions")]
+    assert len(posts) >= 2, seen  # both turns reached the constructor's endpoint
+    assert all(path.startswith("/v1/") for path, _ in posts), posts
+    assert all(auth == f"Bearer {key}" for _, auth in posts), posts
+    assert not any(decoy in (auth or "") for _, _, auth in seen), seen
