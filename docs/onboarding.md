@@ -126,7 +126,8 @@ For API-key providers, the wizard writes the key to the active Hermes `.env`
 file and writes the default model/provider to `config.yaml`.
 
 For local providers, the API key field can be blank when the server is keyless.
-Most LM Studio, Ollama, vLLM, llama-server, and TabbyAPI installs run this way.
+Most LM Studio, Ollama, vLLM, llama-server, TabbyAPI, and Rapid-MLX installs run
+this way.
 Use **Test connection** to verify the Base URL and populate the model list
 before continuing.
 
@@ -159,6 +160,7 @@ API root. Common examples:
 |---|---|
 | LM Studio on the same non-Docker host | `http://127.0.0.1:1234/v1` |
 | Ollama on the same non-Docker host | `http://127.0.0.1:11434/v1` |
+| Rapid-MLX on the same non-Docker Mac (Apple Silicon) | `http://127.0.0.1:8000/v1` |
 | LM Studio from Docker Desktop | `http://host.docker.internal:1234/v1` |
 | Ollama from Docker Desktop | `http://host.docker.internal:11434/v1` |
 | Local server from Linux Docker Engine | `http://api.local:<port>/v1` with `api.local:host-gateway` in Compose `extra_hosts` |
