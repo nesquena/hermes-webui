@@ -9660,8 +9660,9 @@ function _sessionChildBadgeTooltip(label){
 }
 
 function _sessionStateTooltip({isStreaming=false,hasUnread=false}={}){
-  if(isStreaming) return 'Conversation is running';
-  if(hasUnread) return 'Unread completion';
+  const hint=(key,fallback)=>(typeof t==='function'?t(key):fallback);
+  if(isStreaming) return hint('session_state_running_hint','Conversation is running');
+  if(hasUnread) return hint('session_state_unread_hint','Unread completion');
   return '';
 }
 
