@@ -1069,19 +1069,24 @@ def apply_onboarding_setup(body: dict) -> dict:
     if api_key:
         _write_env_file(env_path, {provider_meta["env_var"]: api_key})
 
-    # Reload the hermes_cli provider/config cache so the next streaming call
-    # picks up the new key without requiring a server restart.
-    try:
-        from api.profiles import _reload_dotenv
-        _reload_dotenv(_get_active_hermes_home())
-    except Exception:
-        logger.debug("Failed to reload dotenv")
+    # Only the process profile's .env feeds os.environ; a save for another
+    # profile stays in its own .env, which its turns read (#9187).
+    from api.profiles import _is_process_profile_home
 
-    # Belt-and-braces: set directly on os.environ AFTER _reload_dotenv so the
-    # value survives even if _reload_dotenv cleared it (e.g. when _write_env_file
-    # wrote to disk but the profile isolation tracking hasn't seen it yet).
-    if api_key:
-        os.environ[provider_meta["env_var"]] = api_key
+    if _is_process_profile_home(env_path.parent):
+        # Reload the hermes_cli provider/config cache so the next streaming call
+        # picks up the new key without requiring a server restart.
+        try:
+            from api.profiles import _reload_dotenv
+            _reload_dotenv(env_path.parent)
+        except Exception:
+            logger.debug("Failed to reload dotenv")
+
+        # Belt-and-braces: set directly on os.environ AFTER _reload_dotenv so the
+        # value survives even if _reload_dotenv cleared it (e.g. when _write_env_file
+        # wrote to disk but the profile isolation tracking hasn't seen it yet).
+        if api_key:
+            os.environ[provider_meta["env_var"]] = api_key
 
     try:
         # hermes_cli may cache config at import time; ask it to reload if possible.
@@ -1144,15 +1149,22 @@ def apply_self_hosted_provider_setup(body: dict) -> dict:
         cfg["model"] = original_model_cfg
     _save_yaml_config(config_path, cfg)
 
+    env_home = _get_active_hermes_home()
     if api_key and env_var:
-        _write_env_file(_get_active_hermes_home() / ".env", {env_var: api_key})
-        os.environ[env_var] = api_key
+        _write_env_file(env_home / ".env", {env_var: api_key})
 
-    try:
-        from api.profiles import _reload_dotenv
-        _reload_dotenv(_get_active_hermes_home())
-    except Exception:
-        logger.debug("Failed to reload dotenv")
+    # Only the process profile's .env feeds os.environ; a save for another
+    # profile stays in its own .env, which its turns read (#9187).
+    from api.profiles import _is_process_profile_home
+
+    if _is_process_profile_home(env_home):
+        if api_key and env_var:
+            os.environ[env_var] = api_key
+        try:
+            from api.profiles import _reload_dotenv
+            _reload_dotenv(env_home)
+        except Exception:
+            logger.debug("Failed to reload dotenv")
 
     try:
         # hermes_cli may cache config at import time; ask it to reload if possible.

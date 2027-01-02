@@ -482,8 +482,11 @@ def test_anthropic_worker_reports_link_errors(monkeypatch, tmp_path):
 
 def test_anthropic_link_clears_env_and_writes_secret_free_marker(monkeypatch, tmp_path):
     import api.oauth as oauth
+    import api.profiles as profiles
     from api.onboarding import _provider_oauth_authenticated
 
+    # The process profile's own link clears the process env (a named profile's does not).
+    monkeypatch.setattr(profiles, "_PROCESS_PROFILE_HOME", str(tmp_path))
     env_path = tmp_path / ".env"
     env_path.write_text("ANTHROPIC_TOKEN=old-token\nANTHROPIC_API_KEY=old-key\nOTHER=value\n", encoding="utf-8")
     monkeypatch.setenv("ANTHROPIC_TOKEN", "old-token")
@@ -509,9 +512,11 @@ def test_anthropic_link_clears_env_and_writes_secret_free_marker(monkeypatch, tm
 
 def test_anthropic_env_clear_waits_for_chat_env_read_lock(monkeypatch, tmp_path):
     import api.oauth as oauth
+    import api.profiles as profiles
     import api.providers as providers
     from api.streaming import _ENV_LOCK
 
+    monkeypatch.setattr(profiles, "_PROCESS_PROFILE_HOME", str(tmp_path))  # the process profile's clear
     monkeypatch.setenv("ANTHROPIC_TOKEN", "old-token")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "old-key")
 

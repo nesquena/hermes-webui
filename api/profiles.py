@@ -195,6 +195,8 @@ _INITIAL_HERMES_HOME_LAUNCHER_DOTENV = (
 _INITIAL_HERMES_HOME_SHELL_DOTENV = (
     _shell_sourced_dotenv_values(Path(_INITIAL_HERMES_HOME) / '.env') if _INITIAL_HERMES_HOME else {})
 _NAMED_LAUNCH_HOME_AGENT_READINGS: dict[str, dict[str, str]] = {}
+# The root .env as each reader first read it, per root .env path and reader (_shared_launch_env_split()).
+_ROOT_ENV_LAUNCH_READINGS: dict[str, dict] = {}
 _INITIAL_ISOLATED_PROFILE_OPT_IN = os.getenv('HERMES_WEBUI_ISOLATED_PROFILE', '').strip().lower()
 _ISOLATED_SYMLINK_WARNING_EMITTED = False
 _ISOLATED_PROFILE_SHAPE_WITHOUT_OPT_IN_WARNING_EMITTED = False
@@ -2092,8 +2094,15 @@ def profile_env_for_background_worker(
         _has_scope = False
         if _secret_scope_mod is not None:
             try:
+                # #9187: another profile than the process's own gets the shared launch layer plus
+                # its own Agent scope, never the root .env (a routed miss returns the default, not
+                # the server's os.environ); the process profile's own worker keeps its runtime env.
+                _scope_mapping = (
+                    thread_env if _is_process_profile_home(profile_home_path)
+                    else profile_secret_scope_mapping(profile_home_path)
+                )
                 _scope_token = _set_secret_scope_for_profile(
-                    _secret_scope_mod, thread_env, profile_home_path
+                    _secret_scope_mod, _scope_mapping, profile_home_path
                 )
                 _has_scope = True
             except Exception:
@@ -2200,6 +2209,8 @@ def profile_env_for_thread_readonly(
     logger_override: Optional[logging.Logger] = None,
     *,
     include_root: bool = False,
+    allow_process_env_fallback: bool = False,
+    include_shared_launch_env: bool = False,
 ):
     """Bind a session profile's env to the CURRENT THREAD only.
 
@@ -2264,12 +2275,16 @@ def profile_env_for_thread_readonly(
     previous_block = bool(getattr(_thread_ctx, "block_process_env_fallback", False))
     # Any name that resolves to the root home (the legacy "default" or a renamed root alias, #1612) layers
     # the root .env over the launcher snapshot, exactly like "default".
-    thread_env = dict(_INITIAL_PROCESS_ENV) if _is_root_profile(profile) else {}
+    # Verified process-profile reads keep their own values first, with the live
+    # launch/process env available only for names this profile does not define.
+    thread_env = dict(_INITIAL_PROCESS_ENV) if _is_root_profile(profile) and not allow_process_env_fallback else {}
+    if include_shared_launch_env:
+        thread_env = {**_shared_launch_env_split()[0], **thread_env}
     thread_env.update(safe_runtime_env)
     thread_env["HERMES_HOME"] = str(profile_home_path)
     try:
         _thread_ctx.env = thread_env
-        _thread_ctx.block_process_env_fallback = True
+        _thread_ctx.block_process_env_fallback = previous_block or not allow_process_env_fallback
         yield
     finally:
         _thread_ctx.block_process_env_fallback = previous_block
@@ -2566,6 +2581,138 @@ def init_profile_state() -> None:
     _install_operator_env_as_agent_launch_env()
 
 
+def _shared_launch_env_split() -> tuple[dict[str, str], dict[str, int], tuple]:
+    """Split ``operator_env()`` into the launch env every profile shares and the root ``.env``'s values.
+
+    Returns ``(shared, root_keys, readers)``. When the launcher sourced the root ``.env`` (``HERMES_HOME``
+    unset or the root; ctl.sh sources ``${HERMES_HOME:-$HOME/.hermes}/.env``) the launch env holds that
+    file's values, matched here by value against the file as the Agent reads it, as ctl.sh decodes it and as
+    a shell's ``set -a; . file`` exports it (*readers*, in that order of preference). ``root_keys`` maps each
+    such key to the reading it matched; ``shared`` is the rest. Each reading is the file as it was the first
+    time this process read it that way (``init_profile_state``, at startup): a value the launcher exported must
+    stay out of ``shared`` after Settings changes or removes it in the file. Like ``_named_launch_home_readings()``,
+    WebUI's readings are kept from the first call; when WebUI's fallback reader stood in for the Agent's, its
+    reading is kept too (last in *readers*), and the Agent's is taken the first time its reader is available."""
+    root_env = Path(_DEFAULT_HERMES_HOME) / '.env'
+    readers = (_agent_env_file_reader(), _launcher_dotenv_values, _shell_sourced_dotenv_values)
+    root_readings: tuple[dict[str, str], ...] = ()
+    if not _INITIAL_HERMES_HOME or _is_root_profile_home(_INITIAL_HERMES_HOME):
+        recorded = _ROOT_ENV_LAUNCH_READINGS.setdefault(str(root_env), {})
+        readers += tuple(reader for reader in list(recorded) if reader not in readers)
+        for reader in readers:
+            if reader not in recorded:
+                recorded.setdefault(reader, reader(root_env))
+        root_readings = tuple(recorded[reader] for reader in readers)
+        if not any(root_readings):
+            logger.debug("No readable root .env values to leave out of the frozen launch env")
+    launch_env = operator_env()
+    # Each key is re-read the way it matched, so a saved active named profile keeps the value base gave it.
+    root_keys: dict[str, int] = {}
+    for k, v in launch_env.items():
+        index = _matching_reading(k, v, root_readings)
+        if index is not None:
+            root_keys[k] = index
+    return {k: v for k, v in launch_env.items() if k not in root_keys}, root_keys, readers
+
+
+class _RoutedSecretScope(dict):
+    """A routed profile's own values over a floor (the shared launch layer and ``HERMES_HOME``).
+
+    After plugin secret-source discovery the Agent's ``refresh_installed_secret_scope`` replaces the installed
+    mapping in place with ``owner_secret_scope(home)`` (update, then pop what the rebuild lacks): for a routed
+    home, its own scope alone. Removing a floor name restores the floor value, so the refreshed mapping is
+    ``profile_secret_scope_mapping(home)`` again; a revoked own or source value is still gone."""
+
+    __slots__ = ('_floor',)
+
+    def __init__(self, floor: dict, own: dict, home: str):
+        super().__init__(floor)
+        self.update(own)
+        self['HERMES_HOME'] = home
+        self._floor = {**floor, 'HERMES_HOME': home}
+
+    def pop(self, name, *default):
+        if name in self._floor:
+            value = dict.get(self, name, self._floor[name])
+            dict.__setitem__(self, name, self._floor[name])
+            return value
+        return super().pop(name, *default)
+
+    def __delitem__(self, name):
+        if name in self._floor:
+            dict.__setitem__(self, name, self._floor[name])
+        else:
+            super().__delitem__(name)
+
+    def clear(self):
+        super().clear()
+        super().update(self._floor)
+
+
+def profile_secret_scope_mapping(home) -> dict[str, str]:
+    """The Agent secret-scope mapping for a WebUI body serving *home*, as a routed profile sees it.
+
+    Named profiles inherit nothing from the root ``.env`` (#9187): the launch env every profile shares
+    (``_shared_launch_env_split()``, process-global names left to ``get_secret``'s own ``os.environ`` read, as
+    the Agent's ``launch_secret_scope`` does), then the profile's own scope as the Agent builds it (its
+    ``.env``, external secret sources, administrator-managed values), which wins. On an Agent without
+    ``build_profile_secret_scope`` the profile's own runtime env stands in for that scope."""
+    home = Path(home).expanduser()
+    try:
+        from agent.secret_scope import _is_global_env as is_global
+    except Exception:
+        def is_global(_name):
+            return False
+    try:
+        shared = _shared_launch_env_split()[0]
+    except Exception:
+        logger.warning("Failed to build the shared launch env for %s's secret scope", home, exc_info=True)
+        shared = {}
+    floor = {k: v for k, v in shared.items() if not is_global(k)}
+    try:
+        from agent.secret_scope import build_profile_secret_scope
+        own = build_profile_secret_scope(home)
+    except Exception:
+        logger.debug("Agent profile secret scope unavailable for %s; using its runtime env", home, exc_info=True)
+        own = filter_runtime_env_for_gateway_parity(get_profile_runtime_env(home))
+    # #9084: like the worker's mapping always did, name the home the mapping was built for (the scope's stamp).
+    return _RoutedSecretScope(floor, own, str(home))
+
+
+def bind_routed_profile_secret_scope(profile_home) -> Optional[tuple]:
+    """Bind *profile_home*'s secret scope (``profile_secret_scope_mapping``) for the current context when it is
+    not the process profile's own home, so an Agent ``get_secret`` miss returns the default instead of the
+    server's ``os.environ`` (which holds the root ``.env`` and other profiles' saves). Returns the handle for
+    ``reset_routed_profile_secret_scope``; None when nothing was bound (the process profile's own body keeps
+    ``os.environ`` semantics, or the Agent has no secret scope)."""
+    if not profile_home:
+        return None
+    try:
+        if _is_process_profile_home(profile_home):
+            return None
+    except Exception:
+        pass  # can't tell: bind it, a routed miss fails closed
+    mod = _resolve_secret_scope_module()
+    if mod is None:
+        return None
+    try:
+        return mod, _set_secret_scope_for_profile(mod, profile_secret_scope_mapping(profile_home), profile_home)
+    except Exception:
+        logger.warning("Failed to bind the profile secret scope for %s", profile_home, exc_info=True)
+        return None
+
+
+def reset_routed_profile_secret_scope(handle) -> None:
+    """Undo ``bind_routed_profile_secret_scope``."""
+    if handle is None:
+        return
+    mod, token = handle
+    try:
+        mod.reset_secret_scope(token)
+    except Exception:
+        logger.debug("Failed to reset the routed profile secret scope", exc_info=True)
+
+
 def _install_operator_env_as_agent_launch_env() -> None:
     """Build the Agent's launch-profile secret scopes from ``operator_env()`` (frozen here), not
     from the live ``os.environ``, which holds another profile's values while that profile's
@@ -2580,6 +2727,8 @@ def _install_operator_env_as_agent_launch_env() -> None:
     named launch profile (a saved active profile) gets exactly those keys from the current file each
     time its launch env is built, under its own ``.env``. Either way a key changed or removed in
     Settings applies without a restart."""
+    # Computed first: the call also records the startup root .env reading routed secret scopes use.
+    frozen, root_keys, readers = _shared_launch_env_split()
     try:
         from tui_gateway import launch_profile_policy as _lpp
     except Exception:
@@ -2589,22 +2738,6 @@ def _install_operator_env_as_agent_launch_env() -> None:
                        "launch-profile secret scopes keep reading the live process env")
         return
     root_env = Path(_DEFAULT_HERMES_HOME) / '.env'
-    # In order of preference when several match: the Agent's reading, ctl.sh's (double-quoted \n \r \t decoded),
-    # a shell's (escapes kept literal; the Agent's reader read that way up to v0.23.5, not since v0.23.6).
-    readers = (_agent_env_file_reader(), _launcher_dotenv_values, _shell_sourced_dotenv_values)
-    root_readings: list[dict[str, str]] = []
-    if not _INITIAL_HERMES_HOME or _is_root_profile_home(_INITIAL_HERMES_HOME):
-        root_readings = [reader(root_env) for reader in readers]
-        if not any(root_readings):
-            logger.debug("No readable root .env values to leave out of the frozen launch env")
-    launch_env = operator_env()
-    # Each key is re-read the way it matched, so a saved active named profile keeps the value base gave it.
-    root_keys: dict[str, int] = {}
-    for k, v in launch_env.items():
-        index = _matching_reading(k, v, root_readings)
-        if index is not None:
-            root_keys[k] = index
-    frozen = {k: v for k, v in launch_env.items() if k not in root_keys}
     if not root_keys or _is_root_profile_home(get_process_profile_home()):
         _lpp._launch_env = lambda: dict(frozen)
         return
@@ -2651,6 +2784,36 @@ def get_process_profile_home() -> Path:
     if _INITIAL_HERMES_HOME:
         return Path(_INITIAL_HERMES_HOME).expanduser()
     return _DEFAULT_HERMES_HOME
+
+
+def _is_process_profile_home(home: Path) -> bool:
+    """Whether *home* is the stable process-home identity used for routing."""
+    try:
+        return Path(home).expanduser().resolve() == get_process_profile_home().expanduser().resolve()
+    except OSError:
+        return False
+
+
+def _save_updates_process_env(home: Path, key: str) -> bool:
+    """Whether a Settings/onboarding save of *key* to *home*'s ``.env`` also updates ``os.environ``.
+
+    Only the process profile's ``.env`` feeds the shared process env (startup and process-wide
+    switches load it), so only its saves apply live. A save for another profile stays in that
+    profile's ``.env``, which its turns, workers and request scopes read themselves (#9187).
+    One exception keeps a rotated or removed root key from outliving its save: a launcher
+    started with ``HERMES_HOME`` unset (or root) sourced the root ``.env`` into the launch env,
+    so a root save still updates a key that env held (as ``operator_env()`` treats that home).
+    """
+    if _is_process_profile_home(home):
+        return True
+    from api import paths as _paths
+
+    # Kept as master's behaviour for process-level reads (a sticky named process profile
+    # launched from root). Named streaming turns stop reading os.environ once their routed
+    # per-turn secret scope binds (it leaves out root-.env-matching values), so this
+    # exception does not reach them then. Don't widen it to other homes or new keys.
+    launched_from_root = not _INITIAL_HERMES_HOME or _is_root_profile_home(_INITIAL_HERMES_HOME)
+    return launched_from_root and _is_root_profile_home(home) and key in _paths.STARTUP_ENV
 
 
 def switch_profile(name: str, *, process_wide: bool = True) -> dict:
