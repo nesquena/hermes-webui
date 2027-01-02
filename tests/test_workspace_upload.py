@@ -47,7 +47,7 @@ def post(path, body=None):
         return json.loads(e.read()), e.code
 
 
-def post_multipart(path, fields, files):
+def post_multipart(path, fields, files, timeout=10):
     """Post a multipart/form-data request. files: {name: (filename, bytes)}"""
     boundary = uuid.uuid4().hex.encode()
     body = b""
@@ -64,7 +64,7 @@ def post_multipart(path, fields, files):
     req = urllib.request.Request(BASE + path, data=body,
           headers={"Content-Type": f"multipart/form-data; boundary={boundary.decode()}"})
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read()), r.status
     except urllib.error.HTTPError as e:
         return json.loads(e.read()), e.code
@@ -736,10 +736,16 @@ class TestWorkspaceUploadArchive:
         members = {f"f{i}.txt": b"x" for i in range(10001)}
         zip_data = _make_zip(members)
 
+        # The server's own work here is small and bounded: ~0.1-0.2 s of CPU on an idle host,
+        # ~75% of it the stdlib parse of the 10001-entry central directory, linear in the member
+        # count (itself bounded by the upload byte cap), and no member is written. It is still the
+        # heaviest single request in this file, and a nice-19 test server held to ~1.5% of a CPU by
+        # busy neighbours measured 9.7 s for it, so the default 10 s client timeout is too tight.
         result, status = post_multipart(
             "/api/workspace/upload",
             {"session_id": sid, "path": ""},
             {"file": ("many.zip", zip_data)},
+            timeout=60,
         )
 
         assert status == 200, f"Upload failed {status}: {result}"
