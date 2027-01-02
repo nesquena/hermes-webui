@@ -57,6 +57,24 @@ async function cancelStream(reason){
     setBusy(false);
     if(typeof setComposerStatus==='function') setComposerStatus('');
     else setStatus('');
+    // #8668 gate (idle action controls): this branch idles the pane without a
+    // terminal SSE event, so the transcript has to be repainted from the idled
+    // state. renderMessages() derives Edit/Regenerate from S.busy; the
+    // running-turn paint omitted them, and nothing else repaints this path, so
+    // the last user row kept the button-less footer until an unrelated
+    // re-render. cancelled:false can also mean the run settled before the
+    // browser heard about it: the final answer may live only in the live DOM
+    // and INFLIGHT while S.messages still lacks it, and the delayed `done`
+    // event then fails the stream-owner check. Adopt the persisted
+    // cancel_stream() snapshot first — or keep the live output and do not
+    // repaint when that snapshot has not captured the turn yet (greptile
+    // #8668). The queue drain stays with setBusy(false) — this repaint does
+    // not touch it.
+    if(typeof adoptCancelledSessionSnapshotThenRepaint==='function'){
+      await adoptCancelledSessionSnapshotThenRepaint(sid);
+    }else if(typeof renderMessages==='function'){
+      renderMessages({preserveScroll:true});
+    }
     // /api/chat/cancel only exposes `cancelled:bool`, so we cannot
     // distinguish reasons — keep the toast generic and short.
     if(typeof _clearPendingPromptsForSession==='function') _clearPendingPromptsForSession(sid);
@@ -81,17 +99,12 @@ async function cancelSessionStream(session){
   }catch(e){/* close local stream; keep UI state honest below */}
   if(!respOk) return false;
   if(typeof closeLiveStream==='function') closeLiveStream(sid, streamId);
-  session.active_stream_id=null;
-  delete INFLIGHT[sid];
-  clearInflightState(sid);
-  if(S.session&&S.session.session_id===sid){
-    S.activeStreamId=null;
-    if(S.session) S.session.active_stream_id=null;
-    clearInflight();
-    setBusy(false);
-    if(typeof setComposerStatus==='function') setComposerStatus('');
-    else setStatus('');
-  }
+  // #8668 follow-up (greptile): clean up the STOPPED turn's prompts BEFORE the
+  // idle release below. setBusy(false) schedules a queued send after 120ms,
+  // while the snapshot wait can outlast it; this cleanup keys on the session
+  // only, so running it after the wait would stop the newer turn's pollers
+  // and hide its approval/clarify card — the server then waits for an answer
+  // the user can no longer give.
   if(typeof _clearPendingPromptsForSession==='function') _clearPendingPromptsForSession(sid);
   if(typeof stopApprovalPollingForSession==='function') stopApprovalPollingForSession(sid);
   if(typeof stopClarifyPollingForSession==='function') stopClarifyPollingForSession(sid);
@@ -102,6 +115,30 @@ async function cancelSessionStream(session){
   if(typeof _clarifySessionId!=='undefined' && _clarifySessionId===sid){
     stopClarifyPolling();
     hideClarifyCard(true, 'cancelled');
+  }
+  session.active_stream_id=null;
+  delete INFLIGHT[sid];
+  clearInflightState(sid);
+  if(S.session&&S.session.session_id===sid){
+    S.activeStreamId=null;
+    if(S.session) S.session.active_stream_id=null;
+    clearInflight();
+    setBusy(false);
+    if(typeof setComposerStatus==='function') setComposerStatus('');
+    else setStatus('');
+    // #8668 gate (idle action controls): same idle-without-terminal path as
+    // cancelStream() — repaint from the idled state so the settled transcript
+    // offers Edit and Regenerate instead of keeping the running-turn footer.
+    // Closing the stream above also closes the only channel left that could
+    // deliver cancel_stream()'s session snapshot, while the turn's streamed
+    // text lives only in the INFLIGHT entry / live DOM just cleared. Adopt the
+    // persisted snapshot BEFORE repainting; a plain repaint would rebuild from
+    // the older S.messages and erase the partial answer (greptile #8668).
+    if(typeof adoptCancelledSessionSnapshotThenRepaint==='function'){
+      await adoptCancelledSessionSnapshotThenRepaint(sid);
+    }else if(typeof renderMessages==='function'){
+      renderMessages({preserveScroll:true});
+    }
   }
   if(typeof renderSessionList==='function') renderSessionList();
   return true;

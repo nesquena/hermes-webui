@@ -31,8 +31,26 @@ def _js_function_decl(src: str, name: str) -> str:
     i = brace + 1
     in_str = None
     escaped = False
+    line_comment = False
+    block_comment = False
     while i < len(src) and depth:
         ch = src[i]
+        nxt = src[i + 1] if i + 1 < len(src) else ""
+        if line_comment:
+            # Comment prose, not code: a possessive apostrophe in a comment
+            # (e.g. loadSession()'s) used to open a string literal here and
+            # swallow every following brace.
+            if ch == "\n":
+                line_comment = False
+            i += 1
+            continue
+        if block_comment:
+            if ch == "*" and nxt == "/":
+                block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
         if in_str:
             if escaped:
                 escaped = False
@@ -40,7 +58,17 @@ def _js_function_decl(src: str, name: str) -> str:
                 escaped = True
             elif ch == in_str:
                 in_str = None
-        elif ch in ('"', "'", "`"):
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            block_comment = True
+            i += 2
+            continue
+        if ch in ('"', "'", "`"):
             in_str = ch
         elif ch == "{":
             depth += 1
