@@ -105,6 +105,11 @@ _SIDEBAR_SESSION_RESPONSE_FIELDS = {
     # #8245: the server's derived sidebar bucket (full scoped payload, before
     # source filtering and archive pagination); the client trusts it.
     "sidebar_is_cli_session",
+    # #9102 review: whether this row already has a writable copy in the WebUI
+    # session store. The browser's lineage resolver uses it to tell an external
+    # source that is still outside the store (a read-only projection) from one
+    # that was already imported, so only the latter answers an old segment link.
+    "sidebar_has_webui_copy",
     # #8791: the row's canonical profile group (renamed-root aliases folded onto
     # "default"); the client groups rows by it without needing the profile roster.
     "sidebar_profile_group",
