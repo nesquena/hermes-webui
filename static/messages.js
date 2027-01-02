@@ -2899,6 +2899,37 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     _closeSource(source);
     return true;
   }
+  // #9636: an attachment is one EventSource lifetime in a (session, stream)
+  // chain. Reconnects and reattaches can leave an older attachment's probe /
+  // restore / give-up continuations alive. Each source is stamped with the
+  // generation it was born under, and the newest born source is authoritative.
+  // A stale attachment may close only its own source and expire its own anchor
+  // registry; it must never clear the live attachment's INFLIGHT,
+  // S.activeStreamId, approval/clarify or render a connection-lost marker.
+  function _streamAttachmentIsCurrent(source){
+    if(!source||!source._attachGeneration) return true;
+    const generations=(typeof window!=='undefined')?window._streamAttachmentGenerations:null;
+    if(!generations) return true;
+    const current=generations.get(String(activeSid||'')+'\u0000'+String(streamId||''));
+    return current===undefined||current===source._attachGeneration;
+  }
+  function _registerStreamAttachment(source){
+    if(!source||typeof window==='undefined') return;
+    const generations=window._streamAttachmentGenerations=window._streamAttachmentGenerations||new Map();
+    const key=String(activeSid||'')+'\u0000'+String(streamId||'');
+    const generation=(generations.get(key)||0)+1;
+    generations.set(key,generation);
+    source._attachGeneration=generation;
+  }
+  function _bailOutOfStaleStreamAttachment(source){
+    if(_streamAttachmentIsCurrent(source)) return false;
+    // Only this attachment's own transport is closed and only its own anchor
+    // registry is scheduled for expiry (both identity/owner guarded, so a newer
+    // attachment's registry survives). Owner runtime state stays untouched.
+    _scheduleAnchorRegistryCleanup(120000);
+    _closeSource(source);
+    return true;
+  }
   function _clearActivePaneInflightIfOwner(){
     if(_isActiveSession()) clearInflight();
   }
@@ -3293,6 +3324,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
 
   function _reattachOrRestoreAfterDeferredStreamError(source){
     if(_terminalStateReached||_streamFinalized) return;
+    if(_bailOutOfStaleStreamAttachment(source)) return;
     if((S.session&&S.session.session_id)!==activeSid) return;
     (async()=>{
       try{
@@ -6710,6 +6742,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   }
 
   function _wireSSE(source){
+    // Stamp every EventSource at birth so async continuations of an older
+    // attachment can tell they have been superseded for this (session, stream)
+    // before they touch owner state (#9636).
+    _registerStreamAttachment(source);
     const existingLive=LIVE_STREAMS[activeSid];
     if(existingLive&&existingLive.source&&existingLive.source!==source){
       if(typeof existingLive.dispose==='function') existingLive.dispose(true);
@@ -7828,6 +7864,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         _closeSource(source);
         return;
       }
+      // #9636: this EventSource was superseded by a newer attachment of the
+      // same stream. Close only this source; the newer attachment owns the
+      // owner state and its own reconnect loop.
+      if(_bailOutOfStaleStreamAttachment(source)) return;
       // #3885: if a stream_end recovery is in flight, don't start a competing
       // reconnect — recovery polls server state and owns the terminal decision
       // (else its exhaustion could mute a freshly reconnected stream). Opus stage-LK.
@@ -7861,6 +7901,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         setComposerStatus(`Reconnecting… (1/${_retryDelays.length})`);
         const _probeReconnect=async(attempt=0)=>{
           if(_terminalStateReached || _streamFinalized) return;
+          // A newer attachment for this (session, stream) may have taken over
+          // while this probe was queued; it alone may touch owner state (#9636).
+          if(_bailOutOfStaleStreamAttachment(source)) return;
           if(!_isSessionCurrentPane(activeSid)) return;
           try{
             const st=await api(`/api/chat/stream/status?stream_id=${encodeURIComponent(streamId)}`);
@@ -7897,6 +7940,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             // If _restoreSettledSession hangs (flaky Tailscale), don't leave
             // the UI stuck on "Restoring session…" forever. Fall through to
             // _handleStreamError after 8s.
+            // #9636: but never let a superseded attachment's timer clear the
+            // live state of the attachment that has since taken over.
+            if(_bailOutOfStaleStreamAttachment(source)) return;
             _restoreTimedOut=true;
             if(!_terminalStateReached&&!_streamFinalized){
               if(_deferStreamErrorIfOffline()) return;
@@ -7922,6 +7968,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           if(_terminalStateReached||_streamFinalized) return;
           if(_deferStreamErrorIfOffline()) return;
           if(_deferStreamErrorIfPageHidden(source)) return;
+          if(_bailOutOfStaleStreamAttachment(source)) return;
           _flushReasoningToAnchor();
           _scheduleAnchorRegistryCleanup(120000);
           _handleStreamError(source);
@@ -8429,6 +8476,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       _closeSource(source);
       return;
     }
+    // #9636: a late give-up from an older attachment of this same stream must
+    // not clear the live state owned by the attachment that took over. Close
+    // only the stale source and let its own anchor registry expire.
+    if(_bailOutOfStaleStreamAttachment(source)) return;
     _clearStreamEndRecovery();
     // Opus review Q1: mirror done/apperror/cancel finalization so any pending rAF
     // cannot fire after renderMessages() has settled the DOM with the error message.
