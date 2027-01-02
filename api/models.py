@@ -15245,6 +15245,91 @@ def _reconcile_api_content_sidecars(sidecar_messages: list, state_messages: list
         used_sources.add(source_index)
         _copy_api_content_sidecar(sidecar[target_index], state[source_index])
 
+    # 6. Turn-reply anchor (#9435). A prompt owns the reply that immediately
+    # follows it, so an unmatched user row is the same occurrence when its
+    # immediate successor is one mutually-unique, compatible reply on both
+    # sides within the same wall-clock second. This proves prompts whose own
+    # timestamps straddle a second boundary; without an anchor they stay
+    # unattached.
+    source_index_by_id = {id(message): index for index, message in enumerate(state)}
+    full_state = [message for message in state_messages or () if isinstance(message, dict)]
+
+    def _reply_index(messages):
+        buckets = {}
+        identities = set()
+        for position, message in enumerate(messages):
+            if _message_sidecar_role(message) != "assistant":
+                continue
+            for identity in (_stable_message_identity_details, _state_db_row_identity_details):
+                value, valid = identity(message)
+                if valid and value is not None:
+                    identities.add((identity, value))
+            timestamp = _message_exact_timestamp(message)
+            if timestamp is not None:
+                second = _normalized_message_timestamp_for_key(timestamp)
+                buckets.setdefault(second, []).append(position)
+        return buckets, identities
+
+    sidecar_replies, sidecar_ids = _reply_index(sidecar)
+    state_replies, state_ids = _reply_index(full_state)
+    shared_reply_ids = sidecar_ids & state_ids
+
+    def _reply_pair_compatible(target, source) -> bool:
+        # Equal visible text (often empty) cannot establish which invocation
+        # followed a repeated prompt. Leave tool turns to stronger anchors.
+        if target.get("tool_calls") or source.get("tool_calls"):
+            return False
+        # A reply identified on both sides belongs to that occurrence even
+        # when clock skew puts its counterpart outside the current second.
+        for identity in (_stable_message_identity_details, _state_db_row_identity_details):
+            left, _ = identity(target)
+            right, _ = identity(source)
+            if left != right and ((identity, left) in shared_reply_ids or (identity, right) in shared_reply_ids):
+                return False
+        return _message_private_identity_compatible(target, source) and _visible_content_compatible(target, source)
+
+    for position, source_message in enumerate(full_state[:-1]):
+        source_index = source_index_by_id.get(id(source_message))
+        if (
+            source_index is None
+            or source_index in used_sources
+            or _message_sidecar_role(source_message) != "user"
+        ):
+            continue
+        source_reply = full_state[position + 1]
+        reply_timestamp = _message_exact_timestamp(source_reply)
+        if _message_sidecar_role(source_reply) != "assistant" or reply_timestamp is None:
+            continue
+        second = _normalized_message_timestamp_for_key(reply_timestamp)
+        target_replies = [
+            reply_position
+            for reply_position in sidecar_replies.get(second, ())
+            if _reply_pair_compatible(sidecar[reply_position], source_reply)
+        ]
+        if len(target_replies) != 1 or target_replies[0] == 0:
+            continue
+        target_index = target_replies[0] - 1
+        target_reply = sidecar[target_replies[0]]
+        reverse_replies = [
+            reply_position
+            for reply_position in state_replies.get(second, ())
+            if _reply_pair_compatible(target_reply, full_state[reply_position])
+        ]
+        if reverse_replies != [position + 1]:
+            continue
+        if target_index in used_targets:
+            continue
+        target_message = sidecar[target_index]
+        if (
+            _message_sidecar_role(target_message) != "user"
+            or not _message_identity_compatible(target_message, source_message)
+            or _session_message_api_content_key(target_message) is not None
+        ):
+            continue
+        used_targets.add(target_index)
+        used_sources.add(source_index)
+        _copy_api_content_sidecar(target_message, source_message)
+
 
 def _session_message_dedup_key(msg: dict):
     """Like _session_message_merge_key but preserves full-precision timestamp.
