@@ -7839,6 +7839,39 @@ main.main.showing-logs > #mainLogs{display:flex;}
   unicode-bidi:isolate;
 }
 
+/* RTL block geometry: lists, blockquotes, and Markdown tables.
+   The base .msg-body rules use physical left-side spacing, so RTL chat
+   clips or misplaces list markers and reverses Markdown table columns. */
+.chat-content-rtl .msg-body ul,
+.chat-content-rtl .msg-body ol{
+  margin:6px 1.5em 10px 0;
+  padding:0 1.5em 0 0;
+}
+/* Tool output keeps its own LTR list geometry. */
+.chat-content-rtl .tool-call-group-body ul,
+.chat-content-rtl .tool-call-group-body ol,
+.chat-content-rtl .tool-result ul,
+.chat-content-rtl .tool-result ol{
+  margin:6px 0 10px 20px;
+  padding:0 0 0 40px;
+}
+/* Blockquotes mirror their rule and padding to the right. */
+.chat-content-rtl .msg-body blockquote{
+  border-left:0;
+  border-right:3px solid var(--blue);
+  padding-left:0;
+  padding-right:14px;
+}
+/* Markdown tables keep the technical column order LTR; header and cell text
+   follow the table, not the surrounding RTL paragraph. */
+.chat-content-rtl .msg-body table,
+.chat-content-rtl .msg-body table th,
+.chat-content-rtl .msg-body table td{
+  direction:ltr;
+  text-align:left;
+  unicode-bidi:isolate;
+}
+
 /* Cap composer width on very wide displays so the chip-cluster gap stays bounded */
 @media (min-width:1600px) {
   .composer-box{max-width:1600px;margin:0 auto;}
