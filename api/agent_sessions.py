@@ -1028,35 +1028,68 @@ def read_importable_agent_session_rows(
                 messages_index_present = False
 
 
+        # Without ``idx_messages_session`` the correlated ``MAX(mx.timestamp)``
+        # candidate ordering rescans ``messages`` once per session (seconds on
+        # a few thousand sessions). Every missing-index projection — default
+        # sidebar, gateway watcher, cron/webhook/kanban views — orders through
+        # one read-only pre-aggregation pass instead; the listing never creates
+        # the index itself (that is drained maintenance, see
+        # ``scripts/ensure_state_db_read_indexes.py``).
+        use_preaggregated_candidate_order = (
+            use_messages_join
+            and messages_has_timestamp
+            and not messages_index_present
+        )
+        # Aggregate ``messages`` per ``session_id`` before joining ``sessions``
+        # so wide session columns (notably ``s.model_config``) are never copied
+        # into a per-message ``GROUP BY`` temp B-tree. When the unindexed
+        # candidate-ordering path already scans ``messages`` into
+        # ``latest_messages``, reuse those same per-session aggregates.
+        reuse_latest_messages = (
+            limit is not None
+            and use_preaggregated_candidate_order
+        )
+        stats_alias = "lm" if reuse_latest_messages else "ms"
+
         if use_messages_join:
-            actual_count_expr = f"COUNT(m.{count_col})"
+            message_agg_parts = [f"COUNT({{alias}}.{count_col}) AS actual_message_count"]
+            actual_count_expr = f"COALESCE({stats_alias}.actual_message_count, 0)"
             if 'role' in message_cols:
+                message_agg_parts.extend([
+                    "COUNT({alias}.role) AS role_count",
+                    "COUNT(CASE WHEN LOWER({alias}.role) = 'user' THEN 1 END) AS user_message_count",
+                ])
                 # NULL-only roles carry no evidence about who spoke. Keep the
                 # legacy message-count fallback for that Desktop session only;
                 # known assistant/tool-only sessions must still stay hidden.
                 user_message_count_expr = (
                     "CASE WHEN LOWER(COALESCE(s.source, '')) = 'desktop' "
-                    "AND COUNT(m.role) = 0 "
-                    f"THEN COUNT(m.{count_col}) "
-                    "ELSE COUNT(CASE WHEN LOWER(m.role) = 'user' THEN 1 END) END"
+                    f"AND COALESCE({stats_alias}.role_count, 0) = 0 "
+                    f"THEN COALESCE({stats_alias}.actual_message_count, 0) "
+                    f"ELSE COALESCE({stats_alias}.user_message_count, 0) END"
                 )
             else:
                 # Legacy schemas cannot prove message roles. Preserve their
                 # positive-message fallback instead of hiding Desktop history.
-                user_message_count_expr = f"COUNT(m.{count_col})"
-            last_activity_expr = "MAX(m.timestamp)" if messages_has_timestamp else "NULL"
-            join_clause = "LEFT JOIN messages m ON m.session_id = s.id"
-            group_by_clause = "GROUP BY s.id"
+                user_message_count_expr = f"COALESCE({stats_alias}.actual_message_count, 0)"
+            if messages_has_timestamp:
+                message_agg_parts.append("MAX({alias}.timestamp) AS last_message_at")
+                last_activity_expr = f"{stats_alias}.last_message_at"
+            else:
+                last_activity_expr = "NULL"
         else:
             # No usable messages table: use the denormalized per-session counts
             # and ``started_at`` so the rows still surface in the sidebar.
+            message_agg_parts = []
             actual_count_expr = "s.message_count"
             user_message_count_expr = "s.message_count"
             last_activity_expr = "NULL"
-            join_clause = ""
-            group_by_clause = ""
 
-        order_by_clause = "ORDER BY s.started_at DESC"
+        order_by_clause = (
+            f"ORDER BY COALESCE({stats_alias}.last_message_at, s.started_at) DESC"
+            if (use_messages_join and messages_has_timestamp)
+            else "ORDER BY s.started_at DESC"
+        )
         latest_messages_cte = None
         candidate_order_clause = "ORDER BY s.started_at DESC"
 
@@ -1163,30 +1196,20 @@ def read_importable_agent_session_rows(
                     "(s.project_id IS NULL OR TRIM(s.project_id) = '')"
                 )
 
-        # Without ``idx_messages_session`` the correlated ``MAX(mx.timestamp)``
-        # candidate ordering rescans ``messages`` once per session (seconds on
-        # a few thousand sessions). Every missing-index projection — default
-        # sidebar, gateway watcher, cron/webhook/kanban views — orders through
-        # one read-only pre-aggregation pass instead; the listing never creates
-        # the index itself (that is drained maintenance, see
-        # ``scripts/ensure_state_db_read_indexes.py``).
-        use_preaggregated_candidate_order = (
-            use_messages_join
-            and messages_has_timestamp
-            and not messages_index_present
-        )
         if use_preaggregated_candidate_order:
-            order_by_clause = "ORDER BY COALESCE(MAX(m.timestamp), s.started_at) DESC"
+            lm_select_cols = ",\n                        ".join(
+                part.format(alias="mx") for part in message_agg_parts
+            )
             latest_messages_cte = (
                 "latest_messages AS (\n"
-                "                    SELECT mx.session_id AS session_id, MAX(mx.timestamp) AS last_message_at\n"
+                "                    SELECT mx.session_id AS session_id,\n"
+                f"                        {lm_select_cols}\n"
                 "                    FROM messages mx\n"
                 "                    GROUP BY mx.session_id\n"
                 "                )"
             )
             candidate_order_clause = "ORDER BY COALESCE(lm.last_message_at, s.started_at) DESC, s.started_at DESC"
         elif use_messages_join and messages_has_timestamp:
-            order_by_clause = "ORDER BY COALESCE(MAX(m.timestamp), s.started_at) DESC"
             candidate_order_clause = (
                 "ORDER BY COALESCE(\n"
                 "                        (SELECT MAX(mx.timestamp) FROM messages mx WHERE mx.session_id = s.id),\n"
@@ -1240,6 +1263,13 @@ def read_importable_agent_session_rows(
             # can be resumed days later and should still surface at the top.
             # Oversampling preserves room for hidden compression segments or
             # other rows filtered after projection.
+            # SQLite 3.35+ supports ``AS MATERIALIZED`` so ``message_stats``
+            # reuses the candidate ids instead of re-evaluating ``candidates``.
+            cte_materialized = (
+                "AS MATERIALIZED"
+                if sqlite3.sqlite_version_info >= (3, 35, 0)
+                else "AS"
+            )
             if latest_messages_cte:
                 candidate_cte = (
                     "WITH {latest_messages_cte}, candidates AS (\n"
@@ -1255,6 +1285,33 @@ def read_importable_agent_session_rows(
                     where_clause=" AND ".join(where_clauses),
                     candidate_order_clause=candidate_order_clause,
                 )
+                stats_join_clause = "LEFT JOIN latest_messages lm ON lm.session_id = s.id"
+            elif use_messages_join:
+                ms_select_cols = ",\n                        ".join(
+                    part.format(alias="m") for part in message_agg_parts
+                )
+                candidate_cte = (
+                    "WITH candidates {cte_materialized} (\n"
+                    "                    SELECT s.id\n"
+                    "                    FROM sessions s\n"
+                    "                    WHERE {where_clause}\n"
+                    "                    {candidate_order_clause}\n"
+                    "                    LIMIT ?\n"
+                    "                ),\n"
+                    "                message_stats AS (\n"
+                    "                    SELECT m.session_id AS session_id,\n"
+                    "                        {ms_select_cols}\n"
+                    "                    FROM messages m\n"
+                    "                    WHERE m.session_id IN (SELECT id FROM candidates)\n"
+                    "                    GROUP BY m.session_id\n"
+                    "                )"
+                ).format(
+                    cte_materialized=cte_materialized,
+                    where_clause=" AND ".join(where_clauses),
+                    candidate_order_clause=candidate_order_clause,
+                    ms_select_cols=ms_select_cols,
+                )
+                stats_join_clause = "LEFT JOIN message_stats ms ON ms.session_id = s.id"
             else:
                 candidate_cte = (
                     "WITH candidates AS (\n"
@@ -1268,14 +1325,14 @@ def read_importable_agent_session_rows(
                     where_clause=" AND ".join(where_clauses),
                     candidate_order_clause=candidate_order_clause,
                 )
+                stats_join_clause = ""
 
             candidate_sql = f"""
                 {candidate_cte}
                 {select_sql}
                 FROM sessions s
                 JOIN candidates c ON c.id = s.id
-                {join_clause}
-                {group_by_clause}
+                {stats_join_clause}
                 {order_by_clause}
                 """
             # Compression segments and the post-projection visibility filters are
@@ -1356,17 +1413,42 @@ def read_importable_agent_session_rows(
                 row['parent_source'] = None
             return _result(selected, window_exhausted)
 
-        cur.execute(
-            f"""
-            {select_sql}
-            FROM sessions s
-            {join_clause}
-            WHERE {' AND '.join(where_clauses)}
-            {group_by_clause}
-            {order_by_clause}
-            """,
-            params,
-        )
+        if use_messages_join:
+            cte_materialized = (
+                "AS MATERIALIZED"
+                if sqlite3.sqlite_version_info >= (3, 35, 0)
+                else "AS"
+            )
+            ms_select_cols = ",\n                    ".join(
+                part.format(alias="m") for part in message_agg_parts
+            )
+            unbounded_sql = f"""
+                WITH matched_sessions {cte_materialized} (
+                    SELECT s.id
+                    FROM sessions s
+                    WHERE {' AND '.join(where_clauses)}
+                ),
+                message_stats AS (
+                    SELECT m.session_id AS session_id,
+                        {ms_select_cols}
+                    FROM messages m
+                    WHERE m.session_id IN (SELECT id FROM matched_sessions)
+                    GROUP BY m.session_id
+                )
+                {select_sql}
+                FROM sessions s
+                JOIN matched_sessions c ON c.id = s.id
+                LEFT JOIN message_stats ms ON ms.session_id = s.id
+                {order_by_clause}
+                """
+        else:
+            unbounded_sql = f"""
+                {select_sql}
+                FROM sessions s
+                WHERE {' AND '.join(where_clauses)}
+                {order_by_clause}
+                """
+        cur.execute(unbounded_sql, params)
         return _result(_project([dict(row) for row in cur.fetchall()]))
 
 
