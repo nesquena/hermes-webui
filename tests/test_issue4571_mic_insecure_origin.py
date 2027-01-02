@@ -106,7 +106,7 @@ def test_voice_mode_preflights_and_routes_permission_errors_through_shared_helpe
     start_body = _slice_between(
         BOOT_JS,
         "function _startListening(){",
-        "\n  function _voiceModeSend(){",
+        "\n  function _voiceModeSend(",
     )
     assert "_micOriginNeedsSecureContext()" in start_body
     assert "showToast(t('mic_insecure_origin'))" in start_body
