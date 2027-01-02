@@ -7173,6 +7173,277 @@ def _handle_session_anchor_scene(handler, body):
     return j(handler, {"ok": True, "message_index": idx, "message_ref": ref})
 
 
+def _state_db_row_frontier_from_count(origin_messages, count):
+    """Translate a legacy row COUNT marker into a durable row id.
+
+    #9369: a sidecar written before the frontier field existed carries only
+    ``truncation_state_db_row_count`` — a POSITION in the origin transcript.
+    The position still names the same boundary, so the row id at that
+    position is the equivalent frontier.  Returns ``None`` when the position
+    cannot be translated (the transcript shrank, or the rows carry no
+    identity), in which case the caller keeps the legacy behaviour.
+    """
+    try:
+        count = int(count)
+    except (TypeError, ValueError):
+        return None
+    if count <= 0:
+        return None
+    origin_messages = list(origin_messages or [])
+    if count > len(origin_messages):
+        return None
+    # The count names how many origin rows the copy had reached, so the last
+    # of those rows is at index count - 1.
+    row_id = _state_db_row_identity(origin_messages[count - 1])
+    if row_id is None:
+        return None
+    try:
+        return int(row_id)
+    except (TypeError, ValueError):
+        return None
+
+
+def _admitted_origin_row_count(current_messages, origin_messages):
+    """Return how many origin rows the copy has already admitted.
+
+    #9369: the count is the number of origin rows the copy already holds,
+    judged by row identity where it is available and by exact visible-content
+    identity for WebUI-owned rows that carry no durable id yet.  It names the
+    boundary the origin transcript had reached, so an origin row beyond it is
+    genuinely new.
+
+    Returns ``None`` when the boundary cannot be established, in which case
+    the caller admits no identity-less origin row at all (admitting one could
+    resurrect a removed row).
+    """
+    current_messages = list(current_messages or [])
+    origin_messages = list(origin_messages or [])
+    if not origin_messages:
+        return None
+
+    # The LAST origin row the copy covers is the boundary the origin transcript
+    # had reached — the rows the copy skipped between its own rows are the ones
+    # the user removed.
+    boundary = 0
+    for index, _row_id in _match_copy_rows_to_origin_rows(
+        current_messages, origin_messages
+    ):
+        boundary = max(boundary, index + 1)
+    if boundary:
+        return boundary
+
+    # No row identity and no exact content match on either side: match the
+    # copy against the origin by content identity and take the LAST origin row
+    # the copy covers.  The copy's own turns do not move the boundary backwards.
+    copy_keys = {
+        _session_message_merge_key(message)
+        for message in current_messages
+    }
+    boundary = 0
+    for index, origin_message in enumerate(origin_messages):
+        if _session_message_merge_key(origin_message) in copy_keys:
+            boundary = index + 1
+    if boundary:
+        return boundary
+
+    # Nothing matched: the copy's provenance cannot establish a boundary.
+    # Returning a position here would make the merge admit identity-less
+    # origin rows and could resurrect removed rows.  Unknown is not a boundary.
+    return None
+
+
+def _merge_new_origin_rows_by_row_frontier(
+    current_messages, origin_messages, frontier, position_boundary=None,
+):
+    """Admit exactly the origin rows a truncated copy has not seen yet.
+
+    #9369: a claimed copy that the user truncated is no longer a contiguous
+    prefix of the origin transcript, so the prefix check cannot decide what is
+    new.  The durable state.db row id can: ``frontier`` is the last origin
+    row the copy had reached when it was truncated.
+
+    Three properties matter here, and each one is a separate failure mode:
+
+    * the rows the user REMOVED are never re-admitted — they sit at or below
+      the frontier, which names the position the origin transcript had
+      reached when the copy was truncated;
+    * a genuinely new origin row is admitted EXACTLY ONCE — rows already
+      present in the copy are matched by row id, so a second refresh does not
+      append the same row again (the reason a row COUNT cannot be used here:
+      the origin transcript keeps growing, so a count keeps pointing at
+      rows the previous refresh already appended);
+    * a divergent WebUI-owned turn is never overwritten — the copy's own
+      turns carry no origin row id, and they are kept in place.
+
+    The copy's order is preserved: the retained rows keep their positions and
+    the newly admitted origin rows are appended in origin order.
+
+    ``position_boundary`` is the compatibility fallback only when ``frontier``
+    is ``None``.  It is used for origin readers that cannot supply durable row
+    ids at all, where an explicit legacy count is the only available boundary.
+    Once a row-id frontier exists, identity-less origin rows are not admitted:
+    a count can be stale after an earlier refresh or meaningless after
+    compression, so position alone cannot prove that a row is genuinely new.
+    """
+    current_messages = list(current_messages or [])
+    origin_messages = list(origin_messages or [])
+    if not origin_messages:
+        return current_messages
+
+    # The rows the copy already holds, by durable origin row id.  This is the
+    # authority for "already admitted" — it survives the copy's own
+    # truncation and it keeps growing as the refresh admits new origin rows,
+    # so a later refresh cannot append the same row twice.
+    admitted_row_ids = {
+        str(row_id)
+        for message in current_messages
+        if (row_id := _state_db_row_identity(message)) is not None
+    }
+
+    # A WebUI-owned turn the copy wrote itself carries no durable origin row id
+    # until an origin projection reaches it.  Once the origin holds that row, a
+    # refresh must recognize it as already held instead of appending a second
+    # copy: the copy row and the origin row are the same logical turn.  Claim
+    # them by the ordered content-identity match, so only rows that really
+    # correspond to a held copy row are skipped.
+    if frontier is not None:
+        for _index, claimed_row_id in _match_copy_rows_to_origin_rows(
+            current_messages, origin_messages
+        ):
+            if claimed_row_id is None:
+                continue
+            try:
+                if int(claimed_row_id) > int(frontier):
+                    admitted_row_ids.add(str(claimed_row_id))
+            except (TypeError, ValueError):
+                continue
+
+    # The copy keeps every row it holds: a WebUI-owned turn carries no origin
+    # row id, so the refresh must not claim it, replace it or reorder it away,
+    # and an origin row the copy already holds (below the frontier, or
+    # admitted by an earlier refresh) keeps its position.
+    kept = list(current_messages)
+
+    for index, message in enumerate(origin_messages):
+        row_id = _state_db_row_identity(message)
+        if row_id is None or frontier is None:
+            # No proven identity for this origin row (or no row-id frontier at
+            # all): fall back to the position the origin transcript had
+            # reached.  Admitting a row must not resurrect a removed one, so
+            # it is placed strictly after that boundary.
+            if position_boundary is None or index < position_boundary:
+                continue
+            kept.append(message)
+            continue
+        if int(row_id) <= int(frontier):
+            continue
+        if str(row_id) in admitted_row_ids:
+            continue
+        kept.append(message)
+        admitted_row_ids.add(str(row_id))
+
+    if frontier is not None:
+        kept = _enrich_held_copy_rows_with_origin_tool_metadata(
+            kept, origin_messages
+        )
+    return kept
+
+
+_ORIGIN_TOOL_METADATA_KEYS = ("tool_calls", "tool_call_id", "tool_name", "name")
+
+
+def _enrich_held_copy_rows_with_origin_tool_metadata(kept, origin_messages):
+    """Backfill tool metadata onto held copy rows from the matching origin row.
+
+    #9369: a claimed copy keeps its own rows across truncation, and those rows
+    may predate the origin's tool metadata (#1772).  The marked refresh path
+    never reached the unmarked ``_is_cli_tool_metadata_enrichment`` branch, so
+    a refreshed tool card could stay empty.  Only a row whose durable id AND
+    visible content match the origin row is enriched, and only fields the copy
+    lacks: the copy stays the display authority and no tool call is dropped.
+    The visible-content comparison ignores ``tool_calls``, ``tool_call_id``
+    and ``tool_name`` because those are the fields being backfilled.
+    Rows are copied before mutation so a share snapshot cannot touch the live
+    sidecar's dicts.
+    """
+    origin_by_row_id = {}
+    for message in origin_messages or []:
+        row_id = _state_db_row_identity(message)
+        if row_id is not None:
+            origin_by_row_id.setdefault(str(row_id), message)
+    if not origin_by_row_id:
+        return kept
+    enriched = list(kept)
+    for index, message in enumerate(kept):
+        row_id = _state_db_row_identity(message)
+        if row_id is None:
+            continue
+        origin = origin_by_row_id.get(str(row_id))
+        if origin is None:
+            continue
+        if (
+            _origin_row_content_identity(message, include_tool_calls=False)
+            != _origin_row_content_identity(origin, include_tool_calls=False)
+        ):
+            continue
+        missing = {
+            key: copy.deepcopy(origin.get(key))
+            for key in _ORIGIN_TOOL_METADATA_KEYS
+            if not message.get(key) and origin.get(key)
+        }
+        if not missing:
+            continue
+        replacement = dict(message)
+        replacement.update(missing)
+        enriched[index] = replacement
+    return enriched
+
+
+def _refresh_marked_cli_origin_rows(session, origin_messages):
+    """Apply truncation-aware admission to one CLI refresh entry point.
+
+    Chat-start and explicit CLI import refresh share this helper so neither
+    path can replace a truncated copy with the full origin transcript.  Returns
+    ``None`` when the session has no truncation marker and the caller should
+    keep its historical unmarked refresh behavior.
+    """
+    current_messages = list(getattr(session, "messages", None) or [])
+    legacy_count = getattr(session, "truncation_state_db_row_count", None)
+    frontier = getattr(session, "truncation_state_db_row_frontier", None)
+    if frontier is None and legacy_count is not None:
+        # Translate a pre-frontier sidecar once and persist the authority.  A
+        # later refresh must not reinterpret an already-advanced count against
+        # a compressed or re-stitched origin.
+        frontier = _state_db_row_frontier_from_count(origin_messages, legacy_count)
+        if frontier is not None:
+            session.truncation_state_db_row_frontier = frontier
+    if frontier is None and legacy_count is None:
+        return None
+
+    merged = _merge_new_origin_rows_by_row_frontier(
+        current_messages,
+        origin_messages,
+        frontier,
+        # Position is only the explicit legacy compatibility fallback when no
+        # row-id frontier could be proven.  Once a frontier exists, an
+        # identity-less origin row cannot be placed safely and fails closed.
+        position_boundary=(legacy_count if frontier is None else None),
+    )
+    admitted = _admitted_origin_row_count(merged, origin_messages)
+    if admitted is not None and (
+        legacy_count is None or int(legacy_count) < int(admitted)
+    ):
+        session.truncation_state_db_row_count = int(admitted)
+    return merged
+
+
+def _read_cli_session_messages_with_row_identity(sid, *, profile=None):
+    """Use the shared identity-reader fallback with this module's reader."""
+    from api.session_ops import _read_cli_session_messages_with_row_identity as _read
+
+    return _read(sid, profile=profile, reader=get_cli_session_messages)
+
+
 def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False, for_chat: bool = False):
     """Get a session, materializing from CLI/agent metadata if not in WebUI store.
 
@@ -7209,12 +7480,21 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False,
         ):
             raise PermissionError("read-only subagent child session")
         if refresh_cli_messages and getattr(s, "is_cli_session", False):
-            latest_messages = get_cli_session_messages(
+            # #9369: read the origin transcript WITH its durable row ids.
+            # Row identity is the authority for "which origin rows this copy
+            # has already admitted": the truncated copy is no longer a
+            # contiguous prefix of the origin transcript, and a row COUNT is a
+            # position in a transcript that keeps growing (so it would
+            # re-admit rows the previous refresh already appended).
+            latest_messages = _read_cli_session_messages_with_row_identity(
                 sid,
                 profile=getattr(s, "profile", None),
             )
             current_messages = list(getattr(s, "messages", None) or [])
-            if (
+            marked_messages = _refresh_marked_cli_origin_rows(s, latest_messages)
+            if marked_messages is not None:
+                s.messages = marked_messages
+            elif (
                 latest_messages
                 and len(latest_messages) >= len(current_messages)
                 and _session_messages_have_prefix(latest_messages, current_messages)
@@ -7297,8 +7577,13 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False,
         _apply_source_meta(s)
         s.save(touch_updated_at=False)
     else:
-        # Regular CLI/agent sessions: import full message history
-        msgs = get_cli_session_messages(sid, profile=cli_meta.get("profile"))
+        # Regular CLI/agent sessions: import full message history.  Preserve
+        # durable row identity from the first claim so a later truncation can
+        # name the exact origin boundary instead of inferring it from a copy
+        # whose default projection stamped only native-image/api_content rows.
+        msgs = _read_cli_session_messages_with_row_identity(
+            sid, profile=cli_meta.get("profile"),
+        )
         if not msgs:
             raise KeyError(sid)
         s = import_cli_session(
@@ -7387,6 +7672,35 @@ def _share_snapshot_messages_for_session(session, *, cli_meta: dict | None = Non
         or _is_messaging_session_record(cli_meta)
     )
     if is_messaging or not current_messages:
+        marked_copy = (
+            not is_messaging
+            and (
+                getattr(session, "truncation_state_db_row_frontier", None) is not None
+                or getattr(session, "truncation_state_db_row_count", None) is not None
+            )
+        )
+        if marked_copy:
+            # A cleared/truncated claimed copy must not snapshot the full
+            # origin transcript.  Read it once with durable identity and use
+            # the same fail-closed admission as chat-start/import refresh,
+            # on a copy so a read-only share does not mutate the live sidecar.
+            snapshot_session = copy.copy(session)
+            marked = _refresh_marked_cli_origin_rows(
+                snapshot_session,
+                _read_cli_session_messages_with_row_identity(sid, profile=profile),
+            )
+            return marked if marked is not None else current_messages
+        if (
+            not is_messaging
+            and getattr(session, "truncation_watermark", None) == 0.0
+        ):
+            # An empty sidecar cut-to-empty is authoritative: the 0.0
+            # truncate-to-empty sentinel (#2914) means the user cleared the
+            # session, so the append-only state.db rows behind it must not
+            # republish the cleared history.  Marked CLI copies already took
+            # the admission path above; messaging sessions keep their
+            # display-merge fallback. (#9369 share P2)
+            return current_messages
         cli_messages = get_cli_session_messages(sid, profile=profile)
         if cli_messages:
             if is_messaging:
@@ -12093,7 +12407,10 @@ def _claim_or_synthesize_cli_session(sid: str, cli_meta: dict = None):
         return None, "was_webui"
     if cli_meta is None:
         cli_meta = _lookup_cli_session_metadata(sid) or {}
-    msgs = get_cli_session_messages(sid)
+    # Keep durable origin identity on the claimed copy from the first read.
+    # The default projection only stamps native-image/api_content rows; a
+    # later truncation needs every origin row's id to record the true frontier.
+    msgs = _read_cli_session_messages_with_row_identity(sid)
     if not msgs:
         return None, "no_foreign_state"
     # TUI/Desktop sessions often have empty cli_meta (they don't appear in
@@ -14584,6 +14901,9 @@ from api.models import (
     _merge_session_display_metadata,
     _session_message_merge_key,
     _session_messages_have_prefix,
+    _match_copy_rows_to_origin_rows,
+    _origin_row_content_identity,
+    _state_db_row_identity,
     _session_message_visible_key,
     _message_timestamp_as_float,
     _persisted_session_meta_prefix,
@@ -23388,7 +23708,9 @@ def handle_post(handler, parsed) -> bool:
                 s.platform = cli_meta.get("platform")
                 s.save(touch_updated_at=False)
             else:
-                msgs = get_cli_session_messages(sid, profile=cli_meta.get("profile"))
+                msgs = _read_cli_session_messages_with_row_identity(
+                    sid, profile=cli_meta.get("profile"),
+                )
                 if not msgs:
                     return bad(handler, "Session not found", 404)
                 s = import_cli_session(
@@ -38034,12 +38356,28 @@ def _handle_session_import_cli(handler, body):
             requested_profile=refresh_profile,
             allow_all_profiles=allow_all_profiles,
         )
-        fresh_msgs = get_cli_session_messages(
+        fresh_msgs = _read_cli_session_messages_with_row_identity(
             sid,
             profile=(cli_meta or {}).get("profile") or refresh_profile,
         )
         changed = False
-        if fresh_msgs and len(fresh_msgs) > len(existing.messages):
+        before_marker = (
+            getattr(existing, "truncation_state_db_row_frontier", None),
+            getattr(existing, "truncation_state_db_row_count", None),
+        )
+        marked_messages = _refresh_marked_cli_origin_rows(existing, fresh_msgs)
+        if marked_messages is not None:
+            # A truncated claimed copy must use the same admission path as
+            # chat-start.  Replacing it with the full origin here would
+            # restore every removed row even though the frontier is set.
+            after_marker = (
+                getattr(existing, "truncation_state_db_row_frontier", None),
+                getattr(existing, "truncation_state_db_row_count", None),
+            )
+            if marked_messages != existing.messages or after_marker != before_marker:
+                existing.messages = marked_messages
+                changed = True
+        elif fresh_msgs and len(fresh_msgs) > len(existing.messages):
             # Prefix-equality guard: only extend if existing messages are a prefix of
             # the fresh CLI messages. Prevents silently dropping WebUI-added messages
             # on hybrid sessions (user sent messages via WebUI while CLI continued).
@@ -38119,7 +38457,7 @@ def _handle_session_import_cli(handler, body):
         sid,
         cli_meta.get("profile") if cli_meta else (requested_profile if allow_all_profiles else None),
     )
-    msgs = get_cli_session_messages(sid, profile=profile)
+    msgs = _read_cli_session_messages_with_row_identity(sid, profile=profile)
     if not msgs:
         return bad(handler, "Session not found in CLI store", 404)
 

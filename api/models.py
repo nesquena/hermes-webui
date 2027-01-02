@@ -1895,6 +1895,8 @@ class Session:
                  compression_recovery_action=None,
                  truncation_watermark=None,
                  truncation_boundary=None,
+                 truncation_state_db_row_count=None,
+                 truncation_state_db_row_frontier=None,
                  clear_generation=None,
                  intentional_shrink_generation=None,
                  transcript_generation: int=0,
@@ -2038,6 +2040,14 @@ class Session:
         )
         self.truncation_watermark = truncation_watermark
         self.truncation_boundary = truncation_boundary
+        self.truncation_state_db_row_count = truncation_state_db_row_count
+        # #9369: the durable state.db row id the WebUI copy had reached when
+        # it was truncated.  Row identity — not a row COUNT — is the authority
+        # for "which origin rows are already admitted", because the origin
+        # transcript keeps growing: a count would re-admit rows it had
+        # already appended, and the truncated copy is no longer a contiguous
+        # prefix of the origin transcript.
+        self.truncation_state_db_row_frontier = truncation_state_db_row_frontier
         # Validate the fact only now: the check reads ``truncation_boundary``,
         # which is fresh from this call's argument, and a truncated transcript
         # means the checkpointed row may already be gone.
@@ -2249,6 +2259,8 @@ class Session:
             'compression_recovery_source_session_id', 'compression_recovery_action',
             'truncation_watermark',
             'truncation_boundary',
+            'truncation_state_db_row_count',
+            'truncation_state_db_row_frontier',
             'clear_generation',
             'intentional_shrink_generation',
             'transcript_generation',
@@ -15365,6 +15377,125 @@ def _session_message_visible_key(
     ), msg)
 
 
+def _origin_row_content_identity(message, *, include_tool_calls: bool = True):
+    """Exact visible-content identity for matching a copy row to an origin row.
+
+    #9369: a WebUI-owned row the copy wrote before the origin projection
+    reached it carries no durable state.db row id.  Matching that row to its
+    origin row needs the same visible content with the WebUI workspace prefix
+    folded, and nothing weaker: bare text resemblance is never row identity.
+    The provider-side ``api_content`` sidecar is deliberately excluded — the
+    copy of a turn WebUI wrote itself has none while the origin row may carry
+    one.  ``include_tool_calls=False`` drops all tool metadata payloads
+    (``tool_calls``, ``tool_call_id`` and ``tool_name``) so a held copy row can
+    be matched to the origin row whose tool metadata backfills those very
+    fields; including ``tool_call_id`` or ``tool_name`` would prevent a row
+    missing them from ever matching its enriched origin row.
+    Returns ``None`` for non-dict rows.
+    """
+    if not isinstance(message, dict):
+        return None
+    role = str(message.get("role") or "")
+    content = _normalized_session_message_content(message)
+    if role == "user" and isinstance(content, str):
+        from api.streaming import _strip_workspace_prefix
+
+        content = " ".join(
+            _strip_workspace_prefix(content, include_legacy=True).split()
+        )
+    tool_call_id = str(message.get("tool_call_id") or "")
+    tool_name = str(message.get("tool_name") or message.get("name") or "")
+    if not include_tool_calls:
+        return (role, content)
+    _tc = message.get("tool_calls")
+    _tc_key = json.dumps(_tc, sort_keys=True, default=str) if _tc else ""
+    return (role, content, tool_call_id, tool_name, _tc_key)
+
+
+_ORIGIN_CONTENT_MATCH_MAX_TIMESTAMP_DELTA = 120.0
+
+
+def _match_copy_rows_to_origin_rows(current_messages, origin_messages):
+    """Map copy rows onto origin rows in order, one-to-one.
+
+    #9369: a claimed copy and its origin transcript are two projections of the
+    same logical conversation.  A copy row that carries a durable row id maps
+    by that id.  A WebUI-owned row the copy wrote itself carries no row id
+    until an origin projection reaches it, so it maps to the origin row with
+    the same exact visible-content identity (workspace prefix folded) whose
+    timestamp is close enough to belong to the same turn.  Content-only
+    matching without a timestamp bound could pair an unmirrored id-less WebUI
+    prompt with a later TUI prompt that merely repeats its text (e.g. two
+    separate ``continue`` commands), claiming the new origin row id as already
+    held and dropping that prompt while its reply is admitted.  Both rows
+    having valid timestamps within
+    ``_ORIGIN_CONTENT_MATCH_MAX_TIMESTAMP_DELTA`` seconds satisfies that
+    bound.  Historical state.db rows can carry ``timestamp=NULL``: when BOTH
+    rows have no timestamp (and neither carries an invalid timestamp value),
+    exact visible-content identity alone may match them, because failing
+    closed there would leave a truncated NULL-timestamp tail row above the
+    recorded frontier and resurrect it on refresh.  A timestamp on only one
+    side never matches.  Durable row-id matches never depend on timestamps.
+    Contradictory or malformed row-id aliases on either side fail closed
+    rather than falling back to a content claim.  Matching is ordered and
+    one-to-one, so a removed origin row cannot absorb a later row that merely
+    resembles the copy's surviving rows, and a genuine new row with identical
+    text still gets its own origin position.
+
+    Returns ordered ``(origin_index, origin_row_id)`` pairs; the row id is
+    ``None`` when the matched origin row carries no durable identity.
+    """
+    current_messages = list(current_messages or [])
+    origin_messages = list(origin_messages or [])
+    matched = []
+    pointer = 0
+    for copy_message in current_messages:
+        if not isinstance(copy_message, dict):
+            continue
+        copy_row_id, copy_row_id_valid = _state_db_row_identity_details(copy_message)
+        if not copy_row_id_valid:
+            continue
+        copy_timestamp = None
+        copy_identity = None
+        if copy_row_id is None:
+            copy_timestamp, copy_ts_valid = _message_exact_timestamp_details(copy_message)
+            if not copy_ts_valid:
+                continue
+            copy_identity = _origin_row_content_identity(copy_message)
+            if copy_identity is None:
+                continue
+        for index in range(pointer, len(origin_messages)):
+            origin_message = origin_messages[index]
+            origin_row_id, origin_row_id_valid = _state_db_row_identity_details(
+                origin_message
+            )
+            if not origin_row_id_valid:
+                continue
+            if copy_row_id is not None:
+                if origin_row_id != copy_row_id:
+                    continue
+            else:
+                if _origin_row_content_identity(origin_message) != copy_identity:
+                    continue
+                origin_timestamp, origin_ts_valid = _message_exact_timestamp_details(
+                    origin_message
+                )
+                if not origin_ts_valid:
+                    continue
+                if copy_timestamp is None or origin_timestamp is None:
+                    if copy_timestamp is not None or origin_timestamp is not None:
+                        continue
+                elif (
+                    abs(copy_timestamp - origin_timestamp)
+                    > _ORIGIN_CONTENT_MATCH_MAX_TIMESTAMP_DELTA
+                ):
+                    continue
+            matched.append((index, origin_row_id))
+            pointer = index + 1
+            break
+    return matched
+
+
 def _build_visible_duplicate_lookup(visible_keys: set[tuple]) -> dict:
     by_role = {}
     for key in visible_keys:
@@ -17410,7 +17541,7 @@ def reconciled_state_db_messages_for_session(
     )
 
 
-def get_cli_session_messages(sid, *, profile=None) -> list:
+def get_cli_session_messages(sid, *, profile=None, include_row_identity: bool = False) -> list:
     """Read messages for a single CLI/external-agent session.
 
     Preserve tool-call/result and reasoning metadata from the agent state.db so
@@ -17418,10 +17549,20 @@ def get_cli_session_messages(sid, *, profile=None) -> list:
     sessions. When the requested session is the tip of a compression/CLI-close
     continuation chain, return the stitched full transcript across all segments
     in chronological order. Returns empty list on any error.
+
+    ``include_row_identity=True`` keeps the durable state.db row id on every
+    projected row.  #9369 needs it to tell "which origin rows the WebUI copy
+    has already admitted" apart from "which origin rows are genuinely new":
+    row identity survives the copy's own truncation, a row COUNT does not.
     """
     if str(sid or '').startswith(f'{CLAUDE_CODE_SOURCE}_'):
         return get_claude_code_session_messages(sid)
-    return get_state_db_session_messages(sid, stitch_continuations=True, profile=profile)
+    return get_state_db_session_messages(
+        sid,
+        stitch_continuations=True,
+        profile=profile,
+        include_row_identity=include_row_identity,
+    )
 
 
 def count_conversation_rounds(sid: str, since: float | None = None) -> int:

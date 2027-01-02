@@ -484,6 +484,10 @@ def test_helper_materialises_state_db_only_session(
     assert Path(sess.workspace).name == "root"  # from CLI metadata
     assert len(sess.messages) == 3
     assert sess.messages[0]["role"] == "user"
+    # #9369: the claimed copy must retain durable origin identity from the
+    # first read.  The default projection only stamps native-image/api_content
+    # rows; a later truncation needs every row's id to record the true frontier.
+    assert all("_state_db_row_id" in message for message in sess.messages)
     # Greptile #4911 P1: created_at must be populated from state.db
     # (started_at), not left as epoch (0).  Otherwise the first POST
     # writes "Jan 1 1970" into the permanent sidecar.
