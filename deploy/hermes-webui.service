@@ -14,7 +14,7 @@ Environment=HERMES_WEBUI_PORT=8788
 # Required behind this proxy: nginx rewrites Host to 127.0.0.1, so the
 # backend's origin check would reject browser writes (403) unless the
 # external origin is allowlisted. Adjust to your server_name + port.
-Environment=HERMES_WEBUI_ALLOWED_ORIGINS=https://ut189103.duckdns.org:8787
+Environment=HERMES_WEBUI_ALLOWED_ORIGINS=https://<your-host>:8787
 # Fail fast when .env contradicts the address above. start.sh sources .env
 # AFTER inheriting these Environment= values, and bootstrap.py loads it again,
 # so .env always wins: a stale HERMES_WEBUI_PORT there starts the backend on
@@ -25,6 +25,14 @@ ExecStart=/opt/hermes-webui/start.sh
 Restart=on-failure
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1
+# Graceful shutdown. The default KillMode=control-group SIGTERMs every child
+# at once, cutting off active turns before the drain can finish; mixed signals
+# only the main process. The stop timeout must outlast the drain budget
+# (HERMES_WEBUI_SHUTDOWN_DRAIN_SECONDS, default 90 s) + 30 s.
+# See docs/supervisor.md ("The supervisor's stop timeout must outlast the
+# drain" and "systemd KillMode").
+KillMode=mixed
+TimeoutStopSec=120
 
 [Install]
 WantedBy=multi-user.target
