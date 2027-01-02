@@ -2648,6 +2648,7 @@ async function newSession(flash, options={}){
     // choice — the delayed completion keeps it and the render re-anchors it.
     if(typeof _retireProjectPickerForExplicitRepaint==='function') _retireProjectPickerForExplicitRepaint(newSessionClaim);
     if(typeof refreshSessionList==='function'){Promise.resolve(refreshSessionList('new-session',{force:true,keepProjectPicker:true})).catch(()=>{})}
+    return data.session;
   })();
   try{
     return await _newSessionInFlight;
