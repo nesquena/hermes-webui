@@ -3000,7 +3000,7 @@ function showCmdDropdown(matches){
       if(_ta)_ta.focus();
       if(!isSubArg&&c.source!=='skill'&&c.source!=='bundle'&&nextValue.endsWith(' ')&&typeof getSlashAutocompleteMatches==='function'){
         getSlashAutocompleteMatches(nextValue).then(matches=>{
-          if(($('msg').value||'')!==nextValue) return;
+          if(($('msg').value||'')!==nextValue||slashDropdownDismissedFor(nextValue)) return;
           if(matches.length) showCmdDropdown(matches);
           else hideCmdDropdown();
         });
