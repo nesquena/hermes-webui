@@ -2751,7 +2751,8 @@ function _buildSessionExportUrl(sessionId,params){
   Object.entries(params||{}).forEach(([key,value])=>{
     if(value!==undefined&&value!==null)url.searchParams.set(key,String(value));
   });
-  return url.href;
+  // A download link cannot send headers: carry this window's profile in the URL.
+  return (typeof HermesWindowProfile!=='undefined'&&HermesWindowProfile)?HermesWindowProfile.withProfile(url.href):url.href;
 }
 $('btnExportJSON').onclick=()=>{
   if(!S.session)return;
@@ -4439,6 +4440,11 @@ window._mirrorSpeechSettingsFromServer=_mirrorSpeechSettingsFromServer;
   if (activeProfileState.status === 'recovery-redirect') return;
   S.activeProfile = activeProfileState.profile;
   S.activeProfileIsDefault = activeProfileState.isDefault;
+  // A new window is served the last used profile (cookie); pin it so a later
+  // switch in another window does not re-scope this one.
+  if (activeProfileState.status === 'resolved') {
+    if(typeof HermesWindowProfile!=='undefined'&&HermesWindowProfile) HermesWindowProfile.pin(S.activeProfile);
+  }
   applyBotName();
   // Update profile chip label immediately
   const profileLabel=$('profileChipLabel');
