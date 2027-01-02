@@ -245,6 +245,50 @@ class TestGenerateTitleRawViaAuxTimeout(unittest.TestCase):
         self.assertEqual(captured.get('base_url'), 'https://openrouter.ai/api/v1')
         self.assertEqual(captured.get('timeout'), 22.0)
 
+    def test_legacy_agent_uses_saved_auxiliary_route_when_session_mode_is_unsupported(self):
+        """A persisted session-model preference must not hide the saved route on older Agents."""
+        from api.streaming import generate_title_raw_via_aux
+
+        response = types.SimpleNamespace(
+            choices=[
+                types.SimpleNamespace(
+                    message=types.SimpleNamespace(content='Saved Auxiliary Title'),
+                    finish_reason='stop',
+                )
+            ]
+        )
+        captured = {}
+
+        def fake_call_llm(**kwargs):
+            captured.update(kwargs)
+            return response
+
+        saved_config = {
+            'use_session_model': True,
+            'provider': 'openrouter',
+            'model': 'anthropic/claude-haiku-title',
+            'base_url': 'https://openrouter.ai/api/v1',
+            'api_key': 'saved-auxiliary-test-key',
+            'timeout': 22.0,
+        }
+        with patch('api.streaming._supports_auxiliary_session_model', return_value=False):
+            with _patch_tg_config(saved_config):
+                with patch('api.streaming._title_provider_name_ambiguous', return_value=False):
+                    with patch('agent.auxiliary_client.call_llm', side_effect=fake_call_llm, create=True):
+                        result, status = generate_title_raw_via_aux(
+                            'Explain why the moon has phases.',
+                            'The moon has phases because we see different sunlit portions.',
+                        )
+
+        self.assertEqual(result, 'Saved Auxiliary Title')
+        self.assertEqual(status, 'llm_aux')
+        self.assertEqual(captured.get('provider'), 'openrouter')
+        self.assertEqual(captured.get('model'), 'anthropic/claude-haiku-title')
+        self.assertEqual(captured.get('base_url'), 'https://openrouter.ai/api/v1')
+        self.assertEqual(captured.get('api_key'), 'saved-auxiliary-test-key')
+        self.assertNotIn('main_runtime', captured)
+        self.assertEqual(captured.get('timeout'), 22.0)
+
     def test_configured_api_key_is_passed_to_aux_client(self):
         """Regression: explicit title_generation api_key must be forwarded.
 
@@ -1271,6 +1315,131 @@ class TestAuxTitleConversationContext(unittest.TestCase):
         self.assertEqual(title, 'Sync Title')
         self.assertEqual(status, 'llm_aux')
         self.assertEqual(mock_aux_title.call_args.kwargs.get('conversation_id'), 'entry-sync-sid')
+
+
+def test_session_model_title_uses_host_gated_runtime_for_url_alias():
+    """A URL alias without its own key needs its host-gated runtime bundle."""
+    from api import config, streaming
+
+    alias = {
+        'alias': 'title-router',
+        'model': 'anthropic/claude-haiku-title',
+        'provider': 'openrouter',
+        'base_url': 'https://openrouter.ai/api/v1',
+        'api_key': '',
+        'base_url_explicit': True,
+        'credential_explicit': False,
+    }
+    session = types.SimpleNamespace(
+        model=alias['model'],
+        model_provider='model-alias-test-route',
+        profile=None,
+    )
+    captured = {}
+
+    def fake_generate_title(_user_text, _assistant_text, **kwargs):
+        captured.update(kwargs)
+        return 'Alias-aware title', 'llm_aux'
+
+    def fake_apply_alias_endpoint(state, direct_alias):
+        captured['direct_alias'] = direct_alias
+        state.base_url = direct_alias.base_url
+        state.api_key = 'host-gated-test-key'
+
+    model_switch = types.ModuleType('hermes_cli.model_switch')
+    model_switch.DirectAlias = lambda **kwargs: types.SimpleNamespace(**kwargs)
+    model_switch._apply_direct_alias_endpoint = fake_apply_alias_endpoint
+    with patch.dict(sys.modules, {'hermes_cli.model_switch': model_switch}):
+        with patch(
+            'api.oauth.resolve_runtime_provider_with_anthropic_env_lock',
+            side_effect=lambda resolver, state, direct_alias: resolver(state, direct_alias),
+        ):
+            with patch.object(streaming, '_supports_auxiliary_session_model', return_value=True):
+                with patch.object(streaming, '_get_aux_title_config', return_value={'use_session_model': True}):
+                    with patch.object(streaming, 'resolve_model_alias_runtime', return_value=alias):
+                        with patch.object(streaming, 'generate_title_raw_via_aux', side_effect=fake_generate_title):
+                            title, status, _raw = streaming._generate_llm_session_title_via_aux(
+                                'What changed in the release?',
+                                'The model alias now routes title generation.',
+                                session=session,
+                            )
+
+    assert captured['direct_alias'].base_url == alias['base_url']
+    assert captured['direct_alias'].model == alias['model']
+    assert title == 'Alias-aware title'
+    assert status == 'llm_aux'
+    assert captured['main_runtime']['base_url'] == alias['base_url']
+    assert captured['main_runtime']['api_key'] == 'host-gated-test-key'
+    assert captured['main_runtime']['api_key'] != config.KEYLESS_CUSTOM_API_KEY
+
+
+def test_session_model_title_resolves_inside_session_profile_scope():
+    """The detached title route must bind the named profile before resolving aliases."""
+    from contextlib import contextmanager
+
+    from api import profiles, streaming
+
+    alias = {
+        'alias': 'profile-title-router',
+        'model': 'anthropic/claude-haiku-title',
+        'provider': 'openrouter',
+        'base_url': '',
+        'base_url_explicit': False,
+        'credential_explicit': False,
+    }
+    session = types.SimpleNamespace(
+        model=alias['model'],
+        model_provider='profile-title-route',
+        profile='work',
+    )
+    profile_config = {
+        'model_aliases': {
+            'profile-title-router': {
+                'model': alias['model'],
+                'provider': alias['provider'],
+            },
+        },
+    }
+    scope_state = {'profile': None}
+    captured = {}
+
+    @contextmanager
+    def fake_profile_scope(profile, *_args, **_kwargs):
+        scope_state['profile'] = profile
+        try:
+            yield
+        finally:
+            scope_state['profile'] = None
+
+    def resolve_alias(route_provider, expected_model, *, config_data):
+        assert scope_state['profile'] == 'work'
+        assert config_data == profile_config
+        captured['route_provider'] = route_provider
+        captured['expected_model'] = expected_model
+        return alias
+
+    def fake_generate_title(_user_text, _assistant_text, **kwargs):
+        captured.update(kwargs)
+        return 'Profile-scoped title', 'llm_aux'
+
+    with patch.object(profiles, 'profile_scope_for_detached_worker', side_effect=fake_profile_scope):
+        with patch.object(streaming, '_supports_auxiliary_session_model', return_value=True):
+            with patch.object(streaming, '_get_aux_title_config', return_value={'use_session_model': True}):
+                with patch.object(streaming, 'get_config_snapshot', return_value=profile_config):
+                    with patch.object(streaming, 'resolve_model_alias_runtime', side_effect=resolve_alias):
+                        with patch.object(streaming, '_resolve_model_alias_connection_bundle', return_value={'provider': 'openrouter'}):
+                            with patch.object(streaming, 'generate_title_raw_via_aux', side_effect=fake_generate_title):
+                                title, status, _raw = streaming._generate_llm_session_title_via_aux(
+                                    'Summarize this conversation.',
+                                    'The conversation covers a release change.',
+                                    session=session,
+                                )
+
+    assert captured['route_provider'] == 'profile-title-route'
+    assert captured['expected_model'] == alias['model']
+    assert captured['main_runtime']['provider'] == 'openrouter'
+    assert title == 'Profile-scoped title'
+    assert status == 'llm_aux'
 
 
 if __name__ == '__main__':
