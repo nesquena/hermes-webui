@@ -215,4 +215,4 @@ def test_outer_exception_path_checks_stream_ownership_before_error_writeback():
     assert ".save(" not in rejected
     assert block.index(guard) < materialize - start
     assert block.index(guard) < block.index("s.active_stream_id = None")
-    assert block.index(guard) < block.index("s.messages.append(_error_message)")
+    assert block.index(guard) < block.index("settle_provider_error_session(")
