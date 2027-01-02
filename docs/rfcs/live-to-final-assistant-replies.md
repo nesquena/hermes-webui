@@ -212,7 +212,11 @@ assistant-turn activity data:
 
 - **Compact Worklog** remains the default. Its top-level Worklog is expanded
   while live so progress remains visible, and the user may collapse or reopen it.
-  Nested tool/reasoning detail remains progressively disclosed.
+  Nested tool/reasoning detail remains progressively disclosed, except that in
+  the open turn of a delegated subagent transcript whose worklog contains only
+  tool rows (no thinking or interim prose), the inner tool group opens by
+  default so the worklog is not a single collapsed pill; an explicit user
+  open/close choice still wins.
 - **Transparent Stream** is opt-in and renders the same ordered activity as
   chronological rows. It does not create a second live or settled owner.
 - **Final answer only** is opt-in (`hide_all_activity` in persisted settings).

@@ -16376,6 +16376,89 @@ function _subagentOpenWorklogTurn(inner){
   const answered=!!last&&last.role==='assistant'&&!(Array.isArray(last.tool_calls)&&last.tool_calls.length)&&!!String(msgContent(last)||'').trim();
   return answered?null:lastTurn;
 }
+// Durable tool-call keys in row order; the loaded window can start or grow mid-group.
+function _toolGroupCallKeys(tg){
+  const keys=[];
+  const rows=tg&&tg.querySelectorAll?tg.querySelectorAll('.tool-card-row'):[];
+  for(let i=0;i<rows.length;i++){
+    const row=rows[i];
+    if(!row||!row.getAttribute) continue;
+    const dk=String(row.getAttribute('data-tool-disclosure-key')||'').trim();
+    const tid=dk.startsWith('id:')&&dk.length>3?dk.slice(3):String(row.getAttribute('data-live-tid')||row.getAttribute('data-tool-call-id')||row.getAttribute('data-tool-id')||'').trim();
+    if(tid) keys.push(`tool-group:call:${tid}`);
+  }
+  return keys;
+}
+// Identify an inner tool group by durable tool-call or stream identity, never window index.
+function _toolGroupDisclosureKey(tg){
+  if(!tg||!tg.querySelectorAll) return '';
+  const calls=_toolGroupCallKeys(tg);
+  if(calls.length) return calls[0];
+  const activity=tg.closest&&tg.closest('.agent-activity-group,.tool-worklog-group[data-tool-worklog-group="1"],.tool-call-group[data-tool-call-group="1"],.live-worklog[data-live-worklog-shell="1"]');
+  const streamId=String((activity&&activity.getAttribute&&activity.getAttribute('data-anchor-stream-id'))||'').trim();
+  if(streamId){
+    const step=(tg.getAttribute&&tg.getAttribute('data-tool-group-disclosure-key'))||'group';
+    return `tool-group:stream:${streamId}:${step}`;
+  }
+  return '';
+}
+// Explicit inner tool-group choices are stored as `open@<ms>` or `closed@<ms>`.
+function _readToolGroupChoice(key){
+  const storageKey=_activityDisclosureStorageKey(key);
+  if(!storageKey) return null;
+  try{
+    const m=/^(open|closed)(?:@(\d+))?$/.exec(localStorage.getItem(storageKey)||'');
+    return m?{state:m[1],at:Number(m[2]||0)}:null;
+  }catch(_){return null;}
+}
+function _writeToolGroupChoice(key, open){
+  const storageKey=_activityDisclosureStorageKey(key);
+  if(!storageKey) return;
+  try{localStorage.setItem(storageKey, `${open?'open':'closed'}@${Date.now()}`);}catch(_){}
+}
+// Tabs can load different windows of one group, so the latest click wins, not the newest call.
+function _readToolGroupDisclosureState(tg){
+  const calls=_toolGroupCallKeys(tg);
+  const keys=calls.length?calls:[_toolGroupDisclosureKey(tg)];
+  let latest=null;
+  for(let i=keys.length-1;i>=0;i--){
+    const choice=_readToolGroupChoice(keys[i]);
+    if(choice&&(!latest||choice.at>latest.at)) latest=choice;
+  }
+  return latest?latest.state:null;
+}
+// Save under the last call: every loaded window that reaches the group's tail contains it.
+function _writeToolGroupDisclosureState(tg, open){
+  const calls=_toolGroupCallKeys(tg);
+  const key=calls.length?calls[calls.length-1]:_toolGroupDisclosureKey(tg);
+  if(!key) return;
+  _writeToolGroupChoice(key, open);
+  const turn=tg.closest&&tg.closest('.assistant-turn');
+  const inner=typeof $==='function'?$('msgInner'):null;
+  if(turn&&inner&&_subagentOpenWorklogTurn(inner)===turn) _writeToolGroupChoice('tool-group:open-turn', open);
+}
+// Expand inner tool groups in an open subagent worklog when no thinking or prose rows exist.
+function _openToolOnlySubagentWorklog(group){
+  if(!group||!_isDelegatedSubagentTranscript()) return;
+  if(group.getAttribute('data-collapsed')==='true'||(group.classList&&group.classList.contains('tool-call-group-collapsed'))) return;
+  const list=_toolWorklogListEl(group);
+  if(!list||list.querySelector('.agent-activity-thinking,.wl-reason')) return;
+  // Without the turn's start loaded, this may be the group the user already collapsed: leave it closed.
+  const turnStartLoaded=(Array.isArray(S.messages)?S.messages:[]).some(m=>m&&m.role==='user');
+  if(!turnStartLoaded&&(_readToolGroupChoice('tool-group:open-turn')||{}).state==='closed') return;
+  list.querySelectorAll('.tool-group[data-tool-worklog-tool-group="1"],.tool-worklog-tool-group').forEach(tg=>{
+    const saved=typeof _readToolGroupDisclosureState==='function'?_readToolGroupDisclosureState(tg):null;
+    if(saved==='closed'||saved==='open') return;
+    if(typeof _setWorklogDetailDisclosureOpen==='function') _setWorklogDetailDisclosureOpen(tg, true);
+    else{
+      tg.classList.add('open');
+      tg.classList.remove('tool-worklog-tool-group-collapsed');
+      const head=tg.querySelector('.tool-group-head,.tool-worklog-tool-group-head');
+      if(head) head.setAttribute('aria-expanded','true');
+    }
+    if(tg.setAttribute) tg.setAttribute('data-tool-group-auto-opened','1');
+  });
+}
 function _worklogDetailsExpandedDefault(){
   return window._worklogDetailsExpandedByDefault===true;
 }
@@ -16388,6 +16471,7 @@ function _applyWorklogDetailsExpandedDefault(root){
   scope.querySelectorAll('.tool-group[data-tool-worklog-tool-group="1"],.tool-worklog-tool-group').forEach(group=>{
     group.classList.toggle('open', open);
     group.classList.toggle('tool-worklog-tool-group-collapsed', !open);
+    if(group.removeAttribute) group.removeAttribute('data-tool-group-auto-opened');
     const summary=group.querySelector('.tool-group-head,.tool-worklog-tool-group-head');
     if(summary) summary.setAttribute('aria-expanded', String(open));
   });
@@ -16441,6 +16525,10 @@ function _worklogDetailBaseKey(el){
     return `tool:${scope}:${tid||label||_worklogDetailTextKey(name?name.textContent:'tool',80)}`;
   }
   if(el.matches&&el.matches('.tool-group[data-tool-worklog-tool-group="1"],.tool-worklog-tool-group')){
+    if(typeof _toolGroupDisclosureKey==='function'){
+      const durable=_toolGroupDisclosureKey(el);
+      if(durable) return durable;
+    }
     const stable=
       el.getAttribute('data-tool-group-disclosure-key')||
       el.getAttribute('data-activity-disclosure-key')||
@@ -16584,6 +16672,7 @@ function _setWorklogDetailDisclosureOpen(el, open){
   el.classList.toggle('open', !!open);
   if(el.matches&&el.matches('.tool-group[data-tool-worklog-tool-group="1"],.tool-worklog-tool-group')){
     el.classList.toggle('tool-worklog-tool-group-collapsed', !open);
+    if(el.removeAttribute) el.removeAttribute('data-tool-group-auto-opened');
     const summary=el.querySelector('.tool-group-head,.tool-worklog-tool-group-head');
     if(summary) summary.setAttribute('aria-expanded', String(!!open));
   }
@@ -16608,6 +16697,8 @@ function _captureWorklogDetailDisclosureState(root){
   root.querySelectorAll(_worklogDetailDisclosureSelector).forEach(el=>{
     const key=_worklogDetailDisclosureKeyForElement(el, counts);
     if(!key) return;
+    // Default tool-only expansion is not an explicit user choice.
+    if(el.getAttribute&&el.getAttribute('data-tool-group-auto-opened')==='1') return;
     const body=_worklogDetailScrollableBody(el);
     // atBottom is tail-follow state and is recorded ONLY for live thinking
     // bodies that participate in tail-follow. Tool-card details and settled
@@ -17815,6 +17906,11 @@ function _toggleActivityGroup(summary){
   summary.setAttribute('aria-expanded',String(!collapsed));
   // #5839: materialize deferred settled rows on first expand (lazy render).
   if(!collapsed) _materializeDeferredWorklogRows(group);
+  if(!collapsed&&typeof _openToolOnlySubagentWorklog==='function'&&typeof _subagentOpenWorklogTurn==='function'){
+    const turn=group.closest&&group.closest('.assistant-turn');
+    const inner=typeof $==='function'?$('msgInner'):null;
+    if(turn&&inner&&_subagentOpenWorklogTurn(inner)===turn) _openToolOnlySubagentWorklog(group);
+  }
   _writeActivityDisclosureState(group.getAttribute('data-activity-disclosure-key'), !collapsed);
   // The cached transcript HTML predates this click; drop it so a switch-back rebuilds.
   if(typeof S!=='undefined'&&S.session&&S.session.session_id&&typeof _sessionHtmlCache!=='undefined') _sessionHtmlCache.delete(S.session.session_id);
@@ -17825,7 +17921,11 @@ function _toggleToolWorklogGroup(summary){
   if(group){
     const collapsed=group.classList.toggle('tool-worklog-tool-group-collapsed');
     group.classList.toggle('open',!collapsed);
+    if(group.removeAttribute) group.removeAttribute('data-tool-group-auto-opened');
     summary.setAttribute('aria-expanded',String(!collapsed));
+    if(typeof _writeToolGroupDisclosureState==='function') _writeToolGroupDisclosureState(group, !collapsed);
+    // Drop cached transcript HTML so a switch-back rebuilds with this explicit toggle.
+    if(typeof S!=='undefined'&&S.session&&S.session.session_id&&typeof _sessionHtmlCache!=='undefined') _sessionHtmlCache.delete(S.session.session_id);
     return;
   }
   return _toggleActivityGroup(summary);
@@ -23890,6 +23990,10 @@ function renderMessages(options){
         if(state.group===runningGroup) state.group.setAttribute('data-subagent-running','1');
         else state.group.removeAttribute('data-subagent-running');
         _syncToolCallGroupSummary(state.group);
+        if(typeof _openToolOnlySubagentWorklog==='function'
+           &&subagentOpenTurn&&state.group.closest&&state.group.closest('.assistant-turn')===subagentOpenTurn){
+          _openToolOnlySubagentWorklog(state.group);
+        }
       });
     }else{
       // ── transparent_stream path: individual expandable event rows ──
@@ -24800,6 +24904,7 @@ function _syncToolRowsContainer(tools, isLiveWorklog){
   if(tools._anchorSceneToolsStable) return;
   const existingGroup=tools.querySelector(':scope > .tool-worklog-tool-group,:scope > .tool-group[data-tool-worklog-tool-group="1"]');
   const wasOpen=!!(existingGroup&&existingGroup.classList&&existingGroup.classList.contains('open'));
+  const wasAutoOpened=!!(existingGroup&&existingGroup.getAttribute&&existingGroup.getAttribute('data-tool-group-auto-opened')==='1');
   const rows=_directWorklogToolRows(tools);
   _unwrapNestedToolGroups(tools);
   rows.forEach(row=>{ if(row.parentElement) row.remove(); });
@@ -24813,6 +24918,7 @@ function _syncToolRowsContainer(tools, isLiveWorklog){
   const group=document.createElement('div');
   group.className='tool-group'+(shouldOpen?' open':' tool-worklog-tool-group-collapsed');
   group.setAttribute('data-tool-worklog-tool-group','1');
+  if(wasOpen&&wasAutoOpened) group.setAttribute('data-tool-group-auto-opened','1');
   let groupKey='group';
   if(tools.parentElement){
     const steps=Array.from(tools.parentElement.children).filter(child=>child.classList&&child.classList.contains('wl-step-tools')&&child.getAttribute('data-worklog-tools')==='1');
@@ -24825,6 +24931,19 @@ function _syncToolRowsContainer(tools, isLiveWorklog){
   const body=group.querySelector('.tg-rows');
   rows.forEach(row=>body.appendChild(row));
   tools.appendChild(group);
+  // Re-apply an explicit user toggle saved for this inner tool group.
+  const savedOpen=typeof _readToolGroupDisclosureState==='function'?_readToolGroupDisclosureState(group):null;
+  if(savedOpen==='open'||savedOpen==='closed'){
+    const explicitOpen=savedOpen==='open';
+    if(typeof _setWorklogDetailDisclosureOpen==='function') _setWorklogDetailDisclosureOpen(group, explicitOpen);
+    else{
+      group.classList.toggle('open', explicitOpen);
+      group.classList.toggle('tool-worklog-tool-group-collapsed', !explicitOpen);
+      if(group.removeAttribute) group.removeAttribute('data-tool-group-auto-opened');
+      const head=group.querySelector('.tool-group-head,.tool-worklog-tool-group-head');
+      if(head) head.setAttribute('aria-expanded', String(explicitOpen));
+    }
+  }
 }
 function _syncToolWorklogToolGroup(group){
   const list=_toolWorklogListEl(group);
