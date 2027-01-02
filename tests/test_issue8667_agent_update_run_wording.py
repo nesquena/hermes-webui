@@ -495,7 +495,7 @@ def test_every_locale_has_the_agent_message_key(locale_messages):
         if keys["update_force_active_runs_message_agent"] is None
     ]
     assert missing == [], f"locales without update_force_active_runs_message_agent: {missing}"
-    assert len(locale_messages["order"]) == 15
+    assert len(locale_messages["order"]) == 16
 
 
 def test_every_locale_has_the_agent_external_message_key(locale_messages):
@@ -505,7 +505,7 @@ def test_every_locale_has_the_agent_external_message_key(locale_messages):
         if keys["update_force_active_runs_message_agent_external"] is None
     ]
     assert missing == [], f"locales without update_force_active_runs_message_agent_external: {missing}"
-    assert len(locale_messages["order"]) == 15
+    assert len(locale_messages["order"]) == 16
 
 
 def test_every_locale_has_the_agent_webui_only_message_key(locale_messages):
@@ -515,7 +515,7 @@ def test_every_locale_has_the_agent_webui_only_message_key(locale_messages):
         if keys["update_force_active_runs_message_agent_webui_only"] is None
     ]
     assert missing == [], f"locales without update_force_active_runs_message_agent_webui_only: {missing}"
-    assert len(locale_messages["order"]) == 15
+    assert len(locale_messages["order"]) == 16
 
 
 def test_every_locale_has_the_no_runs_key(locale_messages):
@@ -525,7 +525,7 @@ def test_every_locale_has_the_no_runs_key(locale_messages):
         if keys["update_force_active_runs_no_runs"] is None
     ]
     assert missing == [], f"locales without update_force_active_runs_no_runs: {missing}"
-    assert len(locale_messages["order"]) == 15
+    assert len(locale_messages["order"]) == 16
 
 
 def test_no_runs_returns_a_string(locale_messages):
