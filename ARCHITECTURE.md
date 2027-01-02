@@ -462,7 +462,9 @@ list_dir(workspace, rel='.'):
 read_file_content(workspace, rel):
     - Calls safe_resolve
     - Enforces MAX_FILE_BYTES = 200KB size limit
-    - Reads as UTF-8 with errors='replace' (binary files show replacement chars)
+    - A NUL byte in the first 8000 bytes marks the file binary: returns
+      {path, binary: true, content: '', size, lines: 0} and openFile() downloads it
+    - Otherwise reads as UTF-8 with errors='replace'
     - Returns {path, content, size, lines}
 
 ### 4.8 Persistent Goal Profile Boundary
