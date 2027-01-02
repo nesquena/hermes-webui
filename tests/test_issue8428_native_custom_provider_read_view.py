@@ -74,6 +74,7 @@ def isolated(monkeypatch, tmp_path):
 
     monkeypatch.setattr("socket.getaddrinfo", no_network)
     monkeypatch.setattr("urllib.request.urlopen", no_network)
+    monkeypatch.setattr(config, "_open_catalog_probe", no_network)
     config.invalidate_models_cache()
     yield
     config.invalidate_models_cache()
@@ -216,6 +217,7 @@ def test_live_allowlist_and_discovery_semantics(monkeypatch, native_config, mode
         return Response()
 
     monkeypatch.setattr("urllib.request.urlopen", probe)
+    monkeypatch.setattr(config, "_open_catalog_probe", probe)
     assert [m["id"] for m in live()["models"]] == expected
     assert requests == [(URL + "/models", "Bearer synthetic-owned-key")]
 
@@ -308,6 +310,7 @@ def test_parallel_profile_reads_never_borrow_process_credentials(monkeypatch, tm
         raise OSError("isolated offline probe")
 
     monkeypatch.setattr("urllib.request.urlopen", unavailable)
+    monkeypatch.setattr(config, "_open_catalog_probe", unavailable)
 
     def read(name):
         profiles.set_request_profile(name)
@@ -469,6 +472,7 @@ def test_native_probe_uses_trusted_configured_host(monkeypatch, native_config):
         return Response()
 
     monkeypatch.setattr("urllib.request.urlopen", probe)
+    monkeypatch.setattr(config, "_open_catalog_probe", probe)
     catalog = config.get_available_models(force_refresh=True)
     assert "@custom:demo-key:probed-model" in {m["id"] for m in group(catalog)["models"]}
     assert requests == ["http://configured-local.invalid:8080/v1/models"]
@@ -555,6 +559,7 @@ def network_catalog(monkeypatch, ids, *, failed=False):
         return Response()
 
     monkeypatch.setattr("urllib.request.urlopen", probe)
+    monkeypatch.setattr(config, "_open_catalog_probe", probe)
     return requests
 
 
@@ -838,6 +843,7 @@ def outbound_attempts(monkeypatch):
 
     monkeypatch.setattr("socket.getaddrinfo", denied)
     monkeypatch.setattr("urllib.request.urlopen", denied)
+    monkeypatch.setattr(config, "_open_catalog_probe", denied)
     yield attempts
     # Catalog error handling can swallow a boundary exception: assert the spy
     # independently so a failed outbound attempt cannot masquerade as offline.
