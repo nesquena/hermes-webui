@@ -802,6 +802,7 @@ The WebUI is still coupled to Hermes Agent internals for runtime execution, prov
 - [`docs/workspace-git.md`](docs/workspace-git.md) — the workspace Git controls
 - [`docs/kanban.md`](docs/kanban.md) — the Kanban board's status flow: who may set which column, how tasks enter and leave Scheduled, and the parent re-gating on Scheduled/Blocked → Ready
 - [`docs/scripts-panel.md`](docs/scripts-panel.md) — the Tasks panel's Scripts subtab: where the profile's `~/.hermes/scripts/` directory comes from, the read-only endpoints, and the containment rules
+- [`docs/architecture/grok-reasoning-efforts.md`](docs/architecture/grok-reasoning-efforts.md) — Grok / xAI reasoning-effort ladders, prefix matching, coercion rules, and why the Off switch is hidden
 - [`docs/EXTENSIONS.md`](docs/EXTENSIONS.md) — administrator-controlled WebUI extension injection
 
 **Deploying & operating**
