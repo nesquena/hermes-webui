@@ -27,9 +27,12 @@ def test_autolink_comment_present():
 def test_autolink_regex_in_rendermd():
     """The autolink regex pattern (https?://) should appear in renderMd()."""
     content = read_ui_js()
-    # Locate the renderMd function body
-    rendermd_start = content.find('function renderMd(raw){')
-    assert rendermd_start != -1, "renderMd function not found in ui.js"
+    # Locate the renderMd function body by name, not by one exact spelling of
+    # the parameter list: the signature grows optional arguments over time
+    # (renderMd(raw, opts) today), and what this test is about is the body.
+    rendermd = re.search(r'function\s+renderMd\s*\([^)]*\)\s*\{', content)
+    assert rendermd is not None, "renderMd function not found in ui.js"
+    rendermd_start = rendermd.start()
     # Find the closing brace after renderMd (look for the autolink pattern within it).
     # Window sized generously: renderMd has grown over time and the autolink pass
     # sits well past the first 15k chars now — use a 30k window so a few added lines

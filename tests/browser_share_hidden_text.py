@@ -40,6 +40,12 @@ else:
 
 MARK = "zqmark"
 
+# Markup escaped twice is decoded exactly once, so it reaches the page as text:
+# the comment never becomes live and nothing is hidden. It is checked with the
+# ordinary messages below, and its marker must still be visible — a renderer
+# that decoded twice would swallow the marker into a real comment.
+DOUBLE_ENCODED = f"before &amp;lt;!-- {MARK} --&amp;gt; after"
+
 
 def _free_port():
     with socket.socket() as s:
@@ -54,7 +60,6 @@ BASE = f"http://127.0.0.1:{PORT}"
 HIDING = [
     f"before <!-- {MARK} --> after",
     f"before &lt;!-- {MARK} --&gt; after",
-    f"before &amp;lt;!-- {MARK} --&amp;gt; after",
     f'<span data-note="{MARK}">hello</span>',
     f'<span title="{MARK}">hello</span>',
     f'<a href="https://example.com/&quot;title=&quot;{MARK}">docs</a>',
@@ -151,6 +156,8 @@ ORDINARY = [
     "| Item | Note |\n|---|---|\n| a&nbsp;b | &copy;&nbsp;Acme |",
     # Encoded tags show as text, so they must not be read as markup.
     "Write &#60;b&#62;bo&#60;/b&#62;ld to show the tags.",
+    # Markup escaped twice decodes once, so the comment stays visible text.
+    DOUBLE_ENCODED,
     # A link labelled with its own address, Markdown and HTML forms.
     "[https://example.com/docs](https://example.com/docs)",
     '<a href="https://example.com/docs">https://example.com/docs</a>',
@@ -348,6 +355,8 @@ def main():
             for content, row in zip(ORDINARY, rows, strict=False):
                 if row["plain"]:
                     failures.append(f"ordinary shown as plain text: {content!r}")
+                if content == DOUBLE_ENCODED and MARK not in row["text"]:
+                    failures.append(f"doubly-encoded comment lost its marker: {content!r}")
             print(f"ordinary: {sum(not r['plain'] for r in rows)}/{len(ORDINARY)} keep their formatting")
 
             for seed, cases, token in zip(seeds, fuzz, tokens[2:], strict=True):
