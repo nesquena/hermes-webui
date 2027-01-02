@@ -295,7 +295,9 @@ def _run(tmp_path, scenario, *, launch, beta=None, alpha=None, root_env=None, ex
 @needs_agent_scopes
 def test_named_launch_scope_refresh_ignores_a_concurrent_workers_values(tmp_path):
     obs, _ = _run(tmp_path, "named_launch_refresh", launch="alpha")
-    assert obs["live_during"] == "beta", "precondition: the other profile's worker applies its values"
+    assert obs["live_during"] is None, (
+        "process-home isolation must hide the other profile's live credential mirror"
+    )
     assert obs["refreshed"] is True
     assert obs["live_after"] is None
     assert obs["scope"] is None, "the launch profile's refreshed scope holds another profile's value"
