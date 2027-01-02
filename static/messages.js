@@ -10343,6 +10343,7 @@ function _ensureClarifyCardDom() {
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 17h.01"/><path d="M9.09 9a3 3 0 1 1 5.82 1c0 2-3 2-3 4"/><circle cx="12" cy="12" r="10"/></svg>
         <span id="clarifyHeading" data-i18n="clarify_heading">Clarification needed</span>
         <span class="clarify-countdown" id="clarifyCountdown"></span>
+        <button type="button" class="clarify-hold" id="clarifyHold" hidden data-i18n="clarify_pause">Pause timer</button>
         <button type="button" class="clarify-collapse" id="clarifyCollapse" aria-expanded="true" aria-label="Collapse clarification" aria-controls="clarifyQuestion clarifyChoices clarifyInput clarifyHint" onclick="toggleClarifyCardCollapsed()" title="Collapse clarification"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg></button>
       </div>
       <div class="clarify-question" id="clarifyQuestion"></div>
@@ -10486,6 +10487,49 @@ function _startClarifyCountdown(pending) {
   _clarifyCountdownTimer = setInterval(_updateClarifyCountdown, 1000);
 }
 
+function _syncClarifyTimer(pending, sameClarify) {
+  const hold = $("clarifyHold");
+  const timed = Number(pending.timeout_seconds) > 0;
+  if (hold) {
+    hold.hidden = !(timed && pending.can_hold && pending.clarify_id);
+    if (!sameClarify) hold.disabled = false;
+    hold.onclick = hold.hidden ? null : _holdClarify;
+  }
+  if (timed) {
+    _startClarifyCountdown(pending);
+  } else {
+    _clearClarifyCountdownTimer();
+    const countdown = $("clarifyCountdown");
+    if (pending.held && countdown) countdown.textContent = t("clarify_paused");
+  }
+}
+
+async function _holdClarify() {
+  const sid = _clarifySessionId;
+  const id = _clarifyId;
+  const generation = _clarifyPromptGeneration(sid);
+  const ownsCard = () => _clarifySessionId === sid && _clarifyId === id &&
+    _clarifyPromptBelongsToActiveSession(sid) && _clarifyPromptGeneration(sid) === generation;
+  const button = $("clarifyHold");
+  if (!sid || !id || !ownsCard() || !button || button.disabled) return;
+  button.disabled = true;
+  try {
+    const result = await api("/api/clarify/hold", {
+      method: "POST",
+      body: JSON.stringify({session_id: sid, clarify_id: id})
+    });
+    if (!ownsCard() || result.pending?.clarify_id !== id || !result.pending.held) return;
+    // Ignore a pending poll that saw this question before the hold.
+    _bumpClarifyPromptGeneration(sid);
+    _rememberClarifyPending({...result.pending, _session_id: sid});
+    _syncClarifyTimer(result.pending, true);
+  } catch (error) {
+    if (ownsCard() && typeof showToast === "function") showToast(error.message, 5000);
+  } finally {
+    if (ownsCard()) button.disabled = false;
+  }
+}
+
 function _stashClarifyDraft(reason) {
   if (reason !== "expired" && reason !== "terminal") return false;
   const submit = $("clarifySubmit");
@@ -10605,11 +10649,7 @@ function showClarifyCard(pending) {
   _clarifySessionId = sid;
   _clarifyId = pending.clarify_id || null;
   _clarifySignature = sig;
-  if (Number(pending.timeout_seconds) > 0) {
-    _startClarifyCountdown(pending);
-  } else {
-    _clearClarifyCountdownTimer();
-  }
+  _syncClarifyTimer(pending, sameClarify);
   if (!sameClarify) {
     _clarifyVisibleSince = Date.now();
     _clearClarifyHideTimer();
