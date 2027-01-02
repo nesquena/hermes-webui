@@ -43,7 +43,12 @@ from tests.test_issue8517_profile_scoped_memory import (  # noqa: F401  (fixture
 )
 
 mm_mod = pytest.importorskip("agent.memory_manager")
-if not callable(getattr(mm_mod, "claim_instance", None)):  # pragma: no cover - old Agent
+import api.memory_profile_scope as _seam  # noqa: E402
+
+# The module the Agent's MemoryManager reads claim_instance from: agent.memory_manager, or its
+# .manager submodule since that became a package (#9778).
+claim_site = _seam._claim_call_site(mm_mod)
+if not callable(getattr(claim_site, "claim_instance", None)):  # pragma: no cover - old Agent
     pytest.skip("installed Agent predates claim_instance", allow_module_level=True)
 
 
@@ -53,7 +58,7 @@ _AGENT_ONLY_DEPENDENCIES = frozenset({"psutil", "requests"})
 
 
 def _original_claim():
-    fn = mm_mod.claim_instance
+    fn = claim_site.claim_instance
     while getattr(fn, "__wrapped__", None) is not None:
         fn = fn.__wrapped__
     return fn
@@ -63,7 +68,7 @@ def _original_claim():
 def guard_state(monkeypatch):
     """Every test starts with the Agent's own ``claim_instance`` and an empty WebUI
     ownership registry; both are restored afterwards."""
-    monkeypatch.setattr(mm_mod, "claim_instance", _original_claim())
+    monkeypatch.setattr(claim_site, "claim_instance", _original_claim())
     import api.memory_profile_scope as scope  # noqa: PLC0415
 
     monkeypatch.setattr(scope, "_logged_once", set())
@@ -89,7 +94,7 @@ def make_claiming_agent_cls(provider_for_build):
                 provider = provider_for_build()
                 home = str(sys.modules["hermes_constants"].get_hermes_home())
                 identity = _profile_identity(home)
-                if mm_mod.claim_instance(provider, home):
+                if claim_site.claim_instance(provider, home):
                     provider.initialize(session_id, hermes_home=home, agent_identity=identity)
                     self._memory_manager = FakeMemoryManager(provider, home, identity)
                     self._provider = provider
@@ -301,7 +306,7 @@ def test_concurrent_claims_for_two_profiles_leave_exactly_one_owner(hc, homes, g
     def claim(i):
         home = homes["alpha"] if i % 2 else homes["beta"]
         barrier.wait(5)
-        results[i] = (home, mm_mod.claim_instance(provider, str(home)))
+        results[i] = (home, claim_site.claim_instance(provider, str(home)))
 
     threads = [threading.Thread(target=claim, args=(i,)) for i in range(8)]
     for t in threads:
@@ -317,12 +322,12 @@ def test_a_collected_instance_releases_its_owner(hc, homes, guard_state):
 
     assert guard_state.install_shared_provider_instance_guard()
     first = _Prov()
-    assert mm_mod.claim_instance(first, str(homes["alpha"]))
-    assert not mm_mod.claim_instance(first, str(homes["beta"]))
+    assert claim_site.claim_instance(first, str(homes["alpha"]))
+    assert not claim_site.claim_instance(first, str(homes["beta"]))
     del first
     gc.collect()
     second = _Prov()  # may reuse the id: a dead entry must not refuse it
-    assert mm_mod.claim_instance(second, str(homes["beta"]))
+    assert claim_site.claim_instance(second, str(homes["beta"]))
 
 
 def test_the_agents_own_refusal_is_kept_and_not_recorded_as_owner(hc, homes, guard_state, monkeypatch):
@@ -332,33 +337,33 @@ def test_the_agents_own_refusal_is_kept_and_not_recorded_as_owner(hc, homes, gua
         calls.append(str(home))
         return str(home) != str(homes["alpha"])  # e.g. a multiplexed refusal
 
-    monkeypatch.setattr(mm_mod, "claim_instance", agent_claim)
+    monkeypatch.setattr(claim_site, "claim_instance", agent_claim)
     assert guard_state.install_shared_provider_instance_guard()
     provider = _Prov()
-    assert not mm_mod.claim_instance(provider, str(homes["alpha"]))
-    assert mm_mod.claim_instance(provider, str(homes["beta"]))  # alpha never became the owner
-    assert not mm_mod.claim_instance(provider, str(homes["alpha"]))
+    assert not claim_site.claim_instance(provider, str(homes["alpha"]))
+    assert claim_site.claim_instance(provider, str(homes["beta"]))  # alpha never became the owner
+    assert not claim_site.claim_instance(provider, str(homes["alpha"]))
     assert calls == [str(homes["alpha"]), str(homes["beta"])]  # cross-home refusal is WebUI's
 
 
 def test_an_instance_without_weak_reference_support_is_still_tracked(hc, homes, guard_state):
     assert guard_state.install_shared_provider_instance_guard()
     provider = _SlotProv()
-    assert mm_mod.claim_instance(provider, str(homes["alpha"]))
-    assert mm_mod.claim_instance(provider, str(homes["alpha"]))
-    assert not mm_mod.claim_instance(provider, str(homes["beta"]))
+    assert claim_site.claim_instance(provider, str(homes["alpha"]))
+    assert claim_site.claim_instance(provider, str(homes["alpha"]))
+    assert not claim_site.claim_instance(provider, str(homes["beta"]))
 
 
 def test_install_is_idempotent_and_reinstalls_on_a_reloaded_module(hc, homes, guard_state, monkeypatch):
-    original = mm_mod.claim_instance
+    original = claim_site.claim_instance
     assert guard_state.install_shared_provider_instance_guard()
-    guarded = mm_mod.claim_instance
+    guarded = claim_site.claim_instance
     assert guarded is not original and guarded.__wrapped__ is original
     assert guard_state.install_shared_provider_instance_guard()
-    assert mm_mod.claim_instance is guarded  # never wrapped twice
-    monkeypatch.setattr(mm_mod, "claim_instance", original)  # a reloaded Agent module
+    assert claim_site.claim_instance is guarded  # never wrapped twice
+    monkeypatch.setattr(claim_site, "claim_instance", original)  # a reloaded Agent module
     assert guard_state.install_shared_provider_instance_guard()
-    assert mm_mod.claim_instance is not original and mm_mod.claim_instance.__wrapped__ is original
+    assert claim_site.claim_instance is not original and claim_site.claim_instance.__wrapped__ is original
 
 
 def test_agent_without_the_claim_seam_is_left_alone_and_logged_once(guard_state, monkeypatch, caplog):

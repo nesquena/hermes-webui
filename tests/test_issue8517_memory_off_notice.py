@@ -72,7 +72,7 @@ def scope(monkeypatch):
     monkeypatch.setattr(scope_mod, "_profile_homes_seen", set())
     monkeypatch.setattr(scope_mod, "_instance_owners", {})
     monkeypatch.setattr(config_mod, "SESSION_AGENT_CACHE", OrderedDict())
-    mm = sys.modules.get("agent.memory_manager")
+    mm = _claim_site() if "agent.memory_manager" in sys.modules else None
     fn = getattr(mm, "claim_instance", None) if mm is not None else None
     while getattr(fn, "__wrapped__", None) is not None:
         fn = fn.__wrapped__
@@ -88,6 +88,13 @@ def root_is(monkeypatch, homes):
         lambda name: homes[name if name and name != "default" else "default"],
     )
     return homes
+
+
+def _claim_site():
+    """The module the Agent's ``MemoryManager`` reads ``claim_instance`` from (#9778)."""
+    import api.memory_profile_scope as scope_mod  # noqa: PLC0415
+
+    return scope_mod._claim_call_site(sys.modules["agent.memory_manager"])
 
 
 def _agent_without_claim_seam(monkeypatch):
@@ -108,7 +115,7 @@ def make_claiming_agent_cls(provider_for_build):
                 provider = provider_for_build()
                 home = str(sys.modules["hermes_constants"].get_hermes_home())
                 identity = _profile_identity(home)
-                if sys.modules["agent.memory_manager"].claim_instance(provider, home):
+                if _claim_site().claim_instance(provider, home):
                     provider.initialize(session_id, hermes_home=home, agent_identity=identity)
                     self._memory_manager = FakeMemoryManager(provider, home, identity)
 
@@ -357,8 +364,7 @@ def _self_heal_scene(scene, hc, homes, scope, monkeypatch, failure_path, provide
             self._memory_manager = None
             provider = providers()
             home = str(hc.get_hermes_home())
-            mm = sys.modules["agent.memory_manager"]
-            claimed = (not claim) or mm.claim_instance(provider, home)
+            claimed = (not claim) or _claim_site().claim_instance(provider, home)
             if not skip_memory and claimed:
                 provider.initialize(session_id, hermes_home=home, agent_identity=_profile_identity(home))
                 self._memory_manager = FakeMemoryManager(provider, home, _profile_identity(home))
