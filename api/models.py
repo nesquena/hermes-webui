@@ -653,6 +653,55 @@ def _index_entry_exists(session_id: str, in_memory_ids=None) -> bool:
     return p.exists()
 
 
+_INDEX_WRITE_VERSION_LOCK = threading.Lock()
+_external_session_index_write_version = 0
+_external_session_index_writes_active = 0
+_session_list_builder_scope_state = threading.local()
+
+
+@contextmanager
+def session_list_builder_scope():
+    """Mark session-index writes on the current thread as builder-owned."""
+    depth = getattr(_session_list_builder_scope_state, "depth", 0)
+    _session_list_builder_scope_state.depth = depth + 1
+    try:
+        yield
+    finally:
+        _session_list_builder_scope_state.depth = depth
+
+
+def external_session_index_write_state() -> tuple[int, int]:
+    """Return ``(version, active)`` for external session-index writes."""
+    with _INDEX_WRITE_VERSION_LOCK:
+        return (_external_session_index_write_version, _external_session_index_writes_active)
+
+
+@contextmanager
+def external_session_index_write_scope():
+    """Bracket an external ``_index.json`` mutation across replace/unlink.
+
+    Temp-file flush/fsync happen before entering this scope; ``_atomic_write_text``
+    in ``api/streaming.py`` also performs its parent-dir fsync inside it.
+    Tracking both ``active`` and a monotonic ``version`` (bumped on enter and in
+    ``finally``) closes the window where a writer pauses before or after replacing
+    ``_index.json`` while a cache builder inspects the post-build stamp.
+    Builder-owned writes inside ``session_list_builder_scope()`` are skipped.
+    """
+    if getattr(_session_list_builder_scope_state, "depth", 0) > 0:
+        yield
+        return
+    global _external_session_index_write_version, _external_session_index_writes_active
+    with _INDEX_WRITE_VERSION_LOCK:
+        _external_session_index_writes_active += 1
+        _external_session_index_write_version += 1
+    try:
+        yield
+    finally:
+        with _INDEX_WRITE_VERSION_LOCK:
+            _external_session_index_writes_active -= 1
+            _external_session_index_write_version += 1
+
+
 def _write_session_index(updates=None, *, session_dir: Path | None = None, session_index_file: Path | None = None):
     """Update the session index file.
 
@@ -714,7 +763,8 @@ def _write_session_index(updates=None, *, session_dir: Path | None = None, sessi
                     f.write(_payload)
                     f.flush()
                     os.fsync(f.fileno())
-                _safe_replace(_tmp, session_index_file)
+                with external_session_index_write_scope():
+                    _safe_replace(_tmp, session_index_file)
             except Exception:
                 # Best-effort cleanup of stale tmp on failure
                 try:
@@ -761,7 +811,8 @@ def _write_session_index(updates=None, *, session_dir: Path | None = None, sessi
                     f.write(_payload)
                     f.flush()
                     os.fsync(f.fileno())
-                _safe_replace(_tmp, session_index_file)
+                with external_session_index_write_scope():
+                    _safe_replace(_tmp, session_index_file)
             except Exception:
                 try:
                     _tmp.unlink(missing_ok=True)
@@ -808,7 +859,8 @@ def prune_session_from_index(session_id: str) -> None:
                     f.write(_payload)
                     f.flush()
                     os.fsync(f.fileno())
-                _safe_replace(_tmp, SESSION_INDEX_FILE)
+                with external_session_index_write_scope():
+                    _safe_replace(_tmp, SESSION_INDEX_FILE)
             except Exception:
                 try:
                     _tmp.unlink(missing_ok=True)
