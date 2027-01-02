@@ -15422,12 +15422,56 @@ def _safe_login_redirect_path(raw_path: str | None) -> str:
     return path
 
 
+def _request_path_prefix(handler) -> str:
+    """Reverse-proxy mount prefix from ``X-Forwarded-Prefix`` ('' or '/hermes').
+
+    Honored only when the socket peer is loopback or an allowlisted proxy
+    (``HERMES_WEBUI_TRUSTED_PROXY_CIDRS``), so a direct client cannot spoof the
+    value into the OIDC redirect_uri. Values that are not a plain ``/``-rooted
+    path of token-like segments (``//host``, ``..``, ``%2f``, whitespace, ...)
+    are rejected, because the prefix ends up in a ``Location`` header. Trailing
+    slashes are stripped; malformed values fall back to '' (root mount), keeping
+    nginx root deployments intact.
+    """
+    raw = str(handler.headers.get("X-Forwarded-Prefix") or "").split(",")[0].strip()
+    if not raw or raw == "/":
+        return ""
+    try:
+        if not _raw_peer_is_trusted_proxy(handler):
+            return ""
+    except Exception:
+        return ""
+    if not raw.startswith("/"):
+        raw = "/" + raw
+    raw = raw.rstrip("/")
+    if not re.fullmatch(r"(?:/[A-Za-z0-9._~-]+)+", raw):
+        return ""
+    if any(segment in (".", "..") for segment in raw.split("/")):
+        return ""
+    return raw
+
+
 def _request_base_url(handler) -> str:
     from api.auth import _is_secure_context
 
     scheme = "https" if _is_secure_context(handler) else "http"
     host = str(handler.headers.get("Host") or "").strip() or "127.0.0.1:8787"
-    return f"{scheme}://{host}"
+    return f"{scheme}://{host}{_request_path_prefix(handler)}"
+
+
+def _prefixed_login_redirect(handler, next_path: str | None) -> str:
+    """Post-login redirect target with the proxy mount prefix kept.
+
+    ``next_path`` arrives prefix-stripped behind a subpath proxy; prepend the
+    mount prefix unless the path already starts with it.
+    """
+    target = _safe_login_redirect_path(next_path)
+    prefix = _request_path_prefix(handler)
+    if not prefix or not target.startswith("/"):
+        return target
+    if target == prefix or target.startswith(prefix + "/"):
+        return target
+    return prefix + target
 
 
 def _oidc_login_html(parsed) -> str:
@@ -15440,7 +15484,10 @@ def _oidc_login_html(parsed) -> str:
     next_path = _safe_login_redirect_path(
         parse_qs(parsed.query or "").get("next", [""])[0]
     )
-    href = "/api/auth/oidc/start"
+    # Relative href so a reverse-proxy subpath mount (<mount>/login) resolves
+    # the start route under the same mount; root mounts resolve to the same
+    # /api/auth/oidc/start as before.
+    href = "api/auth/oidc/start"
     if next_path != "/":
         href += "?next=" + quote(next_path, safe="/")
     return (
@@ -18597,7 +18644,7 @@ def handle_get(handler, parsed) -> bool:
         handler.send_response(302)
         handler.send_header(
             "Location",
-            _safe_login_redirect_path(result.get("next_path")),
+            _prefixed_login_redirect(handler, result.get("next_path")),
         )
         handler.send_header("Cache-Control", "no-store")
         _security_headers(handler)

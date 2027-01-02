@@ -219,6 +219,34 @@ overwrite each other.
 > for your own logging. Trusted-header SSO reads neither header: it only checks
 > that the socket peer is an allowlisted proxy.
 
+### Subpath mounts (OIDC login)
+
+If the proxy serves the WebUI under a path prefix (e.g. `https://host/hermes/`)
+and strips the prefix before forwarding, have it also send the prefix in
+`X-Forwarded-Prefix`:
+
+```nginx
+location /hermes/ {
+    proxy_pass http://127.0.0.1:8787/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Prefix /hermes;
+}
+```
+
+WebUI honors `X-Forwarded-Prefix` only from a trusted proxy (loopback or
+`HERMES_WEBUI_TRUSTED_PROXY_CIDRS`), the same peer set as the other forwarded
+headers. The prefix is used when building the native OIDC `redirect_uri` and
+the post-login redirect, so the callback registered at the identity provider
+is `https://host/hermes/api/auth/oidc/callback`. Run the WebUI with
+`HERMES_WEBUI_TRUST_FORWARDED_PROTO=1` (or pin `HERMES_WEBUI_SECURE=1`) so the
+`X-Forwarded-Proto: https` this config sends is honored; without it the derived
+callback is `http://host/hermes/api/auth/oidc/callback` and an IdP that
+registered the HTTPS URL rejects it. The login-page SSO link is
+relative, so it works under the mount with or without the header. Alternatively
+pin the callback with `webui_oidc.redirect_uri` (or
+`HERMES_WEBUI_OIDC_REDIRECT_URI`).
+
 ### Client IP in the request log (fail2ban)
 
 Each structured request-log record always carries `remote`, the socket peer,

@@ -230,7 +230,7 @@ def test_auth_status_reports_oidc_capability_without_regressing_passkey_fields(m
     }
 
 
-def test_login_page_renders_absolute_oidc_href_when_enabled(monkeypatch):
+def test_login_page_renders_relative_oidc_href_when_enabled(monkeypatch):
     import api.routes as routes
 
     captured = {}
@@ -251,7 +251,8 @@ def test_login_page_renders_absolute_oidc_href_when_enabled(monkeypatch):
     )
 
     assert captured["content_type"] == "text/html; charset=utf-8"
-    assert 'href="/api/auth/oidc/start?next=/workspace/demo"' in captured["body"]
+    assert 'href="api/auth/oidc/start?next=/workspace/demo"' in captured["body"]
+    assert 'href="/api/auth/oidc/start' not in captured["body"]
 
 
 def test_oidc_enablement_requires_explicit_allowlist(monkeypatch):
