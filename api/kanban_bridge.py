@@ -24,6 +24,7 @@ import json
 from api.sse_chunked import end_sse_headers
 import time
 from dataclasses import asdict, is_dataclass
+from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
 from api.agent_compat import agent_attr
@@ -32,6 +33,7 @@ from api.workspace import resolve_trusted_workspace
 
 BOARD_COLUMNS = ["triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done"]
 _TASK_PREFIX = "/api/kanban/tasks/"
+_ATTACHMENT_PREFIX = "/api/kanban/attachments/"
 
 
 def _kb():
@@ -625,14 +627,49 @@ def _task_detail_payload(task_id: str, *, board=None):
         task = kb.get_task(conn, task_id)
         if not task:
             return None
+        list_attachments = getattr(kb, "list_attachments", None)
         return {
             "task": _task_dict(task),
             "comments": [_obj_dict(c) for c in kb.list_comments(conn, task_id)],
             "events": [_obj_dict(e) for e in kb.list_events(conn, task_id)],
             "links": _links_for(conn, task_id),
             "runs": [_obj_dict(r) for r in kb.list_runs(conn, task_id)],
+            "attachments": [
+                {"id": a.id, "task_id": a.task_id, "filename": a.filename, "size": a.size}
+                for a in (list_attachments(conn, task_id) if list_attachments else ())
+            ],
             "read_only": False,
         }
+
+
+def _download_attachment(handler, parsed, raw_id):
+    if not (raw_id.isascii() and raw_id.isdecimal() and len(raw_id) <= 19 and 0 < int(raw_id) < 2**63):
+        return bad(handler, "attachment not found", status=404)
+    kb = _kb()
+    get_attachment = getattr(kb, "get_attachment", None)
+    if get_attachment is None:
+        return bad(handler, "attachment not found", status=404)
+    # Resolve the active board once so a concurrent switch cannot change the blob root.
+    board = _resolve_board(parsed) or kb.get_current_board()
+    with _conn(board=board) as conn:
+        att = get_attachment(conn, int(raw_id))
+        if att is None or kb.get_task(conn, att.task_id) is None:
+            return bad(handler, "attachment not found", status=404)
+    try:
+        root = kb.attachments_root(board=board).resolve()
+        target = Path(att.stored_path).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            return bad(handler, "attachment not found", status=404)
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return bad(handler, "attachment not found", status=404)
+    from api.config import MIME_MAP
+    from api.routes import _serve_file_bytes
+
+    mime = MIME_MAP.get(Path(att.filename).suffix.lower(), "application/octet-stream")
+    if mime in {"text/html", "application/xhtml+xml", "image/svg+xml"}:
+        mime = "application/octet-stream"
+    _serve_file_bytes(handler, target, mime, "attachment", "no-store", anchor_root=root, download_name=att.filename)
+    return True
 
 
 def _events_payload(parsed):
@@ -1323,6 +1360,8 @@ def handle_kanban_get(handler, parsed) -> bool | None:
             return j(handler, _events_payload(parsed)) or True
         if path == "/api/kanban/events/stream":
             return _handle_events_sse_stream(handler, parsed)
+        if path.startswith(_ATTACHMENT_PREFIX):
+            return _download_attachment(handler, parsed, raw_path[len(_ATTACHMENT_PREFIX):])
         if path.startswith(_TASK_PREFIX) and path.endswith("/log"):
             task_id = unquote(raw_path[len(_TASK_PREFIX):-len("/log")]).strip("/")
             if not task_id or "/" in task_id:
