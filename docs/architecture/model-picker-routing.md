@@ -6,6 +6,18 @@ Current identity, restoration, and selection rules for the model picker.
 
 A model option is identified by both its provider and its model ID. The same model ID under two providers must remain two selectable options, and only the option for the selected provider can appear active or carry the Selected badge.
 
+## Mistral provider identity
+
+Use `mistral` for the WebUI provider ID. The legacy provider IDs `mistralai` and `mistral-ai` are still accepted as spellings of the same identity when reading existing settings. This does not rename vendor prefixes in model IDs such as OpenRouter routes.
+
+One canonical identity has one unambiguous destination. When exactly one enabled `providers:` record canonicalises to `mistral`, every spelling resolves to that record for routing, model discovery and onboarding; a config that only carries `providers.mistralai` keeps working unchanged.
+
+When two or more **enabled** records claim the identity — `mistral`, `mistralai`, `mistral-ai`, in either config order, even with identical values — every spelling is refused. Routing returns a terminal error that names the conflicting records and explains the repair; the model picker does not bind the identity to either record; onboarding refuses the configuration instead of treating one record's stored key as the destination. There is no order-based winner and no alias-pair exemption: changing the spelling or the record order never changes the destination, because there is no destination to change.
+
+`enabled: false` records claim nothing, so one enabled record beside a disabled duplicate is not ambiguous. A provider configured only by `MISTRAL_API_KEY` with no `providers:` record keeps working.
+
+To repair a dual-record config: keep one record, or set `enabled: false` on the duplicate. If the second entry is a genuinely separate custom endpoint, give it its own provider key and `name` (for example `my-mistral-relay`) instead of a Mistral spelling. A keyless Mistral relay stays keyless: the vendor `MISTRAL_API_KEY` is never lent to a record that declares no credential.
+
 ## OpenRouter route identity
 
 OpenRouter route identity is case-insensitive and may include the WebUI's optional `@openrouter:` wrapper. All other route text must match exactly.
