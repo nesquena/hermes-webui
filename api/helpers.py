@@ -1195,6 +1195,29 @@ _SENSITIVE_LOWER_MARKERS = (
 _SENSITIVE_TELEGRAM_MARKER_RE = _re.compile(r"(?:bot)?(?<!\d)\d{8,}:[-A-Za-z0-9_]{30,}")
 _SENSITIVE_DISCORD_MARKER_RE = _re.compile(r"<@!?\d{17,20}>")
 _SENSITIVE_PHONE_MARKER_RE = _re.compile(r"(?<![A-Za-z0-9])\+[1-9]\d{6,14}(?![A-Za-z0-9])")
+# Env/assignment key names start the secret at the NAME, not at the "=" the
+# value regexes anchor on — and the env key-name pattern only recognises a
+# complete keyword. When a delta boundary falls inside one ("OPENAI_API" |
+# "_KEY=…"), neither half carries a matchable shape, so the value that
+# follows streams raw. These are the keyword literals that pattern's
+# alternation reduces to; the prefilter below and the stream tail window both
+# need them: PASSWD / CREDENTIAL / AUTH are masked by the env regex but are
+# absent from the fixed marker table, so without this the prefilter would
+# short-circuit and return the value verbatim.
+_STREAM_ENV_KEYWORDS = (
+    "api_key",
+    "apikey",
+    "token",
+    "secret",
+    # Lower-case: both consumers compare against ``text.lower()``
+    # (_might_contain_sensitive_text and _stream_env_key_prefix_tail);
+    # an upper-case literal matched nothing there and let PASSWORDS=… stream
+    # raw (including at flush, where the redactor runs _redact_text).
+    "password",
+    "passwd",
+    "credential",
+    "auth",
+)
 
 
 # The prefilter runs on every string of every API response — ~74k strings /
@@ -1242,6 +1265,13 @@ def _might_contain_sensitive_text_uncached(text: str) -> bool:
         return True
     if "+" in text and _SENSITIVE_PHONE_MARKER_RE.search(text):
         return True
+    # The env regex masks values behind PASSWD / CREDENTIAL / AUTH too, but
+    # none of those words is in the fixed marker table above: without this the
+    # prefilter short-circuits and _redact_text returns the assignment
+    # verbatim, so the value behind an env key — complete or split across
+    # deltas — would never be masked.
+    if "=" in text and any(keyword in lower for keyword in _STREAM_ENV_KEYWORDS):
+        return True
     return False
 
 
@@ -1286,6 +1316,821 @@ def _redact_text(text: str, *, _enabled: bool | None = None) -> str:
     if not _might_contain_sensitive_text(text) and not _current_redaction_policy()[4]:
         return text
     return _redact_fn_cached(text)
+
+
+# ── #8901: redaction for live & replayed SSE token deltas ──────────────────
+# put('token', {'text': text}) (api/streaming.py) and the gateway delta
+# sites (api/gateway_chat.py) bypassed _redact_text entirely: only the done
+# and error payloads were redacted, so a secret of any shape (built-in or
+# plugin-registered) streamed mid-turn reached the browser raw, and a journal
+# replay after reconnect re-sent the same raw delta.
+#
+# Per-delta redaction is not enough. A provider can split a secret across
+# consecutive deltas ("sk-" + "abc…"), so no single delta carries a
+# redactable token — and redacting each delta alone would emit "sk-" before
+# the rest arrives, leaving the browser holding the secret's prefix.
+#
+# StreamDeltaRedactor therefore keeps a raw tail window per stream and only
+# releases text once no secret pattern can still span the cut: the longest
+# trailing run that could still grow into a marker (down to the marker's
+# first character) is held back, and every position where a redactable
+# secret could start pins the cut at or before itself — until its mask
+# proves the secret complete (however long it runs) or its window proves a
+# false positive. Released chunks still go through _redact_text, so all
+# masking rules stay in one place; because the redacted text is what enters
+# the run journal, a replay is safe by construction.
+
+# Longest secret a pattern can match in practice: covers API keys, JWT-ish
+# tokens and connection strings. PEM private-key blocks get a larger window
+# because they run to kilobytes.
+_STREAM_DELTA_WINDOW = 1024
+_STREAM_DELTA_PEM_WINDOW = 16384
+# How much of the ALREADY-EMITTED text to keep for the cross-frame check.
+# The longest literal marker is 22 characters ("authorization: bearer "), so
+# any marker split across a frame edge has its head inside this window.
+_STREAM_EMITTED_TAIL_LEN = 64
+# Replacement for a segment whose own mask comes up empty but whose head left
+# in an earlier frame. The joined text is a secret, this segment is its body:
+# there is no safe partial to show, so the whole segment is masked.
+_STREAM_SPLIT_SECRET_TEXT = "***"
+# A mask product sitting exactly at the buffer end means the secret it masks
+# is still growing. The local fallback (no Agent installed) keeps six leading
+# and four trailing characters visible — ``abcdef...wxyz`` — so the mask ends
+# in the segment's own tail. The Agent's masks end in ``***``/a bracketed tag,
+# which the tail-difference check below already handles.
+_MASK_PRODUCT_AT_END_RE = _re.compile(r"(?:\*\*\*|\S{6}\.\.\.\S{4})$")
+# KEY=value shapes (env/API assignments): the key name is where the secret
+# starts, well before the "=" that the value regexes anchor on.
+_STREAM_ENV_KEY_NAME_RE = _re.compile(
+    r"[A-Z0-9_]{0,50}(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)[A-Z0-9_]{0,50}"
+)
+# The literal markers whose PREFIX can arrive before the rest of the marker.
+# Only these need the tail window: a pattern-shaped secret (the regexes above)
+# is recognised by its whole shape, so a partial arrival is not yet a secret
+# and must not be held back — holding it would split ordinary text.
+_STREAM_MARKER_PREFIXES = tuple(
+    marker for marker in (
+        _SENSITIVE_CASE_MARKERS + _SENSITIVE_LOWER_MARKERS
+    ) if isinstance(marker, str) and marker
+)
+# The env pattern's key-name arms are ``[A-Z0-9_]{0,50}`` on both sides of the
+# keyword, so only a trailing upper-case run can be part of a matchable name.
+_STREAM_ENV_NAME_RUN_RE = _re.compile(r"[A-Z0-9_]{1,50}$")
+# Marker prefixes whose one-shot redaction does NOT require a token boundary:
+# ``_EMBEDDED_AWS_ACCESS_KEY_RE`` and ``_AUTH_HDR_RE`` match mid-word, so a
+# secret of that family can legally start mid-word and a provider may split it
+# there. The tail window must therefore hold such a prefix even when
+# ``_prefix_starts_at_word_boundary`` fails — otherwise a word ending in
+# "AK" followed by the key's body releases the marker head before the
+# cross-frame check ever sees a complete shape. All other markers are
+# boundary-anchored in the one-shot pass, so holding them mid-word would
+# split ordinary prose ("do" | "g").
+_STREAM_NO_BOUNDARY_MARKER_PREFIXES = frozenset((
+    "akia",
+    "authorization: bearer ",
+    "authorization: bot ",
+))
+
+
+def _matching_paren(pattern: str, start: int) -> int:
+    """Index of the ``)`` closing the ``(`` at *start*, or -1 when unbalanced."""
+    depth = 0
+    in_class = False
+    escaped = False
+    for i in range(start, len(pattern)):
+        ch = pattern[i]
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            continue
+        if ch == "[":
+            in_class = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _literal_prefix_of(part: str) -> str:
+    """Leading literal run of one top-level alternative branch.
+
+    Stops at the first regex structure that consumes characters in an
+    unpredictable way (character class, quantifier, group, anchor). Escaped
+    punctuation is literal; lookarounds and flag-only groups consume nothing
+    and are skipped so their following literals still count.
+    """
+    chars: list[str] = []
+    i = 0
+    n = len(part)
+    while i < n:
+        ch = part[i]
+        if ch == "\\":
+            nxt = part[i + 1] if i + 1 < n else ""
+            if nxt and not nxt.isalnum() and nxt != "_":
+                chars.append(nxt)
+                i += 2
+                continue
+            break  # \d \w \s \b …: character class / assertion, not a literal
+        if ch == "(":
+            close = _matching_paren(part, i)
+            if close == -1:
+                break
+            inner = part[i + 1 : close]
+            if inner.startswith(("?=", "?!", "?<=", "?<!")) or _re.fullmatch(
+                r"\?[aiLmsux-]+", inner
+            ):
+                i = close + 1
+                continue
+            break
+        if ch in "[]{}()*+?^$|.":
+            break
+        chars.append(ch)
+        i += 1
+    return "".join(chars)
+
+
+def _split_top_level_alternation(pattern: str) -> list[str]:
+    """Split *pattern* on ``|`` characters outside any ``(...)`` group."""
+    parts: list[str] = []
+    current: list[str] = []
+    depth = 0
+    in_class = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 < n:
+                current.append(pattern[i : i + 2])
+                i += 1  # the escaped character is consumed with its backslash
+            i += 1
+            continue
+        if in_class:
+            current.append(ch)
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            current.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            current.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            current.append(ch)
+            i += 1
+            continue
+        if ch == "|" and depth == 0:
+            parts.append("".join(current))
+            current = []
+            i += 1
+            continue
+        current.append(ch)
+        i += 1
+    parts.append("".join(current))
+    return parts
+
+
+@functools.lru_cache(maxsize=256)
+def _regex_literal_prefixes(pattern: str) -> tuple[str, ...]:
+    """Literal strings every match of *pattern* must start with.
+
+    The Agent policy's ``_PREFIX_RE`` may hold patterns whose ``_PREFIX_SUBSTRINGS``
+    pre-screen is empty; ``_stream_secret_starts`` can then only record a
+    *complete* match, so a secret split across deltas loses its start before
+    the head ever matches. Extracting each alternative's leading literal lets
+    the stream scan pin the cut from the first partial frame. A branch with no
+    extractable literal is skipped (the caller keeps today's complete-match-only
+    behaviour for it).
+
+    The real Agent matcher wraps every accepted plugin prefix in a
+    non-capturing group (``(?:a|b|…)``), and registration requires at least two
+    leading literal characters. Those group bodies are therefore candidates
+    too, not just the top level.
+    """
+    if not isinstance(pattern, str) or not pattern:
+        return ()
+    candidates = _split_top_level_alternation(pattern)
+    i = 0
+    in_class = False
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            i += 1
+            continue
+        if not pattern.startswith("(?:", i):
+            i += 1
+            continue
+        close = _matching_paren(pattern, i)
+        if close == -1:
+            break
+        candidates.extend(
+            _split_top_level_alternation(pattern[i + 3 : close])
+        )
+        i = close + 1
+    # A 1-character literal (a ``\.`` branch extracts just ".") would pin every
+    # ordinary sentence's period at every feed — the scan must be as tolerant as
+    # the existing _PREFIX_SUBSTRINGS pre-screen (shortest entries: "SG", "AQ")
+    # but never a bare punctuation mark.
+    prefixes = tuple(
+        dict.fromkeys(
+            prefix
+            for part in candidates
+            if (prefix := _literal_prefix_of(part))
+            and len(prefix) >= 2
+            and any(ch.isalnum() or ch == "_" for ch in prefix)
+        )
+    )
+    return prefixes
+
+
+@functools.lru_cache(maxsize=256)
+def _regex_literal_prefix_index(pattern: str, ignorecase: bool) -> tuple[int, frozenset[str]]:
+    """``(max_prefix_len, all_proper_prefixes)`` for the streaming tail scan."""
+    literals = _regex_literal_prefixes(pattern)
+    if ignorecase:
+        literals = tuple(literal.lower() for literal in literals)
+    prefixes = frozenset(
+        literal[:size]
+        for literal in literals
+        for size in range(1, len(literal))
+    )
+    return max((len(literal) for literal in literals), default=0), prefixes
+
+
+def _stream_secret_starts(text: str) -> tuple[list[int], set[int], bool]:
+    """Positions in *text* where a redactable secret could start.
+
+    A conservative superset of the real secret starts: a false positive only
+    delays output (the cut is pinned), while a false negative would leak a
+    split secret — so the scan errs toward holding text back. Sources:
+    WebUI's fixed markers (the same ones _might_contain_sensitive_text
+    uses), the env KEY=value key-name shape, the PEM private-key header, and
+    the agent policy's _PREFIX_RE / _PREFIX_SUBSTRINGS, which include any
+    pattern a plugin registered at runtime.
+
+    Returns ``(starts, pem_starts, policy_complete)``; *pem_starts* is the
+    subset opening a multi-kilobyte PEM block, which pins the cut for longer.
+    When the policy cannot be read or applied, *policy_complete* is False and
+    the caller must hold the buffer rather than assume no plugin secret starts.
+    """
+    starts: list[int] = []
+    pem: set[int] = set()
+    lower = text.lower()
+    for marker in _SENSITIVE_CASE_MARKERS:
+        idx = text.find(marker)
+        while idx != -1:
+            starts.append(idx)
+            idx = text.find(marker, idx + 1)
+    for marker in _SENSITIVE_LOWER_MARKERS:
+        idx = lower.find(marker)
+        while idx != -1:
+            starts.append(idx)
+            idx = lower.find(marker, idx + 1)
+    for pattern in (
+        _SENSITIVE_TELEGRAM_MARKER_RE,
+        _SENSITIVE_DISCORD_MARKER_RE,
+        _SENSITIVE_PHONE_MARKER_RE,
+        _STREAM_ENV_KEY_NAME_RE,
+    ):
+        starts.extend(m.start() for m in pattern.finditer(text))
+    idx = lower.find("-----begin")
+    while idx != -1:
+        starts.append(idx)
+        pem.add(idx)
+        idx = lower.find("-----begin", idx + 1)
+    try:
+        policy = _current_redaction_policy()
+        prefix_re = policy[2]
+        if prefix_re is not None:
+            starts.extend(m.start() for m in prefix_re.finditer(text))
+            # Complete matches are not enough: a plugin pattern with an empty
+            # _PREFIX_SUBSTRINGS pre-screen leaves a split secret's start
+            # unrecorded until the WHOLE token arrives, and the released head
+            # then falls out of the emitted window (Greptile P1 #9226). Scan
+            # the pattern's leading literals so a partial frame still pins.
+            if prefix_re.flags & _re.IGNORECASE:
+                needle = lower
+                fold_literal = True
+            else:
+                needle = text
+                fold_literal = False
+            for literal in _regex_literal_prefixes(getattr(prefix_re, "pattern", "")):
+                candidate = literal.lower() if fold_literal else literal
+                idx = needle.find(candidate)
+                while idx != -1:
+                    starts.append(idx)
+                    idx = needle.find(candidate, idx + 1)
+        for substring in policy[3] or ():
+            if not isinstance(substring, str):
+                return starts, pem, False
+            if not substring:
+                continue
+            idx = text.find(substring)
+            while idx != -1:
+                starts.append(idx)
+                idx = text.find(substring, idx + 1)
+    except Exception:
+        # Plugin prefixes are the only starts for runtime-registered secrets.
+        # If any part of that policy is unavailable, releasing text would be a
+        # fail-open leak; the next healthy feed can still redact the held buffer.
+        return starts, pem, False
+    return starts, pem, True
+
+
+_STREAM_POLICY_UNAVAILABLE_TEXT = "[REDACTED: policy unavailable]"
+
+
+def _redact_stream_tail(text: str) -> str:
+    """Redact a terminal tail, replacing it when safety cannot be established."""
+    if not text:
+        return text
+    try:
+        return _redact_text(text, _enabled=True)
+    except Exception:
+        return _STREAM_POLICY_UNAVAILABLE_TEXT
+
+
+class StreamDeltaRedactor:
+    """Redact secrets across streamed SSE token deltas (#8901).
+
+    One instance per stream, created where the SSE worker is set up, driven
+    by the token callbacks and flushed when the stream settles. Not
+    thread-safe by design: the streaming contract has a single writer per
+    stream, the same one that owns STREAM_PARTIAL_TEXT.
+    """
+
+    def __init__(self):
+        from api.config import load_settings
+        self._enabled = bool(load_settings().get("api_redact_enabled", True))
+        self._tail = ""
+        # Already-emitted text, kept so the next segment can be checked for a
+        # secret whose head crossed the frame edge (see _close_cross_frame_secret).
+        self._emitted_tail = ""
+
+    @property
+    def enabled(self) -> bool:
+        """The effective api_redact_enabled snapshot taken at stream start."""
+        return self._enabled
+
+    def _stream_env_key_prefix_tail(self, text: str) -> str:
+        """Hold a trailing upper-case key-name run ending in a partial keyword.
+
+        The env key-name pattern only recognises a *complete* keyword, so a
+        delta boundary that falls inside one leaves neither half matchable
+        (``"OPENAI_API"`` | ``"_KEY=…"``, ``"DB_PASS"`` | ``"WORD=…"``) and the
+        value that follows streams raw. When the trailing ``[A-Z0-9_]`` run
+        ends in a keyword's proper prefix, hold the WHOLE run: the next delta
+        completes the name, the pattern matches from the run's start, and the
+        value stays pinned behind it.
+        """
+        run = _STREAM_ENV_NAME_RUN_RE.search(text)
+        if run is None:
+            return ""
+        lower_run = run.group(0).lower()
+        # No token-boundary check here (unlike the literal marker prefixes):
+        # the one-shot env pattern has no left anchor, so "<lowercase>DB_PASSWORD=…"
+        # is masked by _redact_text too. A boundary-only hold released the
+        # partial name, and whitespace before "=" could then push the name
+        # out of the bounded emitted history before the cross-frame check
+        # saw it.
+        for keyword in _STREAM_ENV_KEYWORDS:
+            upper = len(keyword) - 1
+            for size in range(min(upper, len(lower_run)), 0, -1):
+                if keyword.startswith(lower_run[-size:]):
+                    return text[run.start():]
+        return ""
+
+    def _stream_policy_prefix_tail(self, text: str) -> str:
+        """Hold a trailing partial literal from the runtime policy regex.
+
+        The Agent policy wraps each accepted prefix in a non-capturing group.
+        Scanning only complete extracted literals still leaks a split inside
+        the literal itself, so hold its proper prefixes as well. The policy
+        matcher is left-boundary anchored, just like ``_CRED_RE``; requiring
+        the same boundary here keeps ordinary prose whole.
+        """
+        try:
+            policy = _current_redaction_policy()
+            prefix_re = policy[2]
+            if prefix_re is None:
+                return ""
+            ignorecase = bool(prefix_re.flags & _re.IGNORECASE)
+            needle = text.lower() if ignorecase else text
+            max_len, prefixes = _regex_literal_prefix_index(
+                getattr(prefix_re, "pattern", ""), ignorecase
+            )
+            for size in range(min(max_len - 1, len(text)), 0, -1):
+                if needle[-size:] not in prefixes:
+                    continue
+                if self._prefix_starts_at_word_boundary(text, size):
+                    return text[-size:]
+                break
+            return ""
+        except Exception:
+            # The start scan already failed closed before this helper is
+            # reached; if the policy changes again, keep the complete buffer.
+            return text
+
+    def _stream_marker_prefix_tail(self, text: str) -> str:
+        """Return the trailing part of *text* that could still grow into a marker.
+
+        A marker only matters when the text already contains one in full — the
+        redaction pass handles that case. What the tail window has to protect is
+        the OTHER case: a marker that has only partially arrived, so its prefix is
+        at the very END of the text and the rest arrives with the next delta.
+
+        So the held tail is exactly the longest suffix of *text* that is a
+        proper prefix of some marker AND starts where a marker can start — at a
+        word boundary. Ordinary text has no such suffix, so nothing is held
+        back and the delta is emitted verbatim, which is what keeps a
+        non-secret message from being split across two frames.
+
+        Both restrictions are load-bearing for frame atomicity:
+
+        * The suffix must start where a token starts — after whitespace,
+          punctuation, or the stream start. ``sk-`` and ``mem0_`` open with
+          common letters/prefixes, so holding a mid-word match would split
+          most English words (``"dog"`` ending in ``g``, ``"time"`` ending in
+          ``me``) at every delta boundary. A marker that reaches the browser
+          begins a token, so the boundary rule keeps every real marker while
+          leaving prose whole. A marker embedded mid-word is an identifier in
+          the one-shot pass too (``_CRED_RE`` is anchored with
+          ``(?<![A-Za-z0-9_-])``), so nothing is held for it.
+        * The head of the held suffix is remembered after release, so a marker
+          whose opening characters crossed a frame edge without being held is
+          still caught: the next segment is masked when the joined text is a
+          secret and the segment alone is not
+          (:meth:`_close_cross_frame_secret`).
+
+        The comparison is CASE-INSENSITIVE: the marker table stores the
+        canonical lower-case spelling, while a provider can capitalise the
+        same header. A case-sensitive check fails the exact case the tail
+        window exists for, so the split header goes out raw and the value
+        behind it follows on the next delta with no marker left for
+        ``_redact_text`` to key on.
+
+        Env key names are matched separately (:meth:`_stream_env_key_prefix_tail`)
+        because their trigger is a regex over the whole keyword, not a literal.
+
+        This is the deliberate trade: a delta ending in a marker prefix at a
+        word start is held (and released by the next delta or the flush), so a
+        split secret cannot leak its opening characters. Content integrity and
+        frame boundaries are preserved for ordinary prose.
+        """
+        if not text:
+            return ""
+        lower = text.lower()
+        best = ""
+        for marker in _STREAM_MARKER_PREFIXES:
+            canonical = marker.lower()
+            upper = len(canonical) - 1
+            boundary_required = canonical not in _STREAM_NO_BOUNDARY_MARKER_PREFIXES
+            for size in range(min(upper, len(text)), 0, -1):
+                if not canonical.startswith(lower[-size:]):
+                    continue
+                if (not boundary_required) or self._prefix_starts_at_word_boundary(text, size):
+                    if size > len(best):
+                        best = text[-size:]
+                # A longer suffix already failed the boundary test (or the
+                # marker needs none), and every shorter suffix of the same
+                # text starts later in the word, so none of them can be a
+                # marker opening either.
+                break
+        env_tail = self._stream_env_key_prefix_tail(text)
+        policy_tail = self._stream_policy_prefix_tail(text)
+        if len(env_tail) > len(best):
+            best = env_tail
+        if len(policy_tail) > len(best):
+            best = policy_tail
+        return best
+
+    def _prefix_starts_at_word_boundary(self, text: str, size: int) -> bool:
+        """Whether the last *size* characters of *text* open a token."""
+        return self._char_starts_a_token(text, len(text) - size)
+
+    def _char_starts_a_token(self, text: str, start: int) -> bool:
+        """Whether position *start* in *text* can begin a token.
+
+        A secret that a provider splits across deltas begins where a token
+        begins — after whitespace, punctuation, or the start of the stream. A
+        marker-shaped run in the MIDDLE of a word (``"dog"`` ending in ``g``,
+        ``"time"`` ending in ``me``) is prose, and holding it would split the
+        word across two frames.
+        """
+        if start > 0:
+            previous = text[start - 1]
+        else:
+            # The run starts at the buffer edge: the previous character, if
+            # any, left in an earlier frame.
+            previous = self._emitted_tail[-1:] if self._emitted_tail else ""
+        if not previous:
+            return True
+        return not (previous.isalnum() or previous == "_")
+
+    def _mask_runs_to_buffer_end(self, buf: str, start: int) -> bool:
+        """True when the secret opening at *start* continues to the buffer end.
+
+        The window-expiry check must tell a false-positive start (no secret
+        ever forms there — an ordinary "Bearer" with no token, a bare key
+        name) from a real secret that is simply LONGER than the window.
+        ``_redact_text`` masks whole shapes, so masking the text from *start*
+        answers it directly: a secret still running leaves the masked text
+        ending exactly where the buffer ends (the pattern matched greedily
+        through the last character), while a completed secret leaves
+        ordinary text after the mask inside the same buffer.
+        """
+        segment = buf[start:]
+        try:
+            masked = _redact_text(segment, _enabled=True)
+        except Exception:
+            # Safety cannot be established at the window edge; keep the pin.
+            return True
+        if masked == segment:
+            # An unterminated PEM block (BEGIN arrived, END has not) is KEPT
+            # unchanged by the fallback redactor, so masked==segment here does
+            # NOT prove the start never became a secret — the marker-free body
+            # is still live and its END may arrive with a later delta. Releasing
+            # it streams the whole block past the PEM window in the clear.
+            if "-----begin" in segment.lower() and "-----end" not in segment.lower():
+                return True
+            return False  # nothing masked here: the start never became a secret
+        # The fallback mask KEEPS the last four characters visible, so "the
+        # masked text still ends in the segment's own tail" is exactly what a
+        # growing secret looks like — not proof that it finished. Trusting the
+        # tail comparison alone calls a long JWT complete at the window edge
+        # and strands its tail in the buffer, header-less, for every later
+        # release. A completed secret always leaves ordinary text after its
+        # mask, so the mask product no longer touches the end.
+        if _MASK_PRODUCT_AT_END_RE.search(masked):
+            return True
+        shared = 0
+        limit = min(len(masked), len(segment))
+        while (
+            shared < limit
+            and masked[len(masked) - 1 - shared] == segment[len(segment) - 1 - shared]
+        ):
+            shared += 1
+        return shared == 0
+
+    def feed(self, delta: str) -> str:
+        """Consume one delta; return the redacted text safe to emit now.
+
+        The return value may be shorter than *delta* (or empty): anything
+        that could still grow into a secret with the next delta is held in
+        the tail window and released by a later feed() or by flush().
+        """
+        if not self._enabled:
+            return delta
+        if not isinstance(delta, str) or not delta:
+            return ""
+        buf = self._tail + delta
+        starts, pem, policy_complete = _stream_secret_starts(buf)
+        if not policy_complete:
+            # Runtime plugin prefixes are unknown. Hold rather than release a
+            # split secret; a later healthy feed scans this whole buffer again.
+            self._tail = buf
+            return ""
+        # A marker already present in the buffer is redacted in full, so the
+        # buffer can be cut right before it. A marker that has only partially
+        # arrived lives at the very end and is held by the prefix tail below.
+        cut = len(buf)
+        for start in sorted(starts):
+            if start >= cut:
+                continue
+            window = (
+                _STREAM_DELTA_PEM_WINDOW if start in pem else _STREAM_DELTA_WINDOW
+            )
+            # Window expiry releases a start that never became a secret — an
+            # ordinary "Bearer" with no token, a bare key name. It must NOT
+            # release one that did: _redact_text masks whole shapes, so a
+            # secret longer than the window (a long JWT, a multi-kilobyte
+            # PEM block) is masked only up to the cut, and the remaining
+            # value would leave the buffer without the header its pattern
+            # anchors on — escaping every later release, live and replayed.
+            # A secret whose mask still runs to the buffer end therefore
+            # keeps its pin past the window.
+            if start + window <= cut and not self._mask_runs_to_buffer_end(buf, start):
+                continue
+            cut = start
+            break
+        # Hold back only the trailing run that could still become a marker.
+        # Retaining a prefix may only REDUCE the cut: the loop above may have
+        # pinned it at a secret start, and a marker-shaped suffix of the whole
+        # buffer ("SG" ahead of "SG.") must not drag the cut forward past that
+        # pin — that would release the secret's opening characters unmasked
+        # while the prefix check only ever saw the prefix.
+        held = self._stream_marker_prefix_tail(buf)
+        if held:
+            cut = min(cut, len(buf) - len(held))
+        if cut <= 0:
+            self._tail = buf
+            return ""
+        raw_emitted = buf[:cut]
+        try:
+            emitted = _redact_text(raw_emitted, _enabled=True)
+        except Exception:
+            # The policy changed after the start scan. Keep the complete buffer
+            # for the next healthy feed instead of surfacing a mid-stream error.
+            self._tail = buf
+            return ""
+        emitted = self._close_cross_frame_secret(raw_emitted, emitted)
+        self._tail = buf[cut:]
+        self._remember_emitted(emitted)
+        return emitted
+
+    def _close_cross_frame_secret(self, raw: str, masked: str) -> str:
+        """Mask a secret whose head already left in an earlier frame.
+
+        The tail window holds a marker prefix at a token start, so a split
+        secret is normally held until its marker completes. Two cases slip
+        past it: the marker's opening characters sat mid-word (not held, by
+        the boundary rule), or the segment reaches the window edge. Neither
+        piece is a secret on its own, so ``_redact_text`` leaves both verbatim
+        and the browser would reassemble the whole key.
+
+        Re-scan the remembered emitted head together with this segment. When
+        the joined text is maskable where the segment alone is not, the frame
+        edge cut a secret in two and this segment is its body: emit no partial
+        of it.
+        """
+        if not raw or not masked or not self._emitted_tail:
+            return masked
+        if masked != raw:
+            # This segment already carried a mask of its own; nothing to add.
+            return masked
+        joined = self._emitted_tail + raw
+        try:
+            masked_joined = _redact_text(joined, _enabled=True)
+        except Exception:
+            # Safety cannot be established across the frame edge: fail closed.
+            return _STREAM_SPLIT_SECRET_TEXT
+        if masked_joined == joined:
+            return masked
+        return _STREAM_SPLIT_SECRET_TEXT
+
+    def _remember_emitted(self, emitted: str) -> None:
+        """Keep the last few emitted characters for the cross-frame check."""
+        if not emitted or not self._enabled:
+            return
+        self._emitted_tail = (self._emitted_tail + emitted)[-_STREAM_EMITTED_TAIL_LEN:]
+
+    def flush(self) -> str:
+        """Release the held tail when the stream settles (done/apperror/end)."""
+        tail, self._tail = self._tail, ""
+        if not self._enabled or not tail:
+            return tail
+        released = _redact_stream_tail(tail)
+        # The released tail can still be the body of a secret whose head left
+        # in an earlier frame; the same cross-frame check applies here.
+        released = self._close_cross_frame_secret(tail, released)
+        self._remember_emitted(released)
+        return released
+
+    def has_pending_tail(self) -> bool:
+        """True while feed() is holding text back for the next delta.
+
+        #9226 review: a frame emitted while text is still held is not a
+        complete redaction state — a WebUI restart would lose the held text and
+        its tail window, so such a frame must not stamp a replay cursor.
+        """
+        return bool(self._tail)
+
+    def snapshot_tail(self) -> str:
+        """Return the redacted held tail without releasing it.
+
+        Cancellation snapshots need text the provider has already delivered even
+        while the live stream must keep holding it for cross-delta masking. This
+        projection is deliberately separate from ``flush()``: reading it must not
+        open the tail window or permit a late reasoning event after Stop.
+        """
+        if not self._enabled or not self._tail:
+            return self._tail
+        return _redact_stream_tail(self._tail)
+
+
+def flush_stream_delta_tail(delta_redactor, put) -> bool:
+    """Release the redactor's held tail as a token frame before a boundary.
+
+    The tail window holds text that belongs to the paragraph that produced it.
+    A paragraph boundary (``interim_assistant``) and every terminal event
+    (``done`` / ``stream_end`` / ``apperror``, plus the gateway's failed runs)
+    must release it BEFORE the boundary frame — otherwise the held character
+    run is appended to the next paragraph, and a replay reconstructs it there.
+
+    Returns True when a token frame was emitted.
+    """
+    held = delta_redactor.flush()
+    if not held:
+        return False
+    put('token', {'text': held})
+    return True
+
+
+def _reasoning_snapshot_registries():
+    """Return the live (lock, mirror, held projection) for reasoning snapshots.
+
+    Resolved through ``api.config`` on every call, mirroring ``cancel_stream``:
+    a registry rebound at runtime must be the one both writers and the Stop
+    snapshot see.
+    """
+    from api import config as _live_config
+
+    return (
+        _live_config.STREAMS_LOCK,
+        _live_config.STREAM_REASONING_TEXT,
+        _live_config.STREAM_REASONING_CANCEL_TAIL,
+    )
+
+
+def feed_stream_reasoning(stream_id: str, redactor, delta: str) -> str:
+    """Feed one reasoning delta and refresh Stop's snapshot inputs atomically.
+
+    #9226 (Greptile round-4): ``cancel_stream()`` reads the released reasoning
+    mirror (STREAM_REASONING_TEXT) plus the held-tail projection
+    (STREAM_REASONING_CANCEL_TAIL) under STREAMS_LOCK. The redactor advance,
+    the projection refresh and the mirror append must all happen inside that
+    SAME critical section: a Stop landing between two of them observes a pair
+    that belongs to different moments (old mirror + new tail drops the text
+    just released; new mirror + old tail duplicates it) and persists truncated
+    reasoning. Returns the redacted text safe to publish now.
+
+    The projection is only refreshed when the stream already owns a row in it
+    (registered streams initialize it), so a direct relay caller with no
+    registered stream never creates a permanent global entry.
+    """
+    lock, mirror, projection = _reasoning_snapshot_registries()
+    with lock:
+        safe = redactor.feed(delta)
+        if stream_id in projection:
+            projection[stream_id] = redactor.snapshot_tail()
+        if safe and stream_id in mirror:
+            mirror[stream_id] += safe
+        return safe
+
+
+def release_stream_reasoning_tail(stream_id: str, redactor) -> str:
+    """Release the held reasoning tail and update Stop's snapshot atomically.
+
+    #9226: ``flush()`` empties the redactor tail, so clearing the projection
+    and appending the released text to the mirror must share ONE STREAMS_LOCK
+    critical section with it — Stop's snapshot reads both under that lock. A
+    Stop in between would see the tail already cleared from the projection
+    while the released characters had not reached the mirror yet.
+
+    The returned text is already redacted and must not be fed through the
+    redactor again.
+    """
+    lock, mirror, projection = _reasoning_snapshot_registries()
+    with lock:
+        held = redactor.flush()
+        if stream_id in projection:
+            projection[stream_id] = ""
+        if held and stream_id in mirror:
+            mirror[stream_id] += held
+        return held
+
+
+def redact_stream_boundary_text(text: str, *, enabled: bool | None = None) -> str:
+    """Redact a whole segment before it is re-sent as a boundary frame.
+
+    ``interim_assistant`` carries the segment text again (the browser uses it
+    as a completed prose boundary), so it must obey the same redaction
+    contract as the token deltas that streamed that segment — including the
+    ``api_redact_enabled`` opt-out: with redaction off, the deltas and the
+    saved-session projection carry the segment verbatim, and masking the
+    boundary frame alone would make the live view diverge from both.
+    *enabled* defaults to the configured setting; the streaming bridge
+    passes the owning redactor's snapshot so the two agree even if the
+    setting changes mid-run.
+    """
+    if not text:
+        return text
+    return _redact_text(text, _enabled=enabled)
 
 
 _RASTER_IMAGE_DATA_URI_PREFIXES = (

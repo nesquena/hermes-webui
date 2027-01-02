@@ -289,6 +289,85 @@ should win over the generic fallback. For example, `cancelled`,
 flattened into a plain `error` only because the turn also failed to produce a
 final answer.
 
+### Streaming redaction and Stop projection
+
+Token and reasoning deltas are redacted before they enter live SSE or the run
+journal. Each stream owns a `StreamDeltaRedactor` for visible tokens and a
+separate instance for reasoning, so a held marker prefix from one channel
+cannot splice onto the other. Released text is already redacted and must not
+be fed through the redactor again.
+
+The redactor intentionally holds a raw tail until a later delta or a real
+boundary proves it safe. Visible-token tails flush at terminal and paragraph
+boundaries. Reasoning tails flush at real tool and terminal boundaries;
+`reasoning.available` continues the same prose and must not flush between
+consecutive reasoning frames.
+
+The tail window normally holds a suffix only when it is BOTH a proper prefix
+of a marker AND starts where a token starts — after whitespace, punctuation,
+or the stream start. Ordinary prose therefore keeps its own frame boundaries:
+a delta ending in a marker's opening letter mid-word (`"…lazy dog"`,
+`"Let me think"`) is emitted whole, because the browser appends token frames
+into one prose row and a split delta changes the observable frame sequence
+without changing the text. A marker's opening letter at a word start
+(`"key s"` before `"k-abc…"`) is still held, which is how a split secret
+arrives, so the key never reaches the browser. This matches `_CRED_RE`, whose
+credential shapes are anchored with `(?<![A-Za-z0-9_-])`.
+
+Two marker families are deliberately exempt from that boundary rule because
+their one-shot fallback patterns have no left anchor: embedded AWS access keys
+(`AKIA…`) and `Authorization: Bearer …` / `Authorization: Bot …` headers. A
+split inside either family must be held even mid-word; holding it only at a
+word boundary would release the marker head before the complete shape exists.
+
+Runtime policy patterns contribute literal prefixes too. The Agent compiler
+wraps each accepted prefix in a non-capturing group, so the stream extracts
+those leading literals and scans both complete occurrences and their proper
+prefixes. This keeps a secret pinned when a delta boundary falls anywhere
+inside its opening literal, including when `_PREFIX_SUBSTRINGS` is empty.
+Policy prefixes retain the matcher's word-boundary rule so ordinary prose is
+not split mid-word.
+
+An unterminated PEM block is also a live secret, not a false-positive marker.
+Once its `BEGIN` header arrives, its body remains pinned past the ordinary PEM
+window until `END` arrives or the stream settles; the fallback redactor's
+decision to leave a BEGIN-without-END block unchanged must not release the
+marker-free body.
+
+The env key-name hold is NOT boundary-restricted: the one-shot assignment
+pattern has no left anchor, so a name preceded by a lowercase letter
+(`myDB_PASSWORD=…`) is masked in the single pass as well, and the stream hold
+must match that contract. A boundary-only hold released the partial name, and
+whitespace before `=` could push the name out of the bounded emitted history
+before the cross-frame check saw it.
+
+The emitted tail is also remembered (bounded) so the next segment can be
+re-scanned together with it; if the joined text is a secret where the segment
+alone is not, the segment is masked rather than released. That is defence in
+depth for a marker whose head crossed a frame edge without being held.
+
+If the runtime redaction policy cannot be read or applied, the redactor holds
+text instead of assuming no plugin-registered secret can start there. A later
+healthy delta rescans the complete held buffer. If the policy is still
+unavailable at a terminal flush or Stop projection, the held text is replaced
+with `[REDACTED: policy unavailable]` rather than emitted or persisted raw.
+
+`STREAM_REASONING_CANCEL_TAIL` is the Stop snapshot's authoritative projection
+of reasoning text already received but not yet safe to publish. The streaming
+worker initializes it with the other stream-owned registries, every reasoning
+feed refreshes it, releasing a held tail clears it, and stream teardown removes
+it. `cancel_stream()` snapshots the released reasoning mirror plus this
+projection under `STREAMS_LOCK`, so Stop persists the complete redacted
+reasoning rather than only the released prefix.
+
+Every reasoning producer (Gateway workers and the local Agent callback) advances
+the redactor, refreshes the held-tail projection and appends the released text
+to the mirror inside ONE `STREAMS_LOCK` critical section, the same lock
+`cancel_stream()` snapshots under. A held-tail release (`flush()`) clears the
+projection and appends the released text to the mirror in one section too, so
+Stop can never observe a mirror/projection pair that belongs to different
+moments and persist truncated reasoning.
+
 ## Long-Running Edge Cases
 
 ### Auto Compression

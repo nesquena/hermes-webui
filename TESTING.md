@@ -171,6 +171,16 @@ npm run lint:runtime
 npx eslint --no-config-lookup -c eslint.runtime-guard.config.mjs "static/**/*.js"
 ```
 
+## Cross-delta SSE redaction and reasoning Stop projection
+
+Run `./scripts/test.sh -q tests/test_issue8901_stream_delta_redaction.py tests/test_issue9226_reasoning_tail_boundaries.py tests/test_webui_gateway_chat_backend.py`.
+The behavioral regressions drive the real local-Agent worker, Gateway relay,
+direct chat-completions worker, and `cancel_stream()` save path with synthetic
+transports. They assert that split secrets never reach live token/reasoning
+frames, real tool and terminal boundaries release held tails in order, and a
+real Stop persists complete redacted reasoning. Source-string checks are not
+a substitute for these observable outcomes.
+
 ## Assignment redaction preconditions
 
 Run `./scripts/test.sh tests/test_redaction_assignment_preconditions.py tests/test_security_redaction.py tests/test_issue5204_redactor_memoization_contract.py tests/test_redact_large_string_cache.py`.
