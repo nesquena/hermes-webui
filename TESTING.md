@@ -908,6 +908,11 @@ EXPECT:
   - If it was the only file, tray collapses
 FAIL: File not removed, error.
 
+With an image preview open in the lightbox, rebuild or clear the attachment tray.
+The open image should still load at full size. Closing the lightbox should release
+its preview URL. Repeat with a second image and check that discarded chips also
+release their URLs.
+
 ### T4.6: Inline Audio Attachment Editor with Variable Speed
 SETUP: Active session, an audio file ready locally (`.mp3`, `.wav`, `.m4a`, `.ogg`, or `.flac`).
 STEPS:

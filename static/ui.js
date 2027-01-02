@@ -2646,7 +2646,17 @@ function _openImgLightbox(imgEl) {
       }
     }
   }
-  _openImgLightboxWithNav(src, alt, allImages, startIndex);
+  // The tray can be cleared or rebuilt while this image is still open.
+  const file = imgEl.closest('.attach-chip')?._previewFile;
+  if(!file) return _openImgLightboxWithNav(src, alt, allImages, startIndex);
+  const previewUrl = URL.createObjectURL(file);
+  try{
+    const dialog = _openImgLightboxWithNav(previewUrl, alt, allImages, startIndex);
+    dialog._previewUrl = previewUrl;
+  }catch(error){
+    URL.revokeObjectURL(previewUrl);
+    throw error;
+  }
 }
 
 const _MERMAID_VIEWER_MIN_SCALE = 0.25;
@@ -3970,6 +3980,7 @@ function _openImgLightboxWithNav(src, alt, images, index) {
     }
   };
   document.addEventListener('keydown', lb._keyHandler);
+  return lb;
 }
 // Resolve an image source to the form the browser reports back in
 // `img.currentSrc`/`img.src`, so a raw string from the images array and a
@@ -4018,6 +4029,10 @@ function _navigateLightbox(lb, direction) {
 }
 function _closeImgLightbox(lb) {
   if(!lb || !lb.parentNode) return;
+  if(lb._previewUrl){
+    URL.revokeObjectURL(lb._previewUrl);
+    lb._previewUrl = null;
+  }
   document.removeEventListener('keydown', lb._keyHandler);
   // Hand focus back to whatever was focused before the dialog opened — the
   // lightbox moved focus into itself on open (see _openImgLightboxWithNav).
@@ -28018,8 +28033,13 @@ async function promptNewFolder(targetDir = S.currentDir || '.'){
   }catch(e){setStatus(t('folder_create_failed')+e.message);}
 }
 
+// renderTray() mints fresh preview URLs on every call; release the ones owned
+// by the chips it is about to discard so staged files are not pinned in memory.
+function _revokeTrayPreviewUrls(tray){
+  tray.querySelectorAll('[data-blob-url]').forEach(c=>URL.revokeObjectURL(c.dataset.blobUrl));
+}
 function renderTray(){ // non-media files use paperclip chip
-  const tray=$('attachTray');tray.innerHTML='';
+  const tray=$('attachTray');_revokeTrayPreviewUrls(tray);tray.innerHTML='';
   if(!S.pendingFiles.length){tray.classList.remove('has-files');updateSendBtn();return;}
   tray.classList.add('has-files');
   updateSendBtn();
@@ -28030,6 +28050,7 @@ function renderTray(){ // non-media files use paperclip chip
       const blobUrl=URL.createObjectURL(f);
       chip.className='attach-chip attach-chip--media attach-chip--'+mediaKind; // attach-chip--audio attach-chip--video
       chip.dataset.blobUrl=blobUrl;
+      chip._previewFile=f;
       if(mediaKind==='image'){
         chip.innerHTML=`<img class="attach-thumb" src="${esc(blobUrl)}" alt="${esc(f.name)}" title="${esc(f.name)}"><button title="${t('remove_title')}">${li('x',12)}</button>`;
       } else if(_SVG_EXTS.test(f.name)){
@@ -28043,8 +28064,6 @@ function renderTray(){ // non-media files use paperclip chip
       chip.innerHTML=`${li('paperclip',12)} ${esc(f.name)} <button title="${t('remove_title')}">${li('x',12)}</button>`;
     }
     chip.querySelector('button').onclick=()=>{
-      // Revoke blob URL to avoid memory leak before removing
-      if(chip.dataset.blobUrl) URL.revokeObjectURL(chip.dataset.blobUrl);
       S.pendingFiles.splice(i,1);renderTray();
     };
     tray.appendChild(chip);
