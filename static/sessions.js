@@ -11460,6 +11460,7 @@ function renderSessionListFromCache(){
     }
     const title=document.createElement(_sessionSelectMode?'span':'button');
     title.className=_sessionSelectMode?'session-title':'session-title session-open-control';
+    title.dir='auto';  // mixed Persian/English titles keep their reading order (#7699)
     if(!_sessionSelectMode){
       title.type='button';
       title.dataset.sid=s.session_id;
