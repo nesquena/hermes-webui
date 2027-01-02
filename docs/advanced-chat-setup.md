@@ -298,6 +298,71 @@ off by default. When it is on, the ID is the last line of the system text
 (`- Session ID: <id>`), so everything before it is still the same across
 chats.
 
+## Per-model reasoning effort overrides
+
+`agent.reasoning_effort` sets the reasoning effort for every model;
+`agent.reasoning_overrides` lets one model opt out with its own level:
+
+```yaml
+agent:
+  reasoning_effort: high      # applies to every model without an override
+  reasoning_overrides:
+    claude-opus-4-5: low      # this model only
+    "@openrouter:gpt-5.4-mini": xhigh
+```
+
+A per-model override **always wins over the global `agent.reasoning_effort`**
+for that model. The override key is matched tolerantly against the model id
+that is actually used, so these spellings work for the same model:
+
+- the bare id (`gpt-5.4-mini`) and its lowercase form (`gpt-5.4-mini` is
+  matched case-insensitively),
+- the provider-scoped form (`openrouter:gpt-5.4-mini`), matched when the
+  request names the model bare and the provider separately,
+- the WebUI route-hint form (`@openrouter:gpt-5.4-mini`), matched when the
+  request/pick itself carries that hint — a bare `gpt-5.4-mini` request does
+  **not** synthesise an `@` hint, so an `@…` key is not picked up for it even
+  when the provider is `openrouter` (use the bare or `openrouter:` key there),
+- slash-qualified ids (`openai/gpt-5.4-mini`, and the aggregator form
+  `openrouter/openai/gpt-5.4-mini` for a model reached through an
+  aggregator),
+- provider-prefixed variants of the bare id (`openai/gpt-5.4-mini` matching
+  a bare `gpt-5.4-mini`),
+- dots and dashes in version numbers are interchangeable
+  (`claude-opus-4.5` ≡ `claude-opus-4-5`).
+
+When more than one spelling matches, the most specific one wins: the exact
+form given to the request outranks a stripped bare-tail form, which outranks
+a prefixed variant. Valid levels are `none`, `minimal`, `low`, `medium`,
+`high`, `xhigh` and `max`; `none` disables reasoning for that model.
+
+A model with **no matching override falls back to the global
+`agent.reasoning_effort`** — an override for an unknown or typo'd model id is
+never an error, it is simply unused (the model keeps the global level).
+
+The composer's reasoning dropdown and `/reasoning <level>` share both this
+resolution and the same save path (`_saveReasoningEffort` → `POST
+/api/reasoning`). In an active chat both send the current model/provider
+context (plus `session_id` for a writable session), so they write the same
+keys:
+
+- **With a model context** (`model` given): WebUI writes **both** the
+  per-model override (under the lowercased model key, removing any other
+  matching spelling of that model) and the global `agent.reasoning_effort`,
+  so the selection sticks for that model and the profile global stays in
+  sync. Selecting **Default** sends an empty effort (`""`) and clears that
+  model's override (every matching spelling) **and** the global key, so the
+  provider's default level applies again. (`none` is a real level that
+  disables reasoning, not **Default**.)
+- **Without a model context** (a bare API `POST /api/reasoning` carrying
+  `effort` but no `model`): WebUI sets or clears only the global
+  `agent.reasoning_effort` and leaves `agent.reasoning_overrides` alone.
+
+When `session_id` names a writable session, `POST /api/reasoning` also
+stores the pick on that session (`reasoning_effort`, `""` for **Default**);
+an explicit session value, including `""`, takes precedence over the
+profile's per-model and global keys on that session's next turn.
+
 ## Gateway-backed browser chat
 
 By default, browser chat runs through WebUI's in-process legacy runtime. Advanced

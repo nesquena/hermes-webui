@@ -826,13 +826,17 @@ field is optional and only the supplied ones are touched:
 it (and `null` still clears it), and the dialog still renders no row for it
 (re-gate 2026-10-07) — but since the UX re-gate of 2026-10-08 nothing forwards
 it into a new session, so creating a project-bound session no longer changes
-anything effort-related. The only mechanism it could use is the **profile-wide**
-preference: `POST /api/reasoning` persists one shared `agent.reasoning_effort`
-value in the active profile's `config.yaml` — the same key the CLI `/reasoning`
-and the composer's effort chip use. The bound `model` / `model_provider` only
-*interpret* that single value (they select which ladder applies); they do not
-get separately stored effort preferences, so two projects bound to different
-models still share one effort setting. Applying a project's stored effort
+anything effort-related. The preference it used to write lives in the
+profile's `config.yaml`: `POST /api/reasoning` updates the shared
+`agent.reasoning_effort` and, when the request carries a `model` context (as
+both the composer's effort chip and `/reasoning` do in an active chat), also
+writes or clears that model's `agent.reasoning_overrides` entry — see
+`docs/advanced-chat-setup.md` ("Per-model reasoning effort overrides"). For a
+writable `session_id` it also persists that session's own `reasoning_effort`,
+which wins over the profile's per-model and global keys on that session's
+turns. Projects get no separately stored effort scope of their own: the
+dormant project field is never applied, so two projects bound to different
+models do not override each other's sessions at creation time. Applying a project's stored effort
 therefore moved the effective effort of every other session and project in that
 profile, while the dialog offered no way to see or clear the value — it read as
 a silent profile-wide change behind a chip that says *Default* — so

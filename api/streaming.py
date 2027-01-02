@@ -66,6 +66,9 @@ from api.config import (
     warm_models_catalog_provenance_if_cold,
     load_settings,
     parse_reasoning_effort,
+    # The shared resolver delegates model-specific clamping to
+    # coerce_reasoning_effort_for_model; keep that contract visible here for
+    # the WebUI wiring check and future readers.
     resolve_session_reasoning_effort,
     effective_session_reasoning_effort,
     _main_model_request_overrides,
@@ -16557,18 +16560,43 @@ def _run_agent_streaming(
             # the Gateway worker reads.
             try:
                 _session_effort = getattr(s, 'reasoning_effort', None)
+                if getattr(s, 'reasoning_effort_inherited', False):
+                    # Inherited profile default, not a saved pick: resolve it
+                    # for the model this turn actually runs (greptile P1,
+                    # 2026-12-18) so switching models picks up the new model's
+                    # override/default instead of retaining the old model's.
+                    _session_effort = None
                 try:
                     _session_effort = effective_session_reasoning_effort(
-                        _session_effort, _profile_home,
+                        _session_effort,
+                        _profile_home,
+                        model_id=resolved_model,
+                        provider_id=resolved_provider,
+                        base_url=resolved_base_url,
+                        # ``model`` is the model's ORIGINAL spelling: the
+                        # override lookup must see the route hint that
+                        # ``resolve_model_provider()`` already stripped
+                        # from ``resolved_model``, or a qualified override key
+                        # (``@openrouter:gpt-5.4-mini``) stays invisible here and
+                        # native streaming sends the global effort while the
+                        # status endpoint reports the override's value
+                        # (greptile P1, 2026-11-24).
+                        requested_model_id=model,
                     )
                 except Exception:
                     logger.warning("isolated reasoning config read failed; using session config", exc_info=True)
+                # One shared decision point (#7170): a saved session effort is
+                # coerced against the resolved model's capability ladder, and a
+                # legacy session (None) falls back inside the same helper to
+                # the per-model agent.reasoning_overrides entry (requested
+                # spelling for override selection, resolved model for checks).
                 _effort = resolve_session_reasoning_effort(
                     _cfg,
                     session_effort=_session_effort,
                     model_id=resolved_model,
                     provider_id=resolved_provider,
                     base_url=resolved_base_url,
+                    requested_model_id=model,
                 )
                 _reasoning_config = parse_reasoning_effort(_effort)
             except Exception:
