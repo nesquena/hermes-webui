@@ -305,6 +305,7 @@ eval(extractFunc('_transparentLiveRowKey'));
 eval(extractFunc('_transparentLiveRowsCompatible'));
 eval(extractFunc('_transparentLiveRowAttributePairs'));
 eval(extractFunc('_transparentLiveRowInteractiveState'));
+eval(extractFunc('_restoreTransparentLiveRowFocus'));
 eval(extractFunc('_rehydrateTransparentLiveRow'));
 eval(extractFunc('_refreshTransparentThinkingLiveRow'));
 eval(extractFunc('_bindTransparentFadeCleanup'));
@@ -668,6 +669,10 @@ class FakeElement {
     }
     return null;
   }
+  focus(){
+    this.focusCalls = (this.focusCalls || 0) + 1;
+    document.activeElement = this;
+  }
 }
 function matchesSelector(el, selector){
   if(!selector) return false;
@@ -745,6 +750,7 @@ eval(extractFunc('_setTransparentCardOpen'));
 eval(extractFunc('_wireTransparentHeaderToggle'));
 eval(extractFunc('_transparentLiveRowAttributePairs'));
 eval(extractFunc('_transparentLiveRowInteractiveState'));
+eval(extractFunc('_restoreTransparentLiveRowFocus'));
 eval(extractFunc('_rehydrateTransparentLiveRow'));
 eval(extractFunc('_refreshTransparentThinkingLiveRow'));
 eval(extractFunc('_refreshTransparentLiveRow'));
@@ -767,6 +773,8 @@ candidate.setAttribute('data-event-type', 'tool');
 candidate.innerHTML = 'tool-template-new';
 candidate._tcData = { name:'fresh_tool', args:{ cmd:'ls' }, snippet:'fresh output' };
 
+const oldCopy = existing.querySelector('.transparent-event-copy');
+oldCopy.focus();
 const refreshed = _refreshTransparentLiveRow(existing, candidate);
 const header = refreshed.querySelector('.tool-card-header');
 const copy = refreshed.querySelector('.transparent-event-copy');
@@ -813,11 +821,17 @@ process.stdout.write(JSON.stringify({
   afterClickExpanded,
   afterKeyOpen: card.classList.contains('open'),
   afterKeyExpanded: refreshed.getAttribute('data-expanded'),
+  copyNodeChanged: copy !== oldCopy,
+  copyFocusCalls: copy.focusCalls || 0,
+  activeIsCopy: document.activeElement === copy,
 }));
 """
     data = _run_node_script(script, str(ROOT / "static" / "ui.js"))
     assert data["sameNode"] is True
     assert data["copyBound"] is True
+    assert data["copyNodeChanged"] is True
+    assert data["copyFocusCalls"] == 1
+    assert data["activeIsCopy"] is True
     assert data["headerBound"] is True
     assert data["existingToolName"] == "fresh_tool"
     assert data["candidateHasToolData"] is False
@@ -983,6 +997,7 @@ eval(extractFunc('_setTransparentCardOpen'));
 eval(extractFunc('_attachCopyButton'));
 eval(extractFunc('_transparentLiveRowAttributePairs'));
 eval(extractFunc('_transparentLiveRowInteractiveState'));
+eval(extractFunc('_restoreTransparentLiveRowFocus'));
 eval(extractFunc('_rehydrateTransparentLiveRow'));
 eval(extractFunc('_refreshTransparentThinkingLiveRow'));
 eval(extractFunc('_refreshTransparentLiveRow'));
@@ -1274,6 +1289,7 @@ eval(extractFunc('_transparentLiveRowKey'));
 eval(extractFunc('_transparentLiveRowsCompatible'));
 eval(extractFunc('_transparentLiveRowAttributePairs'));
 eval(extractFunc('_transparentLiveRowInteractiveState'));
+eval(extractFunc('_restoreTransparentLiveRowFocus'));
 eval(extractFunc('_rehydrateTransparentLiveRow'));
 eval(extractFunc('_refreshTransparentThinkingLiveRow'));
 eval(extractFunc('_refreshTransparentLiveRow'));
@@ -1283,8 +1299,8 @@ eval(extractFunc('_anchorSceneToolRenderSignature'));
 eval(extractFunc('_anchorSceneDataRowKey'));
 eval(extractFunc('_renderLiveAnchorActivitySceneTransparent'));
 
-const firstScene = { version:'activity_scene_v1', activity_rows:[{ row_id:'row-tool', role:'tool', source_event_type:'tool_delta', toolName:'old_tool' }] };
-const secondScene = { version:'activity_scene_v1', activity_rows:[{ row_id:'row-tool', role:'tool', source_event_type:'tool_delta', toolName:'fresh_tool' }] };
+const firstScene = { version:'activity_scene_v1', activity_rows:[{ row_id:'row-tool', role:'tool', source_event_type:'tool', toolName:'old_tool' }] };
+const secondScene = { version:'activity_scene_v1', activity_rows:[{ row_id:'row-tool', role:'tool', source_event_type:'tool_complete', toolName:'fresh_tool' }] };
 _renderLiveAnchorActivitySceneTransparent('stream-1', firstScene, { sessionId:'session-1' });
 const row = turn.querySelector('.transparent-event-row[data-anchor-row-id="row-tool"]');
 row.innerHTMLSetCount = 0;
@@ -1300,6 +1316,8 @@ _renderLiveAnchorActivitySceneTransparent('stream-1', secondScene, { sessionId:'
 
 process.stdout.write(JSON.stringify({
   innerHTMLSetCount: row.innerHTMLSetCount,
+  sameRow: row === turn.querySelector('.transparent-event-row[data-anchor-row-id="row-tool"]'),
+  completedSource: row.getAttribute('data-anchor-source-event-type'),
   ownToolName: row._tcData && row._tcData.name,
   headerClickSurvived: header.onclick === headerClick,
   copyClickSurvived: copy.onclick === copyClick,
@@ -1310,6 +1328,8 @@ process.stdout.write(JSON.stringify({
 """
     data = _run_node_script(script, str(ROOT / "static" / "ui.js"))
     assert data["innerHTMLSetCount"] == 0
+    assert data["sameRow"] is True
+    assert data["completedSource"] == "tool_complete"
     assert data["ownToolName"] == "fresh_tool"
     assert data["headerClickSurvived"] is True
     assert data["copyClickSurvived"] is True
@@ -1615,6 +1635,7 @@ eval(extractFunc('_transparentLiveRowKey'));
 eval(extractFunc('_transparentLiveRowsCompatible'));
 eval(extractFunc('_transparentLiveRowAttributePairs'));
 eval(extractFunc('_transparentLiveRowInteractiveState'));
+eval(extractFunc('_restoreTransparentLiveRowFocus'));
 eval(extractFunc('_rehydrateTransparentLiveRow'));
 eval(extractFunc('_refreshTransparentThinkingLiveRow'));
 eval(extractFunc('_refreshTransparentLiveRow'));
@@ -1810,6 +1831,7 @@ global._decorateTransparentEventRow = (row, opts)=>{
 };
 eval(extractFunc('_transparentLiveRowAttributePairs'));
 eval(extractFunc('_transparentLiveRowInteractiveState'));
+eval(extractFunc('_restoreTransparentLiveRowFocus'));
 eval(extractFunc('_rehydrateTransparentLiveRow'));
 eval(extractFunc('_refreshTransparentThinkingLiveRow'));
 eval(extractFunc('_refreshTransparentLiveRow'));
@@ -2194,6 +2216,7 @@ eval(extractFunc('_copyEventToClipboard'));
 eval(extractFunc('_attachCopyButton'));
 eval(extractFunc('_transparentLiveRowAttributePairs'));
 eval(extractFunc('_transparentLiveRowInteractiveState'));
+eval(extractFunc('_restoreTransparentLiveRowFocus'));
 eval(extractFunc('_rehydrateTransparentLiveRow'));
 eval(extractFunc('_refreshTransparentThinkingLiveRow'));
 eval(extractFunc('_refreshTransparentLiveRow'));
