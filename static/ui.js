@@ -14510,7 +14510,14 @@ if(typeof window!=='undefined'&&typeof window.addEventListener==='function'){
 const SYSTEM_HEALTH_INTERVAL_MS=5000;
 let _systemHealthTimer=null;
 function _systemHealthPercent(metric){
-  const percent=Number(metric&&metric.percent);
+  // A missing metric — or one whose percent is null/undefined/blank — is
+  // unmeasurable, not a zero reading. `Number(null)` is 0, so the value has
+  // to be rejected *before* the numeric coercion (#9413).
+  if(!metric||typeof metric!=='object') return null;
+  const raw=metric.percent;
+  if(raw==null) return null;
+  if(typeof raw==='string'&&raw.trim()==='') return null;
+  const percent=Number(raw);
   if(!Number.isFinite(percent)) return null;
   return Math.max(0,Math.min(100,Math.round(percent*10)/10));
 }
@@ -14532,18 +14539,37 @@ function _updateSystemHealthMetric(name,metric){
   const row=document.querySelector(`[data-system-health-metric="${name}"]`);
   if(!row) return;
   const rawPercent=_systemHealthPercent(metric);
-  const percent=rawPercent == null ? 0 : rawPercent;
+  const unavailable=rawPercent == null;
+  const percent=unavailable ? 0 : rawPercent;
   const label=row.querySelector('[data-system-health-value]');
   const bar=row.querySelector('.system-health-bar');
   const fill=row.querySelector('.system-health-bar-fill');
   const text=_formatSystemHealthPercent(rawPercent);
   if(label){
     label.textContent=text;
-    const bytes=(name==='memory'||name==='disk')?_formatSystemHealthBytes(metric):'';
-    label.title=bytes||text;
+    if(unavailable){
+      // The visible placeholder is just an em dash, so hover must explain why.
+      label.title='Not measured';
+    }else{
+      const bytes=(name==='memory'||name==='disk')?_formatSystemHealthBytes(metric):'';
+      label.title=bytes||text;
+    }
   }
-  if(bar) bar.setAttribute('aria-valuenow',String(percent));
-  if(fill) fill.style.width=`${percent}%`;
+  if(row.classList) row.classList.toggle('is-unavailable',unavailable);
+  if(bar){
+    if(unavailable){
+      // Never announce a numeric reading for a metric that could not be measured.
+      if(bar.removeAttribute) bar.removeAttribute('aria-valuenow');
+      bar.setAttribute('aria-valuetext','Unavailable');
+    }else{
+      bar.setAttribute('aria-valuenow',String(percent));
+      if(bar.removeAttribute) bar.removeAttribute('aria-valuetext');
+    }
+  }
+  if(fill){
+    if(unavailable) fill.style.width='';
+    else fill.style.width=`${percent}%`;
+  }
 }
 function setSystemHealthUnavailable(message){
   const panel=$('systemHealthPanel');
