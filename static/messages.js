@@ -6949,13 +6949,17 @@ function _snapToTailIfPinned(snapshot){
   }catch(_){}
 }
 
-  function _removeSteerInlineBoxesForStream(streamId){
-    if(!streamId||typeof document==='undefined') return;
+  function _removeSteerInlineBoxesForStream(streamId,sessionId){
+    if(!streamId||!sessionId||typeof document==='undefined') return;
     document.querySelectorAll('.steer-inline-box').forEach(e=>{
       const key=e.getAttribute('data-steer-inline')||'';
-      // Inline keys are streamId|normalized-text. Never remove another
-      // chat's boxes when a delayed done callback runs after a chat switch.
-      if(key.startsWith(streamId+'|')) e.remove();
+      const ownerStream=e.getAttribute('data-steer-stream-id')||'';
+      const steerId=e.getAttribute('data-steer-id')||'';
+      const composite=typeof _steerCompositeKey==='function'
+        ? _steerCompositeKey(sessionId,steerId) : null;
+      // The rendering key is sessionId:steerId. Stream ID is only an
+      // additional ownership guard; missing or ambiguous identity stays visible.
+      if(ownerStream===String(streamId)&&composite&&key===composite) e.remove();
     });
   }
 
@@ -7187,6 +7191,7 @@ function _wireSSE(source){
           _box.className='msg-row steer-inline-box';
           _box.dataset.role='user';
           _box.dataset.steerInline=k;
+          if(boxes[k].streamId)_box.dataset.steerStreamId=boxes[k].streamId;
           if(boxes[k].steerId)_box.dataset.steerId=boxes[k].steerId;
           if(boxes[k].orderIndex!==null&&boxes[k].orderIndex!==undefined&&Number.isFinite(Number(boxes[k].orderIndex))) _box.setAttribute('data-steer-order-index',String(boxes[k].orderIndex));
           const _badge=document.createElement('span');
@@ -7737,7 +7742,7 @@ function _wireSSE(source){
         // settled transcript rebuilds — the persisted steer rows take over at
         // their server-side positions. In-place settlement (no full rebuild)
         // would otherwise orphan the boxes inside the finalized turn.
-        try{ _removeSteerInlineBoxesForStream(_doneStreamId); }catch(_){}
+        try{ _removeSteerInlineBoxesForStream(_doneStreamId,activeSid); }catch(_){}
         const isActiveSession=_isSessionCurrentPane(activeSid);
         const isSessionViewed=_isSessionActivelyViewed(activeSid);
         const completedSession=d.session||{session_id:activeSid};
@@ -8271,6 +8276,7 @@ function _wireSSE(source){
               _box.className='msg-row steer-inline-box';
               _box.dataset.role='user';
               _box.dataset.steerInline=_key;
+              _box.dataset.steerStreamId=streamId;
               if(_steerId)_box.dataset.steerId=_steerId;
               if(_steerOrderIndex!==null) _box.setAttribute('data-steer-order-index',String(_steerOrderIndex));
               const _badge=document.createElement('span');

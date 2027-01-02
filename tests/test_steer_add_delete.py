@@ -418,7 +418,7 @@ def test_done_snapshot_captured_before_inline_box_removal():
     src = (pathlib.Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
     done = src[src.index("source.addEventListener('done'"):src.index("source.addEventListener('done'")+12000]
     cap_idx = done.index("const _doneLiveScrollSnapshot")
-    rm_idx = done.index("_removeSteerInlineBoxesForStream(_doneStreamId)")
+    rm_idx = done.index("_removeSteerInlineBoxesForStream(")
     assert cap_idx < rm_idx, "snapshot must be captured before inline-box removal"
     assert done.count("const _doneLiveScrollSnapshot") == 1, "single capture, retained through the settled render"
 

@@ -95,7 +95,7 @@ Scroll management (pinned/follow/chase)
 
 #### Steer inline-row ownership
 
-While a matching `[data-steer-inline]` box exists in either the current or preserved live turn, the persisted `S.messages` copy must remain hidden regardless of `S.busy`. A render can observe `busy=false` during a live-turn handoff; showing both copies then paints the saved row before the live turn for one frame and the inline box is restored afterward. Terminal settlement removes the inline boxes before rebuilding, so the persisted row takes over there. Regression: `tests/test_steer_transient_order.py`.
+While a matching `[data-steer-inline]` box exists in either the current or preserved live turn, the persisted `S.messages` copy must remain hidden regardless of `S.busy`. A render can observe `busy=false` during a live-turn handoff; showing both copies then paints the saved row before the live turn for one frame and the inline box is restored afterward. Terminal settlement removes the inline boxes before rebuilding, so the persisted row takes over there. Cleanup requires the exact `sessionId:steerId` key and a matching `data-steer-stream-id` ownership guard; stream IDs are never substitutes for the composite key, and missing or ambiguous identity is preserved. Both inline-box creation paths tag that guard. Regression: `tests/test_steer_transient_order.py` and `tests/test_steer_cross_chat_cleanup.py`.
 
 ### Steer pending and permanent states
 
