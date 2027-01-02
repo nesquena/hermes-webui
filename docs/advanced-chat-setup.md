@@ -524,6 +524,18 @@ Idempotency-Key: 5f0c2a8e-4b1d-4c3e-9a77-1d2e3f405162
   after a WebUI restart, the key is forgotten and a retry with it runs as a new
   request. Durable replay across restarts is a planned follow-up (#7782).
 
+Browser recovery note: an ordinary browser Send sends this key but disables the
+generic network retry for `chat/start` (`retries: 0`). If that response is
+lost, the browser reads the session by id before settling the composer: fresh
+evidence of the Send attaches or reloads the accepted turn and keeps the
+composer empty, while a successful read without that evidence shows the send
+error and restores the draft. If the bounded state read also fails, the browser
+does not resend the uncertain POST. It clears the local busy state, preserves
+the submitted text, files, and continuation as the issuing session's draft, and
+warns the user to check the session before sending that text again. Switching
+away with the still-empty composer does not erase that recovered draft, while
+newer draft edits remain newer intent and are not overwritten by late recovery.
+
 The check runs before any session work and before a Gateway-backed turn is
 forwarded, so a duplicate never reaches the Gateway. The key is not forwarded to
 the Gateway; WebUI already sends its own per-stream `Idempotency-Key` on the

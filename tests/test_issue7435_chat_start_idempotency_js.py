@@ -1,14 +1,11 @@
-"""#7435 / #9501: the browser sends one Idempotency-Key per Send and reuses it on retries.
+"""#7435 / #9501: the browser sends one Idempotency-Key per Send.
 
-``api()`` (static/workspace.js) retries a POST after a network ``TypeError``. The
-server can only recognise that retry as the same Send when every attempt carries
-the same ``Idempotency-Key``. These tests run the real browser code in Node:
-
-* the exact ``api('/api/chat/start', …)`` call expression from ``send()``,
-* the real ``startRegeneration()`` function,
-
-against a fake ``fetch`` that loses the first response, and check that both
-attempts carry one identical key and keep ``Content-Type: application/json``.
+Ordinary ``send()`` keeps ``retries: 0`` as defense in depth after a lost
+response, while regeneration retains ``api()``'s keyed network retry. Both use
+the keyed in-flight wait when the server reports that admission is undecided.
+These tests run the real browser code in Node against controlled fake ``fetch``
+transports and check key shape, retry scope, and header reuse where a retry is
+intentionally allowed.
 """
 
 from __future__ import annotations
@@ -152,18 +149,20 @@ def test_both_chat_start_call_sites_send_a_key_minted_once_per_invocation():
         mints = [x.group(0) for x in re.finditer(_GUARDED_MINT.replace("{var}", var), fn)]
         assert len(mints) == 1, f"{header} must mint exactly one key per invocation"
         assert fn.index(mints[0]) < fn.index(call), "the key is minted before the request"
-        assert "retries:" not in call, "api()'s default retries are what this key makes safe"
+        if header == "async function send(":
+            assert "retries:0" in call, "ordinary send keeps the #9501 no-network-retry mitigation"
+        else:
+            assert "retries:" not in call, "regeneration uses api()'s keyed default retry"
 
 
-def test_send_chat_start_call_reuses_one_key_across_api_retries():
+def test_send_chat_start_lost_response_is_not_retried_but_carries_key():
     src = _src(MESSAGES_JS)
     send_fn = _function(src, "async function send(")
     call = [c for _pos, c in _chat_start_calls(send_fn)][0]
     m = re.search(_HEADERS_SPREAD, call)
     assert m, "send() must pass the Idempotency-Key header to api()"
+    assert "retries:0" in call
     var = m.group(1)
-    # Evaluate the real call expression with send()'s locals supplied by a
-    # permissive scope, so the test follows the call as it evolves.
     run_body = json.dumps(
         f"with(scope){{ const {var}=_chatStartRequestHeaders(_newChatStartIdempotencyKey()); return {call}; }}"
     )
@@ -183,21 +182,21 @@ def test_send_chat_start_call_reuses_one_key_across_api_retries():
             }};
             const scope=new Proxy(locals,{{has:()=>true,get:(t,k)=>k===Symbol.unscopables?undefined:(k in t?t[k]:globalThis[k])}});
             const run=new Function('scope',{run_body});
-            run(scope).then(data=>{{
-              console.log(JSON.stringify({{data,calls}}));
-            }}).catch(err=>{{console.error(String(err&&err.stack||err));process.exit(2);}});
+            run(scope).then(()=>{{
+              console.log(JSON.stringify({{errorName:null,calls}}));
+            }}).catch(err=>{{
+              console.log(JSON.stringify({{errorName:(err&&err.name)||'Error',calls}}));
+            }});
             """
         )
     )
     out = _node(script)
-    assert out["data"]["stream_id"] == "stream-1"
-    assert len(out["calls"]) == 2, "the lost first response must be retried by api()"
-    keys = [c["headers"].get("Idempotency-Key") for c in out["calls"]]
-    assert keys[0] and keys[0] == keys[1], keys
-    assert KEY_RE.match(keys[0]), keys[0]
-    for c in out["calls"]:
-        assert c["headers"].get("Content-Type") == "application/json"
-        assert json.loads(c["body"])["message"] == "hello"
+    assert out["errorName"] == "TypeError"
+    assert len(out["calls"]) == 1, "ordinary send must not blindly retry a lost response"
+    key = out["calls"][0]["headers"].get("Idempotency-Key")
+    assert key and KEY_RE.match(key), key
+    assert out["calls"][0]["headers"].get("Content-Type") == "application/json"
+    assert json.loads(out["calls"][0]["body"])["message"] == "hello"
 
 
 def test_regeneration_start_reuses_one_key_across_api_retries():
@@ -479,7 +478,7 @@ def test_send_chat_start_waits_out_an_undecided_admission_with_one_key():
         f"with(scope){{ const {var}=_chatStartRequestHeaders(_newChatStartIdempotencyKey()); return {call}; }}"
     )
     script = (
-        _scripted_prelude(["neterr", {"status": 409, "body": _IN_FLIGHT}, {"status": 200, "body": _REPLAY}])
+        _scripted_prelude([{"status": 409, "body": _IN_FLIGHT}, {"status": 200, "body": _REPLAY}])
         + _api()
         + "\n"
         + _helpers()
@@ -501,7 +500,7 @@ def test_send_chat_start_waits_out_an_undecided_admission_with_one_key():
     )
     out = _node(script, timeout=15.0)
     assert out["data"]["stream_id"] == "stream-1"
-    assert len(out["calls"]) == 3
+    assert len(out["calls"]) == 2
     keys = [c["headers"].get("Idempotency-Key") for c in out["calls"]]
     assert keys[0] and len(set(keys)) == 1, keys
     assert len({c["body"] for c in out["calls"]}) == 1
