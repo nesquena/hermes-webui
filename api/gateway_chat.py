@@ -2414,6 +2414,54 @@ def _gateway_config_for_profile(profile_name) -> dict | None:
     return get_config_for_profile_home(_profiles.get_hermes_home_for_profile(name))
 
 
+def _gateway_personality_config_for_session(session) -> dict:
+    """Config that owns a session's ``agent.personalities``: its own profile home.
+
+    ``_gateway_config_for_profile()`` answers the ENDPOINT question and
+    deliberately falls back to the process-active config: it returns ``None``
+    for root/default profiles and ``{}`` for a home it cannot read, and the
+    caller's ``or get_config()`` then selects whichever profile the WebUI
+    process happens to have loaded. Personality definitions must NOT borrow
+    that ambient config (#8641 review): a session owned by ``default`` -- or by
+    a named home that no longer exists -- owns no personalities, and answering
+    from the process-active profile would inject another profile's definition
+    under the very same name. An owned-but-empty config therefore stays empty.
+
+    The session's own profile home is the same ownership input the embedded
+    worker uses (``api/streaming.py``), and it reads through the same owner
+    config reader: ``get_config_for_profile_home(..., isolate_config_override=
+    True, allow_root_config_override=False, bind_profile_env=True)``. That
+    keeps the supported configuration channels (an ambient/in-memory config
+    and an override that lives inside the owning home) while dropping every
+    fast path that belongs to another profile and the root profile's external
+    ``HERMES_CONFIG_PATH`` authority; a home that cannot be read owns an empty
+    config rather than the ambient one, so an unusable owner degrades to "no
+    personality" instead of "someone else's personality". ``bind_profile_env``
+    expands ``${VAR}`` under the owning profile's ``profile_env_binding`` with
+    process-environment fallback blocked, so personality definitions always
+    come from the owner home's own file and environment.
+    """
+    from api import profiles as _profiles
+    from api.config import get_config_for_profile_home
+
+    try:
+        home = _profiles.get_hermes_home_for_profile(str(getattr(session, "profile", None) or ""))
+        cfg = get_config_for_profile_home(
+            home, isolate_config_override=True,
+            allow_root_config_override=False, bind_profile_env=True,
+        )
+        if not isinstance(cfg, dict):
+            return {}
+    except Exception:
+        logger.debug(
+            "gateway personality: could not read the config owned by session profile %r; "
+            "treating that owner as defining no personalities",
+            getattr(session, "profile", None), exc_info=True,
+        )
+        return {}
+    return cfg
+
+
 def _settle_delegation_reservation(session_id, stream_id, accepted: bool) -> None:
     from api.gateway_delegation_wakeup import settle_reservation
 
@@ -3336,6 +3384,7 @@ def _run_gateway_chat_streaming(
                 _normalize_prefill_messages_before_user_turn,
                 _public_prefill_context_status,
                 _webui_ephemeral_system_prompt,
+                _webui_session_personality_prompt,
             )
 
             prefill_context = _load_webui_prefill_context(cfg)
@@ -3344,8 +3393,19 @@ def _run_gateway_chat_streaming(
             # the ephemeral system prompt rather than a prefill `user` message.
             # The gateway-backed path must build the SAME system prompt so that
             # context is not silently dropped on Gateway-routed WebUI chats.
+            # #8641: that includes the session's explicitly selected personality
+            # (same resolver the embedded worker uses) -- it used to be hard-coded
+            # to None here, so a personality picked in the browser never reached
+            # a Gateway-routed turn.
+            # #8641 review: the personality definitions are resolved from the
+            # session's OWN profile home, not from `cfg`. `cfg` answers the
+            # endpoint question and falls back to the process-active config for
+            # root/default owners and unreadable homes, which would answer a
+            # same-named personality from another profile's definitions; an
+            # owned-but-empty config must stay empty instead of borrowing them.
+            _personality_cfg = _gateway_personality_config_for_session(s)
             _gateway_system_prompt = _webui_ephemeral_system_prompt(
-                None,
+                _webui_session_personality_prompt(s, config_data=_personality_cfg),
                 surface_context={
                     "source": "webui",
                     "session_id": session_id,

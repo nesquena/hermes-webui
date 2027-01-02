@@ -903,12 +903,16 @@ _AMBIENT_CONFIG = object()
 
 def _profile_home_config_source(
     profile_home: "Path | str | None", *, isolate_config_override: bool = False,
+    allow_root_config_override: bool = True,
 ):
     """Pick the config file :func:`get_config_for_profile_home` reads.
 
     Returns ``_AMBIENT_CONFIG`` for the ambient ``get_config()`` (whose file is
     ``_get_config_path()``), ``None`` for a missing profile home, or the
-    profile's own ``config.yaml``.
+    profile's own ``config.yaml``. ``allow_root_config_override=False`` is for
+    owner-scoped instruction reads that must ignore an external
+    ``HERMES_CONFIG_PATH`` even for the root profile; endpoint/settings readers
+    keep the default root-override authority.
     """
     if not profile_home:
         return _AMBIENT_CONFIG
@@ -938,7 +942,8 @@ def _profile_home_config_source(
         # An external override is the root profile's config whichever named
         # profile is process-active, unless it lives under a named profile home.
         if (
-            isolate_config_override and override_path is not None
+            isolate_config_override and allow_root_config_override
+            and override_path is not None
             and target == root_home
             and not override_path.is_relative_to(_cfg_safe_resolve(root_home / "profiles"))
         ):
@@ -978,6 +983,8 @@ def _profile_home_config_source(
 
 def get_config_for_profile_home(
     profile_home: "Path | str | None", *, isolate_config_override: bool = False,
+    allow_root_config_override: bool = True,
+    bind_profile_env: bool = False,
 ) -> dict:
     """Return the config dict for an explicit profile home directory.
 
@@ -1008,18 +1015,63 @@ def get_config_for_profile_home(
     isolated: a nonexistent home returns ``{}`` and an existing home without a
     ``config.yaml`` yields defaults — neither ever falls back to the ambient
     config (profiles-are-islands).
+
+    ``bind_profile_env=True`` is for owner-scoped instruction reads
+    (``agent.personalities``): every path — including the ambient one, whose
+    cached dict is pinned to the process environment — expands ``${VAR}``
+    under that profile's own env binding instead of the live process
+    environment (#3961); paired with ``allow_root_config_override=False``, it
+    also denies the root profile's external ``HERMES_CONFIG_PATH`` authority.
+    An in-memory/rebound config override is returned as-is for every caller.
     """
     source = _profile_home_config_source(
-        profile_home, isolate_config_override=isolate_config_override
+        profile_home, isolate_config_override=isolate_config_override,
+        allow_root_config_override=allow_root_config_override,
     )
     if source is _AMBIENT_CONFIG:
-        return get_config()
+        if not bind_profile_env or not profile_home:
+            return get_config()
+        # The ambient cache pins ${VAR} expansion to the unscoped process
+        # environment (see _refresh_config_cache), so it cannot answer an
+        # owner-scoped read: an owner whose home IS the ambient one would
+        # still expand its personality references from the server env
+        # (#8641). Keep an in-memory/rebound override as-is; otherwise expand
+        # the raw file under this owner's own env binding.
+        ambient = get_config()
+        if ambient is not _cfg_cache or _cfg_has_in_memory_overrides():
+            return ambient
+        from api.profiles import expand_profile_config
+
+        # Re-expand the SELECTED config file (an owning-home override or the
+        # ambient one) under the owner's binding: load_profile_config(home)
+        # always opens home/config.yaml and would ignore an override file
+        # elsewhere in the owner home (e.g. home/custom.yaml).
+        raw = _load_yaml_config_file_raw(_get_config_path())
+        if not isinstance(raw, dict):
+            raw = {}
+        profile_cfg = expand_profile_config(Path(profile_home).expanduser(), raw)
+        if not isinstance(profile_cfg, dict):
+            profile_cfg = {}
+        _apply_config_defaults(profile_cfg)
+        return profile_cfg
     if source is None:
         return {}
     # Read the profile file directly and apply documented defaults locally so the
     # returned dict matches ambient get_config() shape (including built-in
     # personalities) without mutating any global cache state.
-    profile_cfg = _load_yaml_config_file(source)
+    if bind_profile_env:
+        # Owner-scoped instruction reads expand ``${VAR}`` under the profile's
+        # own env binding (fail-closed, #3961) instead of the live process
+        # environment: the worker thread carries no profile binding, so the
+        # plain reader's ``os.getenv`` fallback would inject a server or another
+        # profile's value into the personality text (#8641).
+        from api.profiles import load_profile_config
+
+        profile_cfg = load_profile_config(source.parent)
+        if not isinstance(profile_cfg, dict):
+            profile_cfg = {}
+    else:
+        profile_cfg = _load_yaml_config_file(source)
     _apply_config_defaults(profile_cfg)
     return profile_cfg
 

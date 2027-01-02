@@ -410,6 +410,10 @@ _ALLOWED = {
     ("routes.py", "_handle_mcp_server_update"): _WRITER,
     ("config.py", "_load_yaml_config_file_raw"): _LOADER,
     ("config.py", "_load_yaml_config_file"): _LOADER + " (expands under the caller's scope)",
+    # #8641: owner-scoped read re-expands the SELECTED config file (an owning-home
+    # override or the ambient one) under the owner's profile env binding — a fixed
+    # home/config.yaml read would drop a custom HERMES_CONFIG_PATH file.
+    ("config.py", "get_config_for_profile_home"): "owner-scoped reader: raw read of the selected config file expanded via expand_profile_config",
     ("config.py", "_refresh_config_cache"): _LOADER + " (expands under the pinned process env)",
     ("routes.py", "_read_profile_config_cached"): _LOADER + " (raw parse cache)",
     ("yaml_compat.py", "safe_load"): _LOADER,
