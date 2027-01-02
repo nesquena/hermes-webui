@@ -281,6 +281,12 @@ def test_budget_exceeded_uses_shape_only_stale_cache_before_static_fallback(
     expected_fallback.pop("_schema_version")
     expected_fallback.pop("_webui_version")
     expected_fallback.pop("_source_fingerprint")
+    expected_fallback["configured_default_ownership"] = {
+        "model": "ollama-cloud/chat-1",
+        "provider": "ollama-cloud",
+        "resolved_provider": "ollama-cloud",
+        "state": "unknown",
+    }
     result = cfg.get_available_models()
 
     assert any(

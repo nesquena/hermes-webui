@@ -11542,6 +11542,8 @@ def _session_model_state_from_request(
     model: str | None,
     requested_provider: str | None,
     current_provider: str | None = None,
+    *,
+    prefer_cached_catalog: bool = False,
 ) -> tuple[str | None, str | None]:
     model_value = str(model).strip() if model is not None else None
     provider = (
@@ -11558,8 +11560,44 @@ def _session_model_state_from_request(
         model_value, provider, _changed = _resolve_compatible_session_model_state(
             model_value,
             provider,
+            prefer_cached_catalog=prefer_cached_catalog,
         )
     return model_value, provider
+
+
+def _session_create_model_state(data: dict) -> tuple[str | None, str | None]:
+    """Fence the configured-default pin, then resolve the new-session pair.
+
+    The ownership signal is consulted only at this session-create boundary,
+    BEFORE ``_session_model_state_from_request()`` runs: that function's fast
+    path would otherwise return an unearned provider pin verbatim. ``owned``
+    keeps the requested provider and runs the ordinary resolver path.
+    ``known-mismatch`` and ``unknown`` drop only the pin and let the resolver
+    run on the bare model with ``prefer_cached_catalog=True``, so session
+    create never waits on live provider probes or a rebuild. The shared
+    resolver and every other caller keep their existing behaviour.
+    """
+    model = data.get("model")
+    provider = data.get("model_provider")
+    profile = data.get("profile") or get_active_profile_name()
+    try:
+        from api.models import _configured_default_ownership_for_profile
+
+        ownership = _configured_default_ownership_for_profile(profile, model, provider)
+    except Exception:
+        ownership = "unknown"
+    if ownership in {"known-mismatch", "unknown"}:
+        resolved_model, resolved_provider = _session_model_state_from_request(
+            model, None, prefer_cached_catalog=True
+        )
+        if resolved_provider is None:
+            # Non-owned resolution lost the route (for example a cache-only
+            # minimal catalog lacking the model's `@provider:` group). Keep the
+            # model id verbatim — its `@provider:` qualifier is user-configured,
+            # not the unverified pin — with the pin still dropped.
+            return (str(model).strip() if model is not None else model), None
+        return resolved_model, resolved_provider
+    return _session_model_state_from_request(model, provider)
 
 
 def _invalidate_session_route_state_if_changed(
@@ -20747,10 +20785,7 @@ def handle_post(handler, parsed) -> bool:
                 logger.exception("failed to create worktree-backed session")
                 return bad(handler, f"Failed to create worktree: {e}", status=500)
         _sn_t3 = time.monotonic()
-        model, model_provider = _session_model_state_from_request(
-            body.get("model"),
-            body.get("model_provider"),
-        )
+        model, model_provider = _session_create_model_state(body)
         try:
             enabled_toolsets = _validate_session_toolsets_shape(body.get("enabled_toolsets"))
         except ValueError as e:

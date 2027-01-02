@@ -69,7 +69,13 @@ The marker closes that gap. It is:
 - **Cleared** on every session transition: `loadSession()` clears it for the
   session being left and for same-session force-reloads (a reload is a load —
   the reloaded session's own provider stays authoritative), and `newSession()`
-  clears it for the replaced session.
+  clears it for the replaced session. One re-mint exception (#8527): when the
+  new chat request carried a marker-authorized pick (`markerAuthorizedPick`
+  non-empty), `newSession()` writes a fresh marker for the **adopted** session
+  id (`static/sessions.js`, after the create succeeds). The re-minted marker
+  still names only this tab's own session-scoped evidence and still requires
+  model + session id match on read; without it, a choice admitted during a
+  profile-switch reset would be lost on the next New Chat.
 - **Not consumed by send().** Unlike the `_pendingSessionModel` family (the
   one-shot explicit-pick signal that `send()` reads and then clears, #3739),
   this marker survives for the whole session: the evidence "the user picked in
@@ -77,6 +83,37 @@ The marker closes that gap. It is:
 
 Storage is `sessionStorage` under `hermes-webui-explicit-picker-pick:<sid>`,
 so it is scoped to the browser tab and to one session id.
+
+## Configured-default provider pin on New Chat (#8527)
+
+`POST /api/session/new` resolves its initial pair through
+`_session_create_model_state()` (`api/routes.py`). When the requested pair is
+the target profile's configured default (compared by resolved provider id, so
+`team_a` and `team-a` stay distinct), the backend consults the cached
+`configured_default_ownership` signal **before** running
+`_session_model_state_from_request()`:
+
+- `owned` — independent model membership (curated allowlist or complete live
+  catalog) supports the pair: the requested provider pin is kept and goes
+  through the normal resolver path (fast path, no catalog build).
+- `known-mismatch` or `unknown` — the pin is dropped *before* the resolver
+  sees the pair, and the bare model is resolved with
+  `prefer_cached_catalog=True` (`get_available_models(prefer_cache=True)`:
+  warm memory, then disk cache, then a network-free minimal catalog). Session
+  create therefore never triggers a live provider probe or joins a rebuild,
+  and an unearned pin is never returned by the resolver's fast path. When
+  cache-only resolution keeps a provider route (including routes derived from
+  the model's own qualifier such as `@moa:`), its result stands; only when the
+  result has no provider at all — for example a cache-only minimal catalog
+  lacking the model's `@provider:` group — is the requested model string kept
+  verbatim (pin still dropped).
+- Not the configured default (an explicit picker choice, another model, or a
+  different provider): the fence does not apply; the pair goes through the
+  unchanged resolver path. `_resolve_compatible_session_model_state()` and
+  all of its other callers are unchanged. Reading the signal uses only
+  already-built or cached catalog data (`get_cached_configured_default_ownership`)
+  for the session's own profile — a cache miss or profile mismatch reads as
+  `unknown`.
 
 ## States that must hold
 
