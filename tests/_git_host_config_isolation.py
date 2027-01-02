@@ -29,6 +29,11 @@ POSIX host, without touching /etc or /opt: a host ``git`` whose built-in system
 config and whose user's global config both name a sentinel credential helper.
 The guard tests run real production flows on top of it and require the sentinel
 never to run.
+
+Apple's Xcode git also reads a built-in config,
+``$(xcode-select -p)/usr/share/git-core/gitconfig`` (``credential.helper=osxkeychain``),
+reported with scope ``unknown``. Only ``GIT_CONFIG_NOSYSTEM`` hides it, which the
+shim sets; ``GIT_CONFIG_SYSTEM`` does not, so the emulated host still shows it.
 """
 
 from __future__ import annotations
@@ -186,6 +191,11 @@ def isolate_git_from_host_config(monkeypatch, root: Path, host_git: HostGit) -> 
     )
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
     return shim
+
+
+def without_builtin_scope(lines: list[str]) -> list[str]:
+    """Drop ``unknown``-scope entries: a git build's own config, such as Apple Git's."""
+    return [line for line in lines if not line.startswith("unknown\t")]
 
 
 def credential_helpers_seen(executable: str, cwd: Path, env: dict[str, str]) -> list[str]:
