@@ -311,6 +311,7 @@ global.window = {{ _showCliSessions: true }};
 global._activeProject = null;
 global._sessionSourceFilter = 'cli';
 global._showAllProfiles = true;
+global._sessionProfileFilter = "";
 global._showArchived = false;
 global.SESSION_ARCHIVED_PAGE_SIZE = 100;
 global.SESSION_ARCHIVED_MAX_LOADED_LIMIT = 2000;
@@ -336,6 +337,7 @@ global._archivedRowsLoadedLimit = 2500;
 const capped = _sessionListQueryString();
 global._activeProject = '__none__';
 global._showAllProfiles = false;
+global._sessionProfileFilter = "";
 global._showArchived = false;
 const third = _sessionListQueryString();
 console.log(JSON.stringify({{ first, second, searchFiltered, projectFiltered, capped, third }}));
@@ -365,6 +367,7 @@ global._activeProject = null;
 global.NO_PROJECT_FILTER = '__none__';
 global._sessionSourceFilter = 'webui';
 global._showAllProfiles = false;
+global._sessionProfileFilter = "";
 global._showArchived = true;
 global.SESSION_ARCHIVED_PAGE_SIZE = 100;
 global.SESSION_ARCHIVED_MAX_LOADED_LIMIT = 2000;
@@ -477,6 +480,7 @@ global._lastSessionListRenderSig = null;
 global._activeProject = null;
 global.NO_PROJECT_FILTER = '__none__';
 global._showAllProfiles = false;
+global._sessionProfileFilter = "";
 global._sessionSourceFilter = 'webui';
 global._renamingSid = null;
 global._sessionActionMenu = null;
@@ -671,6 +675,7 @@ def test_scope_mismatch_error_path_respects_sidebar_source():
     script = f"""
 global.window = {{ _showCliSessions: true }};
 global._showAllProfiles = false;
+global._sessionProfileFilter = "";
 global._showArchived = false;
 global._sessionListHasLoadedOnce = true;
 global._SESSION_LIST_BOOT_TIMEOUT_MS = 90000;
@@ -717,6 +722,7 @@ async function runCase(requestedSource, cachedSource) {{
   global._allSessionsScope = {{
     profile: 'default',
     allProfiles: false,
+    profileFilter: "",
     sidebarSource: cachedSource,
     excludeHidden: true,
   }};
@@ -756,6 +762,7 @@ async function runCase(requestedSource, cachedSource) {{
     assert body["mismatch"]["scope"] == {
         "profile": "default",
         "allProfiles": False,
+        "profileFilter": "",
         "sidebarSource": "cli",
         "excludeHidden": True,
     }
@@ -770,6 +777,7 @@ async function runCase(requestedSource, cachedSource) {{
     assert body["match"]["scope"] == {
         "profile": "default",
         "allProfiles": False,
+        "profileFilter": "",
         "sidebarSource": "webui",
         "excludeHidden": True,
     }
