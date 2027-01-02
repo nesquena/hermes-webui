@@ -75,7 +75,7 @@ def test_regenerate_uses_current_row_index():
     body = _function(UI_JS, "regenerateResponse")
     assert "_rowCurrentRawIdx(row,clickedRowIdx)" in body
     # Must happen before history loads and re-bases the rows (#2184 ordering).
-    assert body.index("_rowCurrentRawIdx(row,clickedRowIdx)") < body.index("await _ensureAllMessagesLoaded()")
+    assert body.index("_rowCurrentRawIdx(row,clickedRowIdx)") < body.index("await _ensureRegenerationWindowLoaded()")
 
 
 def test_fork_rereads_index_from_its_row():
@@ -116,6 +116,7 @@ async function startRegeneration(sid, revision) { calls.push({regenerate: sid, r
 async function loadSession() {}
 async function renderSessionList() {}
 async function _ensureAllMessagesLoaded() { _oldestIdx = 0; }
+async function _ensureRegenerationWindowLoaded() {}
 async function api(path, options) { calls.push({path, body: JSON.parse(options.body)}); return {}; }
 FUNCTIONS
 // A tail row rendered while the window started at absolute message 10.

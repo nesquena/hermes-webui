@@ -37,7 +37,7 @@ def _source():
         "_messageReloadLimitForSession",
     )
     functions = [extract_function(sessions, name) for name in names]
-    for name in ("loadSession", "_ensureMessagesLoaded", "_ensureAllMessagesLoaded"):
+    for name in ("loadSession", "_ensureMessagesLoaded", "_ensureAllMessagesLoaded", "_ensureRegenerationWindowLoaded"):
         functions.append(extract_function(sessions, name, "async function"))
     functions.append(extract_function(ui, "regenerateResponse", "async function"))
     functions.append(extract_function(messages, "startRegeneration", "async function"))
@@ -121,7 +121,7 @@ c.api=async(path,options)=>{
   const truncated=result.length<rows.length;
   return {session:{session_id:sid,messages:result,message_count:rows.length,
     _messages_truncated:truncated,_messages_offset:rows.length-result.length,_msg_limit_max:spec.ceiling||500,
-    ...(!truncated&&!spec.ineligible?{regeneration_revision:'fresh-revision'}:{})}};
+    ...((!truncated||params.get('regeneration')==='1')&&!spec.ineligible?{regeneration_revision:'fresh-revision'}:{})}};
 };
 vm.createContext(c);
 vm.runInContext(SOURCE,c);
@@ -247,9 +247,10 @@ def test_partial_history_gets_full_authority_only_when_regenerating():
     assert "revision" not in result["beforeRegeneration"]
     assert result["beforeRegeneration"]["truncated"] is True
     assert len(_message_requests(result)) == 2
-    assert "msg_limit=all" in _message_requests(result)[1]
+    # #9731: the loaded window is refreshed with authority, not the whole transcript.
+    assert "msg_limit=60&regeneration=1" in _message_requests(result)[1]
     assert result["accepted"] == [["A", "fresh-revision"]]
-    assert result["messageCount"] == 99
+    assert result["messageCount"] == 59
     assert result["loadingOlder"] is False
 
 
