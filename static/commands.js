@@ -726,11 +726,15 @@ async function _runAgentCommandTransport(text,_meta){
 async function resolveBundleCommand(text,_meta){
   const command=String(text||'').trim();
   if(!command) throw new Error('command is required');
+  let createdSessionId='';
+  if(_meta&&typeof _meta==='object') delete _meta._createdSessionId;
   if(!S.session&&typeof newSession==='function'){
-    await newSession();
+    const created=await newSession();
+    createdSessionId=String((created&&created.session_id)||((typeof created==='undefined')&&S&&S.session&&S.session.session_id)||'').trim();
+    if(createdSessionId&&_meta&&typeof _meta==='object') _meta._createdSessionId=createdSessionId;
     if(typeof renderSessionList==='function') await renderSessionList();
   }
-  const sessionId=String(_meta&&(_meta.sessionId||_meta.session_id)||S&&S.session&&S.session.session_id||'').trim();
+  const sessionId=String(_meta&&(_meta.sessionId||_meta.session_id)||createdSessionId||S&&S.session&&S.session.session_id||'').trim();
   return api('/api/commands/bundles/resolve',{
     method:'POST',
     body:JSON.stringify(sessionId?{command,session_id:sessionId}:{command})
@@ -2881,10 +2885,11 @@ async function getBundleCommandMetadata(name){
   // path posted `/knowledge_loop do X` as plain chat instead of dispatching it
   // (#8143, #8203 round 2).
   const needles=_slashCommandSlugVariants(needle);
-  return bundles.find(bundle=>{
+  const found=bundles.find(bundle=>{
     const n=String(bundle&&bundle.name||'').toLowerCase();
     return needles.some(v=>n===v);
-  })||null;
+  });
+  return found?{...found}:null;
 }
 // The composer text the user last closed the list on, by picking a command or pressing
 // Escape. A refresh that was not caused by typing (a slash-command loader landing late,
