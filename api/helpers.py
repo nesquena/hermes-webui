@@ -5,6 +5,7 @@ import base64 as _base64
 import binascii as _binascii
 import errno
 import functools
+import hashlib as _hashlib
 import json as _json
 import logging
 import os
@@ -12,6 +13,7 @@ import re as _re
 import ssl
 import sys
 import threading
+from collections import OrderedDict
 from pathlib import Path
 from types import MappingProxyType
 from api.config import IMAGE_EXTS, MD_EXTS
@@ -1007,21 +1009,189 @@ _redact_fn_lru = functools.lru_cache(maxsize=_REDACT_CACHE_MAXSIZE)(_redact_fn_u
 # thousands of small recurring strings that actually benefit, or balloon RSS.
 _REDACT_CACHE_MAX_TEXT_LEN = 16384
 
-# Strings above that threshold deliberately stay UNCACHED and re-run the full
-# redactor on every request, even though they dominate the recurring cost of a
-# large session (measured: 59 large strings, 29 unique, 1.68s per request on a
-# real 22MB session). Memoizing them by input text alone is not safe:
-# ``agent.redact.register_redaction_patterns()`` lets a plugin extend the
-# secret matcher at runtime, and the installed registry exposes neither a
-# policy generation the cache key could include nor a hook that could clear
-# it. A large blob primed before such a registration would keep being served
-# with the newly-registered secret intact through session, SSE and
-# public-share projections. Until the agent registry exposes a generation,
-# large strings fail closed.
+# Strings above that threshold dominate the recurring cost of a large session
+# (measured: 59 large strings, 29 unique, 1.68s per request on a real 22MB
+# session), so they are memoized in a second, policy-scoped store instead of
+# re-running the full redactor on every request.
+#
+# Memoizing them by input text alone is NOT safe: the redaction policy can grow
+# at runtime. ``agent.redact.register_redaction_patterns()`` lets a plugin
+# extend the secret matcher, and ``register_vault_redaction_value()`` adds an
+# exact vault secret to a registry that rebinds no prefix global at all. A
+# blob primed before either registration would keep being served with the
+# secret intact through session, SSE and public-share projections.
+#
+# The memo is therefore bound to the policy state exactly like the small LRU:
+# ``_sync_redaction_policy()`` builds a fresh memo whenever the policy moves
+# (prefix matcher rebind or vault registry change), so a result computed under
+# the old policy lands in the retired memo and is never consulted again.
 #
 # tests/test_redact_large_string_cache.py pins this against the real agent
-# registry: prime a large string, register a pattern, the next response must
-# be redacted.
+# registry: prime a large string, register a pattern or a vault value, the
+# next response must be redacted.
+_REDACT_LARGE_CACHE_MAXSIZE = 128
+_REDACT_LARGE_CACHE_MAX_ENTRY_BYTES = 8 << 20
+_REDACT_LARGE_CACHE_MAX_RETAINED_BYTES = 32 << 20
+# Policy identity of a vault registry that EXISTS but cannot be read. Unknown
+# state, never an authorised one: while the fingerprint is this constant, no
+# cached redaction (small or large) is served or stored, because the cache
+# cannot prove the registered vault values still match. It is a value, not an
+# `object()` compared with `is`, so it survives a module reload intact.
+_VAULT_REGISTRY_UNREADABLE = "<vault-redaction-registry-unreadable>"
+
+
+class _LargeRedactionMemo:
+    """Bounded memo of redactor results for strings above the small-memo cap.
+
+    Keys are sha256 digests of the input text, never the text itself, so an
+    entry retains the redacted output plus a 32-byte key. Bounded by entry
+    count, per-entry size and total retained bytes, so a few giant tool-output
+    dumps cannot pin the process RSS. One instance belongs to one redaction
+    policy state and is never shared across a policy change.
+    """
+
+    def __init__(
+        self,
+        maxsize=_REDACT_LARGE_CACHE_MAXSIZE,
+        max_retained_bytes=_REDACT_LARGE_CACHE_MAX_RETAINED_BYTES,
+    ):
+        self._maxsize = maxsize
+        self._max_retained_bytes = max_retained_bytes
+        self._entries = OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    def get(self, digest):
+        """Redacted text stored for *digest*, or ``None`` when absent.
+
+        ``None`` is the miss value: stored values are redacted strings, never
+        ``None``. A module-level sentinel compared with ``is`` is not an
+        option — a reload of this module (another test, a plugin reload)
+        rebinds the module global while a caller that imported the old object
+        keeps comparing against it, so every miss would read as a hit.
+        """
+        with self._lock:
+            value = self._entries.get(digest)
+            if value is not None:
+                self._entries.move_to_end(digest)
+            return value
+
+    def put(self, digest, value):
+        size = sys.getsizeof(value)
+        if size > _REDACT_LARGE_CACHE_MAX_ENTRY_BYTES or size > self._max_retained_bytes:
+            return
+        with self._lock:
+            if digest in self._entries:
+                return
+            while self._entries and (
+                len(self._entries) >= self._maxsize
+                or self._bytes + size > self._max_retained_bytes
+            ):
+                _, evicted = self._entries.popitem(last=False)
+                self._bytes -= sys.getsizeof(evicted)
+            self._entries[digest] = value
+            self._bytes += size
+
+
+_VAULT_FINGERPRINT_SALT = os.urandom(32)
+
+# Policy identity of an Agent with NO vault-value registry at all (CI, a
+# stripped install, an Agent predating the registry). Absence is a known state:
+# nothing can register against a registry that does not exist. It cannot
+# collide with the digest below, and if a registry appears at runtime the
+# digest replaces it, which moves the policy identity and retires the memo.
+_VAULT_REGISTRY_ABSENT = "<no-vault-redaction-registry>"
+
+
+def _vault_registry_owner(agent_redact):
+    """``(module, registry)`` owning the profile-scoped vault value registry.
+
+    The installed Agent keeps ``_VAULT_REDACTION_VALUES`` in a sibling module
+    (``agent.redact_vault_values``) and ``agent.redact`` only re-exports the
+    register/clear functions, so the registry is resolved through the module
+    that *defines* ``register_vault_redaction_value()`` first and falls back to
+    ``agent.redact`` for an Agent that keeps both in one module. ``(None, None)``
+    means neither candidate exposes one.
+    """
+    candidates = []
+    register = getattr(agent_redact, "register_vault_redaction_value", None)
+    module_name = getattr(register, "__module__", None)
+    if isinstance(module_name, str) and module_name:
+        owner = sys.modules.get(module_name)
+        if owner is not None:
+            candidates.append(owner)
+    if agent_redact not in candidates:
+        candidates.append(agent_redact)
+    for module in candidates:
+        registry = getattr(module, "_VAULT_REDACTION_VALUES", _REDACTION_POLICY_MISSING)
+        if registry is not _REDACTION_POLICY_MISSING:
+            return module, registry
+    return None, None
+
+
+def _vault_registry_state():
+    """``(fingerprint, present)`` for the profile-scoped vault value registry.
+
+    ``register_vault_redaction_value()`` (browser-vault fills, MCP transport)
+    pushes the exact secret bytes into a per-profile registry that the redactor
+    consults on every call, and it does so WITHOUT rebinding the prefix-pattern
+    globals that ``_current_redaction_policy`` watches. A memo primed before
+    such a registration would keep serving the value, so the policy identity
+    carries the profile scope plus a salted digest of the registered values in
+    ``vault_values()`` order: it moves when the bucket changes, it never carries
+    the secret bytes, and the per-process salt makes the digest useless as an
+    offline oracle.
+
+    Three states: **absent** (no ``agent.redact`` or an Agent predating the
+    registry: nothing can register against a registry that does not exist, so
+    the identity is the known constant :data:`_VAULT_REGISTRY_ABSENT`);
+    **readable** (digest, ``present=bool(values)``); **unreadable** (the
+    function or its registry exists but the scope/lock/contents cannot be read:
+    ``(_VAULT_REGISTRY_UNREADABLE, True)`` and callers fail closed: no cached
+    redaction, small or large, is served or stored while the fingerprint is
+    that constant).
+    """
+    try:
+        from agent import redact as agent_redact
+    except Exception:
+        return (_VAULT_REGISTRY_ABSENT, False)
+    owner, registry = _vault_registry_owner(agent_redact)
+    if owner is None:
+        # The function can register a value but its registry is not locatable:
+        # serving a cached result from before an unseen registration would keep
+        # the value in clear, so this is unknown, never absent.
+        if getattr(agent_redact, "register_vault_redaction_value", None) is not None:
+            return (_VAULT_REGISTRY_UNREADABLE, True)
+        return (_VAULT_REGISTRY_ABSENT, False)
+    scope_fn = getattr(owner, "vault_scope", None) or getattr(owner, "_vault_scope", None)
+    if scope_fn is None:
+        scope_fn = getattr(agent_redact, "vault_scope", None) or getattr(
+            agent_redact, "_vault_scope", None
+        )
+    if scope_fn is None:
+        return (_VAULT_REGISTRY_UNREADABLE, True)
+    values_fn = getattr(owner, "vault_values", None) or getattr(agent_redact, "vault_values", None)
+    try:
+        scope = scope_fn()
+        if callable(values_fn):
+            values = tuple(values_fn(scope))
+        else:
+            lock = getattr(owner, "_VAULT_REDACTION_LOCK", _REDACTION_POLICY_MISSING)
+            if lock is _REDACTION_POLICY_MISSING:
+                lock = getattr(agent_redact, "_VAULT_REDACTION_LOCK", _REDACTION_POLICY_MISSING)
+            if lock is _REDACTION_POLICY_MISSING:
+                return (_VAULT_REGISTRY_UNREADABLE, True)
+            with lock:
+                values = tuple(registry.get(scope) or {})
+    except Exception:
+        return (_VAULT_REGISTRY_UNREADABLE, True)
+    digest = _hashlib.sha256(_VAULT_FINGERPRINT_SALT)
+    digest.update(str(scope).encode("utf-8", "surrogatepass"))
+    for value in values:
+        raw = str(value).encode("utf-8", "surrogatepass")
+        digest.update(len(raw).to_bytes(4, "big"))
+        digest.update(raw)
+    return (digest.hexdigest(), bool(values))
 
 
 def _redaction_policy_namespace_of(lru):
@@ -1031,7 +1201,8 @@ def _redaction_policy_namespace_of(lru):
 
 
 def _redaction_policy_state_for(lru):
-    """``(lru, policy_ns.get, _PREFIX_RE, _PREFIX_SUBSTRINGS, has_plugin_patterns)`` as seen now.
+    """``(lru, policy_ns.get, _PREFIX_RE, _PREFIX_SUBSTRINGS, has_plugin_patterns,
+    vault_fingerprint, large_memo)`` as seen now.
 
     The state holds strong references to the fingerprint objects, so their
     identities cannot be recycled while they are compared with ``is``.
@@ -1045,6 +1216,12 @@ def _redaction_policy_state_for(lru):
     Agent renamed its private registry), WebUI can't tell, so it reports True
     and fails closed. Without either name (an Agent that predates the
     registry, or no policy namespace) it reports False: today's prefilter.
+
+    The last two fields extend the #8844 identity: the vault value registry
+    moves without rebinding the prefix globals, and ``large_memo`` is a fresh
+    ``_LargeRedactionMemo`` belonging to this policy state — a rotation in
+    ``_sync_redaction_policy`` hands out a new one, so a result computed under
+    the old policy can never be served under the new one.
     """
     get = _redaction_policy_namespace_of(lru).get
     prefix_re, prefix_substrings = get("_PREFIX_RE"), get("_PREFIX_SUBSTRINGS")
@@ -1054,7 +1231,16 @@ def _redaction_policy_state_for(lru):
     else:  # the registry can't be read: fail closed if plugins can register
         register = get("register_redaction_patterns", _REDACTION_POLICY_MISSING)
         has_plugin_patterns = register is not _REDACTION_POLICY_MISSING
-    return (lru, get, prefix_re, prefix_substrings, has_plugin_patterns)
+    vault_fingerprint, _vault_present = _vault_registry_state()
+    return (
+        lru,
+        get,
+        prefix_re,
+        prefix_substrings,
+        has_plugin_patterns,
+        vault_fingerprint,
+        _LargeRedactionMemo(),
+    )
 
 
 _redaction_policy_lock = threading.Lock()
@@ -1064,12 +1250,13 @@ _redaction_policy_state = _redaction_policy_state_for(_redact_fn_lru)
 def _sync_redaction_policy():
     """Slow path: the memo or the agent policy changed since the last call.
 
-    A policy change ROTATES to a fresh LRU instead of clearing in place. A
-    request already computing under the old policy then finishes into the
-    retired cache, which nothing consults again, so it cannot repopulate the
-    live memo with a pre-registration result after the switch. A memo rebound
-    by someone else (tests patch ``_redact_fn_lru``, then restore it) is
-    adopted and cleared, since its entries may predate the current policy.
+    A policy change ROTATES to a fresh LRU and a fresh large-string memo
+    instead of clearing in place. A request already computing under the old
+    policy then finishes into the retired caches, which nothing consults
+    again, so it cannot repopulate the live memo with a pre-registration result
+    after the switch. A memo rebound by someone else (tests patch
+    ``_redact_fn_lru``, then restore it) is adopted and cleared, since its
+    entries may predate the current policy.
     """
     global _redact_fn_lru, _redaction_policy_state
     with _redaction_policy_lock:
@@ -1077,7 +1264,11 @@ def _sync_redaction_policy():
         state = _redaction_policy_state
         current = _redaction_policy_state_for(lru)
         if lru is state[0]:
-            if current[2] is state[2] and current[3] is state[3]:
+            if (
+                current[2] is state[2]
+                and current[3] is state[3]
+                and current[5] == state[5]
+            ):
                 return state  # another thread already synced this policy
             try:
                 maxsize = lru.cache_info().maxsize
@@ -1108,9 +1299,44 @@ def _current_redaction_policy():
 
 
 def _redact_fn_cached(text):
+    state = _current_redaction_policy()
+    if state[5] == _VAULT_REGISTRY_UNREADABLE:
+        # Unknown vault state is not authority to cache: serve neither memo.
+        redactor = getattr(state[0], "__wrapped__", None) or _redact_fn_uncached
+        return redactor(text)
     if len(text) > _REDACT_CACHE_MAX_TEXT_LEN:
+        return _redact_large_string_cached(text)
+    return state[0](text)
+
+
+def _redact_large_string_cached(text):
+    """Redact *text* through the policy-scoped large-string memo.
+
+    The vault registry is re-validated here rather than on the small-string
+    hot path: every string of a session payload reaches
+    ``_current_redaction_policy()`` through the prefilter, while only the few
+    tool-output blobs carrying a marker reach this function.
+    """
+    if not isinstance(text, str):
         return _redact_fn_uncached(text)
-    return _current_redaction_policy()[0](text)
+    state = _current_redaction_policy()
+    if state[5] == _VAULT_REGISTRY_UNREADABLE:
+        redactor = getattr(state[0], "__wrapped__", None) or _redact_fn_uncached
+        return redactor(text)
+    if _vault_registry_state()[0] != state[5]:
+        state = _sync_redaction_policy()
+    memo = state[6]
+    try:
+        digest = _hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+    except Exception:
+        return _redact_fn_uncached(text)
+    cached = memo.get(digest)
+    if cached is not None:
+        return cached
+    redactor = getattr(state[0], "__wrapped__", None) or _redact_fn_uncached
+    result = redactor(text)
+    memo.put(digest, result)
+    return result
 
 
 _SENSITIVE_CASE_MARKERS = (
