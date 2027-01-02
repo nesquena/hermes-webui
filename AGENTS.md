@@ -94,6 +94,12 @@ Follow that checklist's safety rules:
   Merge Agent-returned `pending_steer` with the registered worker's final slot
   drain and emit leftovers before terminal events, outside registry locks.
   Test both drain/Steer orderings, including compression-rotated identities.
+- **Steer identity:** `steer_id` is unique only within one session. Every
+  comparison, deletion, deduplication, replay, ordering, or rendering key must
+  use `session_id:steer_id` (`sessionId:steerId` in JavaScript). Bare IDs, text,
+  timestamps, and stream IDs are not substitutes; if either half is missing,
+  preserve the row as ambiguous and fail closed. Pending-only legacy import is
+  the sole conversion boundary; do not add post-import text matching.
 - Inactive-session recovery is separate from live Steer. Resolve durable
   compression lineage in the session's profile database, read-only, even when
   the WebUI sidecar has no snapshot flag. Never reopen a sealed parent. Reject

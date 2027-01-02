@@ -1930,6 +1930,15 @@ Complete list of all HTTP endpoints as of Sprint 1 (v0.3).
     /api/approval/respond      {"session_id", "choice": once|session|always|deny}
                                -> {"ok": true, "choice": choice}
 
+### Current steer routes
+
+    /api/chat/steer           {"session_id", "text", "steer_id"}
+                               -> {"accepted", "fallback", "stream_id"}; both identity fields are required.
+    /api/session/delete-steer {"session_id", "steer_id"}
+                               -> removes only that session's durable steer row and records the composite tombstone.
+    /api/session/import-pending-steers {"session_id", "pending":[{"index","steer_id"}...]}
+                               -> converts only requested pending queue entries at session open; handled transcript rows are not rewritten.
+
 ### GET Endpoints Added in Sprint 3
 
     /api/crons                 All cron jobs. Returns {jobs: [...]}.

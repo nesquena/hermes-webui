@@ -38,9 +38,9 @@ The steer lifecycle and scroll system below are the most complex parts; the dura
 
 ### Backend (Python)
 
-- `api/routes.py` — HTTP endpoints: `/api/session` (message list), `/api/sessions` (list), `/api/chat` (send), `/api/chat/steer` (mid-turn steer injection), `/api/session/delete-steer` (persist a steer deletion in `session.deleted_steers`), `/api/session/heartbeat` (persist the steer-test `processing_log`)
+- `api/routes.py` — HTTP endpoints: `/api/session` (message list), `/api/sessions` (list), `/api/chat` (send), `/api/chat/steer` (mid-turn steer injection), `/api/session/delete-steer` (persist a steer deletion in `session.deleted_steers`), `/api/session/import-pending-steers` (convert pending legacy entries at session open using browser-supplied queue indices and new IDs), `/api/session/heartbeat` (persist the steer-test `processing_log`)
 - `api/streaming.py` — SSE streaming, steer delivery to the agent, OOB marker unwrapping; emits `steer_delivered` (acceptance and post-append activation phases) and `pending_steer_leftover` (one per unhandled steer at terminal settlement)
-- SQLite session store — messages persisted with `role`, `content`, `display_kind`, `display_content`
+- SQLite session store — messages persisted with `role`, `content`, `display_kind`, `display_content`, and `display_metadata`; steer rows store `steer_id` and `session_id` in `display_metadata` and are projected back as a complete pair on reads
 
 ### Frontend State (JS)
 
@@ -274,7 +274,7 @@ Same-text and cross-tab regression coverage includes
 `test_same_text_steer_events_keep_attempt_ids`,
 `test_pending_hiding_uses_row_attempt_id`,
 `test_settlement_does_not_promote_wrong_same_text_attempt`,
-`test_legacy_text_drain_claims_only_one_same_text_attempt`,
+`test_composite_drain_claims_only_matching_same_text_attempt`,
 `test_failed_steer_removes_only_its_attempt`,
 `test_unmatched_drain_id_flag_is_pruned_without_reusing_another_attempt`, and
 `test_reinstall_does_not_reuse_an_old_same_text_acceptance_id`.
@@ -282,8 +282,9 @@ Same-text and cross-tab regression coverage includes
 ### Flow
 
 1. **SEND (while busy)**
-   - `messages.js:send()`: `_showSteerIndicator(...,{freshSend:true})` [IMMEDIATE]
-     returns the new entry; `_trySteer(text, attemptId)` [BACKGROUND] uses its ID.
+   - `messages.js:send()`: `_showSteerIndicator(...,{freshSend:true,sessionId:sid})` [IMMEDIATE]
+     returns the new entry; `_trySteer(text, /*explicitSteer=*/false, attemptId)` [BACKGROUND]
+     uses that ID and the captured session.
    - Fresh sends are independent attempts, including same-text sends. Acceptance
      notifications for the same attempt resolve by `sessionId:steerId`, not text.
    - The optimistic attempt is captured before attachment upload rewrites the
@@ -291,13 +292,15 @@ Same-text and cross-tab regression coverage includes
    - Steer appears in composer's pending area (`#steerPendingArea`) immediately
 
 2. **PENDING (in composer)**
-   - `commands.js`: `_steerPendingList()` holds `{id, text, segsAtDelivery, permanent}`
+   - `commands.js`: `_steerPendingList()` holds entries with `id`, `sessionId`, `text`,
+     `streamId`, `segsAtDelivery`, `permanent`, and `leftover` (plus delivery state when accepted)
    - `_renderPendingSteerArea()` draws rows in `#steerPendingArea` (first child of `#composerBox`, above textarea)
 
 3. **DELIVERY (backend)**
-   - `/api/chat/steer` → `agent.steer(text)` → `_pending_steer` buffer
-   - At the next tool-result boundary → `steer_user_row(text)` appended to conversation with `display_kind='steer'` → persisted to session store;
-     the agent then calls `_webui_steer_activated(text)`, which is the browser's promotion signal.
+   - `/api/chat/steer` → `_enqueue_webui_steer(...)` → `agent.steer(text, steer_id=..., session_id=...)` → pending buffer
+   - At the next tool-result boundary, the standalone steer row is appended with
+     `display_kind='steer'` and the same `session_id`/`steer_id` metadata, then persisted;
+     `_webui_steer_activated` emits the browser promotion signal with the matching session identity.
 
 4. **STREAM ROW (hidden while pending)**
    - Next `/api/session` load includes the steer as a user row
@@ -329,9 +332,14 @@ Same-text and cross-tab regression coverage includes
      drain when available and emits one `pending_steer_leftover` event per
      unhandled steer before the terminal event. Already promoted steers are not
      re-emitted; ticketed transfers remain buffered for their owning caller.
-   - A `pending_steer_leftover` event restores the exact text with
+   - A browser `pending_steer_leftover` event carries `session_id`, `steer_id`, and `text`.
+     The browser requires both identity halves and restores the exact text with
      `leftover:true`: it stays editable and deletable in the composer and is
      never auto-queued. Completion does not drain unhandled steers into the stream.
+     Gateway terminal/status payloads use `pending_steer`, `pending_steer_session_id`,
+     and `pending_steer_id`; the Gateway relay emits a browser event only when the
+     complete pair matches its owning session. A text-only or incomplete Gateway
+     payload is not relayed or resolved by text.
 
 6. **STREAM DISPLAY**
    - User row renders with clean text (OOB markers stripped)
@@ -578,7 +586,9 @@ previous user prompt, while pinned followers finish at the current tail.
 
 **Mistake:** Rendering the steer both in the composer (pending area) and in the stream (user row) simultaneously.
 
-**Fix:** Hide stream rows while the steer is pending. Check ALL user rows against `_steerPending`, not just rows with `display_kind='steer'`.
+**Fix:** Hide a stream row only when its complete `sessionId:steerId` matches a
+non-permanent entry in `_steerPending`. Do not match by normalized text or
+`display_kind` alone; a row missing either identity half remains ambiguous and visible.
 
 ### 2. Steer Doubling
 
@@ -636,6 +646,8 @@ Tests live in:
 - `tests/test_steer_combine.py` — one-at-a-time separation of adjacent steers
 - `tests/test_steer_sequence_pending_until_drain.py` — no drain-time promotion
 - `tests/test_steer_worker_boundaries.py` — steer worker boundaries
+- `tests/test_steer_composite_identity.py` — session-scoped identity and pending import
+- `tests/test_steer_transient_order.py` — composite same-text attempt behavior
 - `tests/test_pinned_restore_stale_bottom_gap.py` — hybrid pinned restore
 - `tests/test_issue3319_pinned_scroll_jump.py` — pinned scroll jump
 - `tests/test_jump_to_answer_scroll_settle.py` — jump-to-answer scroll settle

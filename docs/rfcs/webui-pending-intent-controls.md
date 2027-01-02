@@ -428,7 +428,8 @@ Implementation PRs should include focused tests for:
 - accepted Steer is not duplicated as a normal next-turn user message
 - accepted Steer is not still editable as Queue
 - delivered Steer remains inspectable in settled Activity / Worklog
-- leftover Steer converts to Queue with source metadata
+- leftover Steer returns to the composer as an editable pending steer with its
+  complete session/steer identity; it does not automatically become Queue
 - Stop on a waiting Queue message cancels the current run and sends the queued
   message
 - delivered Steer is not resent by Stop-and-send

@@ -3,6 +3,7 @@
 import json
 import threading
 
+import pytest
 from api.models import _project_state_db_message
 from api.streaming import (
     _convert_legacy_pending_steers,
@@ -10,6 +11,11 @@ from api.streaming import (
     _message_identity,
     _steer_display_occurrence_key,
 )
+
+
+def _require_agent_steer_parts():
+    """Skip explicitly when the Agent's steer-part module is unavailable."""
+    pytest.importorskip("agent.interrupt_control")
 
 
 def _steer(session_id, steer_id, text="same steer text"):
@@ -137,6 +143,7 @@ class _QueueAgent:
 
 
 def test_pending_conversion_requires_session_and_keeps_gateway_ticket_separate():
+    _require_agent_steer_parts()
     agent = _QueueAgent([_Part("legacy", ticket="gateway-ticket")])
 
     records = _convert_legacy_pending_steers(agent, "session-a", {0: "new-steer"})
@@ -153,26 +160,41 @@ def test_pending_conversion_requires_session_and_keeps_gateway_ticket_separate()
     assert part.ticket == "gateway-ticket"
 
 
-def test_pending_conversion_does_not_cross_session_boundaries():
+def test_pending_conversion_does_not_cross_session_boundaries(monkeypatch):
+    _require_agent_steer_parts()
+    from api import streaming
+
     part = _Part("other", steer_id="other-steer", session_id="session-b")
     agent = _QueueAgent([part])
+    conversion_calls = []
+    original_convert = streaming._steer_part_with_identity
 
-    assert _convert_legacy_pending_steers(agent, "session-a", {}) == []
+    def record_conversion(*args, **kwargs):
+        conversion_calls.append(args)
+        return original_convert(*args, **kwargs)
+
+    monkeypatch.setattr(streaming, "_steer_part_with_identity", record_conversion)
+
+    assert _convert_legacy_pending_steers(agent, "session-a", {0: "new-steer"}) == []
+    assert conversion_calls == [], "the foreign-session part must be rejected before conversion"
     assert agent._pending_steer_parts[0] is part
     assert part.session_id == "session-b"
     assert part.steer_id == "other-steer"
 
 
 def test_pending_conversion_preserves_unowned_nonnumeric_identity():
+    _require_agent_steer_parts()
     part = _Part("already identified", steer_id="non-numeric")
     agent = _QueueAgent([part])
 
-    assert _convert_legacy_pending_steers(agent, "session-a", {}) == []
-    assert part.session_id is None
-    assert part.steer_id == "non-numeric"
+    assert _convert_legacy_pending_steers(agent, "session-a", {0: "new-steer"}) == []
+    assert agent._pending_steer_parts[0] is part
+    assert agent._pending_steer_parts[0].session_id is None
+    assert agent._pending_steer_parts[0].steer_id == "non-numeric"
 
 
 def test_pending_conversion_with_requested_ids_only_touches_requested_entries():
+    _require_agent_steer_parts()
     first = _Part("first")
     second = _Part("second")
     agent = _QueueAgent([first, second])
@@ -188,6 +210,7 @@ def test_pending_conversion_with_requested_ids_only_touches_requested_entries():
 
 
 def test_import_endpoint_refuses_ambiguous_active_and_cached_agents(monkeypatch):
+    _require_agent_steer_parts()
     from types import SimpleNamespace
     from api import config, streaming
     from tests.test_real_steer import _captured_response, _make_handler

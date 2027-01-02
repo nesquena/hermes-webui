@@ -20521,8 +20521,11 @@ def _steer_bound_stream(session_id: str, stream_id: str, text: str, steer_id: st
     return result
 
 
-def _deliver_gateway_steer(sid: str, result: dict, text: str) -> dict:
-    """Forward a Gateway-owned steer to its run; keep the queue fallback on refusal.
+def _deliver_gateway_steer(
+    sid: str, result: dict, text: str, *, session_id: str | None = None,
+    steer_id: str | None = None,
+) -> dict:
+    """Forward a Gateway-owned steer with its explicit identity when supplied.
 
     Called outside registry locks: the Gateway HTTP write must never hold them.
     """
@@ -20541,7 +20544,10 @@ def _deliver_gateway_steer(sid: str, result: dict, text: str) -> dict:
         outcome = None
         if target:
             run_id, base_url, api_key = target
-            outcome = steer_gateway_run(run_id, text, base_url, api_key)
+            outcome = steer_gateway_run(
+                run_id, text, base_url, api_key,
+                session_id=session_id, steer_id=steer_id,
+            )
         if outcome == GATEWAY_STEER_ACCEPTED:
             return {"accepted": True, "fallback": None, "stream_id": stream_id}
         if outcome == GATEWAY_STEER_UNCERTAIN:
@@ -20562,7 +20568,9 @@ def _deliver_steer_with_tombstone(session_id: str, result: dict, text: str, stee
                 "stream_id": result.get("stream_id") if isinstance(result, dict) else None}
     session_id = str(session_id).strip()
     steer_id = str(steer_id).strip()
-    delivered = _deliver_gateway_steer(session_id, result, text)
+    delivered = _deliver_gateway_steer(
+        session_id, result, text, session_id=session_id, steer_id=steer_id
+    )
     if isinstance(delivered, dict) and delivered.get("accepted"):
         with _get_session_agent_lock(session_id):
             _s = get_session(session_id)

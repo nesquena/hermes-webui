@@ -238,6 +238,7 @@ def test_stop_during_agent_creation_prevents_provider_run(worker_scene, monkeypa
 @pytest.mark.parametrize("registered,rotated", [(True, True), (True, False), (False, False)])
 @pytest.mark.parametrize("first", ["steer", "drain"])
 def test_final_drain_fences_steer(worker_scene, monkeypatch, registered, rotated, first):
+    pytest.importorskip("agent.interrupt_control")
     scene = worker_scene
     reached, release = threading.Event(), threading.Event()
     request_thread = threading.get_ident()

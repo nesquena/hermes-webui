@@ -1,11 +1,12 @@
 """Steer acceptance and buffer draining are not the same as visible activation."""
 from types import SimpleNamespace
 
+import pytest
 from api import streaming
 
 
 def test_acceptance_waits_for_actual_steer_activation():
-    from agent.interrupt_control import SteerPart
+    SteerPart = pytest.importorskip("agent.interrupt_control").SteerPart
 
     events = []
     agent = SimpleNamespace(drained=False)

@@ -18,7 +18,7 @@ NODE, NODE_AVAILABLE = node_config()
 
 
 def _sequence_agent(texts=(), session_id="session-1", steer_ids=None):
-    from agent.interrupt_control import SteerPart
+    SteerPart = pytest.importorskip("agent.interrupt_control").SteerPart
 
     ids = list(steer_ids or [f"steer-{i + 1}" for i in range(len(texts))])
     parts = [
@@ -48,7 +48,7 @@ def _sequence_agent(texts=(), session_id="session-1", steer_ids=None):
 
 
 def _set_sequence_drain(agent, text, steer_id, session_id="session-1"):
-    from agent.interrupt_control import SteerPart
+    SteerPart = pytest.importorskip("agent.interrupt_control").SteerPart
 
     part = SteerPart(None, text, steer_id=steer_id, session_id=session_id)
     agent._steer_last_drain = (text, [part])
@@ -95,6 +95,7 @@ def test_activation_is_required_for_stream_promotion():
 
 def test_real_agent_row_append_emits_webui_activation():
     """The installed agent, not a test callback, drives WebUI promotion."""
+    pytest.importorskip("agent.interrupt_control")
     run_agent = pytest.importorskip("run_agent")
     from agent.agent_runtime_helpers import apply_pending_steer_to_tool_results
 
@@ -122,6 +123,7 @@ def test_real_agent_row_append_emits_webui_activation():
 
 def test_real_agent_and_webui_activate_one_steer_per_boundary():
     """Two queued steers require two real agent/WebUI activation boundaries."""
+    pytest.importorskip("agent.interrupt_control")
     run_agent = pytest.importorskip("run_agent")
     from agent.agent_runtime_helpers import apply_pending_steer_to_tool_results
 
@@ -202,6 +204,7 @@ def test_reinstall_does_not_reuse_an_old_same_text_acceptance_id():
 
 
 def test_completion_returns_never_drained_steer_as_leftover(worker_scene):
+    pytest.importorskip("agent.interrupt_control")
     scene = worker_scene
 
     def running():

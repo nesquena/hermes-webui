@@ -1834,21 +1834,35 @@ GATEWAY_STEER_TIMEOUT_SECS = 10
 _GATEWAY_NOT_CONNECTED_ERRORS = (ConnectionRefusedError, socket.gaierror)
 
 
-def steer_gateway_run(run_id: str, text: str, base_url: str, api_key: str) -> str:
-    """Forward steer text to the Gateway run.
+def steer_gateway_run(
+    run_id: str, text: str, base_url: str, api_key: str, *,
+    session_id: str | None = None, steer_id: str | None = None,
+) -> str:
+    """Forward steer text and, when supplied, its complete WebUI identity.
 
     ``accepted``: 2xx with ``accepted: true``. ``refused``: the Gateway answered
     with a 2xx without acceptance or a 3xx/4xx, or no connection was ever made (refused, DNS, unreachable), so a
     re-queue cannot double-deliver. ``uncertain``: anything else — urllib wraps
     send-phase errors (reset/timeout while writing) in the same URLError, and the
-    Gateway may already hold the text.
+    Gateway may already hold the text. An incomplete identity is refused before
+    any request is sent; text is never used to reconstruct it.
     """
     run_id = str(run_id or "").strip()
     text = str(text or "").strip()
+    identity = {}
+    if session_id is not None or steer_id is not None:
+        if (session_id is None or isinstance(session_id, bool)
+                or not str(session_id).strip() or steer_id is None
+                or isinstance(steer_id, bool) or not str(steer_id).strip()):
+            return GATEWAY_STEER_REFUSED
+        identity = {
+            "session_id": str(session_id).strip(),
+            "steer_id": str(steer_id).strip(),
+        }
     from api.gateway_sessions import PREFIX, control
     if str(run_id).startswith(PREFIX):
         try:
-            result = control(run_id, "steer", text=text)
+            result = control(run_id, "steer", text=text, **identity)
             return GATEWAY_STEER_ACCEPTED if result.get("status") in {"steered", "queued", "accepted"} else GATEWAY_STEER_REFUSED
         except ValueError:
             return GATEWAY_STEER_UNCERTAIN
@@ -1859,7 +1873,7 @@ def steer_gateway_run(run_id: str, text: str, base_url: str, api_key: str) -> st
         headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/v1/runs/{urllib.parse.quote(run_id, safe='')}/steer",
-        data=json.dumps({"input": text}).encode("utf-8"),
+        data=json.dumps({"input": text, **identity}).encode("utf-8"),
         headers=headers,
         method="POST",
     )
@@ -1899,10 +1913,32 @@ def steer_gateway_run(run_id: str, text: str, base_url: str, api_key: str) -> st
 
 
 def _relay_gateway_pending_steer(session_id, payload, put_gateway_event) -> None:
-    """Replay steer text the Gateway accepted but the run never consumed, like _settle_pending_steer()."""
-    text = payload.get("pending_steer") if isinstance(payload, dict) else None
-    if isinstance(text, str) and text.strip():
-        put_gateway_event("pending_steer_leftover", {"session_id": session_id, "text": text})
+    """Replay a leftover only with its complete, owning composite identity.
+
+    The Gateway payload carries ``pending_steer_session_id`` and
+    ``pending_steer_id`` separately from the text. Missing halves, a foreign
+    owner, or a text-only payload are ambiguous and are not promoted by text
+    matching.
+    """
+    if not isinstance(payload, dict):
+        return
+    text = payload.get("pending_steer")
+    owner = payload.get("pending_steer_session_id")
+    steer_id = payload.get("pending_steer_id")
+    if not isinstance(text, str) or not text.strip():
+        return
+    if (session_id is None or isinstance(session_id, bool)
+            or not str(session_id).strip() or owner is None
+            or isinstance(owner, bool) or not str(owner).strip()
+            or str(owner).strip() != str(session_id).strip()
+            or steer_id is None or isinstance(steer_id, bool)
+            or not str(steer_id).strip()):
+        return
+    put_gateway_event("pending_steer_leftover", {
+        "session_id": str(owner).strip(),
+        "steer_id": str(steer_id).strip(),
+        "text": text,
+    })
 
 
 _GATEWAY_RUN_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
