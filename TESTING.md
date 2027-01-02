@@ -2609,6 +2609,12 @@ create/end/reopen calls and `SessionStore.reset_session()`, then checks WebUI's
 read-only projection and sidebar grouping. Only the historical clock is fixed.
 It does not send platform messages or run a model.
 
+The probe patches `time.time` directly, so it does not depend on the Agent's
+internal session-storage module layout. After each historical create/end call,
+it reads `started_at`/`ended_at` back and checks the fixed value; an Agent that
+stops using that clock fails the fixture rather than silently testing real
+timestamps. It closes gateway storage with `SessionStore.close_all_db_handles()`.
+
 ```bash
 HERMES_WEBUI_TEST_REAL_AGENT=1 \
 HERMES_WEBUI_AGENT_DIR=/path/to/hermes-agent \
