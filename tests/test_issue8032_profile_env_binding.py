@@ -385,6 +385,12 @@ _RAW_LOADERS = {
 _WRITER = "writer: read-modify-write that must save the RAW document"
 _LOADER = "loader internal"
 _ALLOWED = {
+    # #6286 r4: the fail-closed OIDC intent probe parses the operator config only after the shared
+    # loader raised, to prove OIDC cannot be ruled out (an unreadable or malformed file, or any
+    # configured webui_oidc value, keeps the gate closed). It reads raw truthiness on purpose: a
+    # literal ${VAR} is non-empty and therefore counts as intent, so expansion cannot change the
+    # verdict.
+    ("auth.py", "_config_file_could_enable_oidc"): "validation: fail-closed OIDC intent probe; raw ${VAR} stays truthy so the profile binding cannot change the verdict",
     # #8977: replay eligibility parses the profile config only to prove it is readable YAML (an unreadable or
     # malformed file makes the row undetermined); it reads no values, so the ${VAR} binding does not apply.
     ("delegation_ledger_owner.py", "_require_backend_inputs_read"): "validation: parses to check the file is readable YAML; reads no values",
