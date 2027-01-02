@@ -50,6 +50,7 @@ def _run_node(script: str) -> dict:
 
 @pytest.mark.skipif(NODE is None, reason="node is required")
 def test_list_recovery_updates_authoritative_workspace_and_visible_controls():
+    paging = WORKSPACE_JS[WORKSPACE_JS.index("const _dirListCursors="):WORKSPACE_JS.index("async function loadDir(")]
     load_dir = _extract_async_function(WORKSPACE_JS, "loadDir")
     script = f"""
 const events=[];
@@ -68,6 +69,7 @@ function syncTerminalButton(){{events.push(['terminal',S.session.workspace]);}}
 function showToast(message,duration,kind){{events.push(['toast',message,duration,kind]);}}
 function t(key,path){{return key+':'+path;}}
 function _refreshGitBadge(){{}}
+{paging}
 {load_dir}
 (async()=>{{
   await loadDir('.');
@@ -93,6 +95,7 @@ function _refreshGitBadge(){{}}
 
 @pytest.mark.skipif(NODE is None, reason="node is required")
 def test_explicit_workspace_switch_invalidates_an_inflight_recovery_response():
+    paging = WORKSPACE_JS[WORKSPACE_JS.index("const _dirListCursors="):WORKSPACE_JS.index("async function loadDir(")]
     load_dir = _extract_async_function(WORKSPACE_JS, "loadDir")
     switch_workspace = _extract_async_function(PANELS_JS, "switchToWorkspace")
     script = f"""
@@ -134,6 +137,7 @@ function setStatus(message){{events.push(['status',message]);}}
 function getWorkspaceFriendlyName(path){{return path;}}
 function $(id){{return null;}}
 let _currentPanel='workspace';
+{paging}
 {load_dir}
 {switch_workspace}
 (async()=>{{

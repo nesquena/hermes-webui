@@ -11,6 +11,10 @@ silently regress:
     reduced-motion fallback, and dark-mode tokens.
 """
 import re
+import shutil
+import subprocess
+
+import pytest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).parent.parent.resolve()
@@ -365,12 +369,31 @@ class TestSwitchRaceGuards:
         assert bump_idx < wsskel_idx, (
             "the unconditional bump must precede the panel-gated showWorkspaceTreeSkeleton"
         )
-        # loadDir captures + re-checks the generation after BOTH awaited /api/list points
-        ld = WORKSPACE[WORKSPACE.index("async function loadDir("):]
-        ld = ld[: ld.index("\nfunction refreshWorkspacePanel(")]
-        assert "const treeGen=_wsTreeGen" in ld, "loadDir must capture the tree generation at call time"
-        assert ld.count("treeGen!==_wsTreeGen") >= 2, (
-            "loadDir must re-check the tree generation after BOTH awaited /api/list points "
-            "(root render + expanded-dirs prefetch) and discard stale renders"
-        )
+        node = shutil.which('node')
+        if not node:
+            pytest.skip('Node is unavailable')
+        functions = WORKSPACE[WORKSPACE.index('const _dirListCursors='):WORKSPACE.index('function refreshWorkspacePanel(')]
+        script = """
+const S={session:{session_id:'same'},_dirCache:{},entries:[],_expandedDirs:new Set(['folder'])};
+let _wsTreeGen=0, release, calls=0, renders=0;
+function _restoreExpandedDirs(){}
+function _workspaceRouteForPath(path){return path;}
+function api(){calls++;if(calls===1&&scenario==='expanded')return Promise.resolve({entries:[{path:'root'}]});return new Promise(resolve=>{release=resolve;});}
+function renderBreadcrumb(){renders++;}
+function renderFileTree(){renders++;}
+function _workspaceEscapeGrantForPath(){return null;}
+""" + functions + """
+(async()=>{
+  const pending=loadDir('.');
+  while(!release) await Promise.resolve();
+  const before=renders;
+  if(scenario==='session') S.session={session_id:'new'}; else _wsTreeGen++;
+  release({entries:[{path:'stale'}]});
+  await pending;
+  if(renders!==before||S._dirCache.folder||scenario!=='expanded'&&S.entries.length) throw Error('stale profile response was published');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        for scenario in ('root', 'expanded', 'session'):
+            result = subprocess.run([node, '-e', "const scenario=" + repr(scenario) + ";\n" + script], capture_output=True, text=True, timeout=15)
+            assert result.returncode == 0, result.stderr
 
