@@ -151,7 +151,6 @@ def test_unrelated_variables_pass_through(monkeypatch, tmp_path):
     for name, value in passthrough.items():
         assert env.get(name) == value
     assert env["PATH"] == os.environ["PATH"]
-    assert env["HOME"] == str(tmp_path / "home")
 
 
 def test_extra_is_applied_last_and_derived_paths_follow_it(monkeypatch, tmp_path):
@@ -215,9 +214,146 @@ def test_inherit_restricts_the_base_and_never_readmits_overrides(monkeypatch, tm
 
     assert env["PATH"] == os.environ["PATH"]
     assert "UNRELATED_GATE_KNOB" not in env
-    assert "HOME" not in env
+    assert env["HOME"] == str(tmp_path / "state" / "home")
     assert "HERMES_CONFIG_PATH" not in env
     assert MARKER not in env["HERMES_HOME"]
+
+
+@pytest.mark.parametrize("name", [
+    "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AZURE_ANTHROPIC_KEY", "AZURE_CLIENT_SECRET",
+    "MSI_SECRET", "GITHUB_TOKEN", "SMTP_PASSWORD", "openai_api_key",
+])
+def test_credentials_without_the_api_key_suffix_are_removed(monkeypatch, tmp_path, name):
+    monkeypatch.setenv(name, MARKER)
+    env = browser_child_env(tmp_path / "state")
+    assert name not in env
+    assert MARKER not in env.values()
+    # extra= stays the explicit way to hand one to the child
+    assert browser_child_env(tmp_path / "state", extra={name: "explicit"})[name] == "explicit"
+
+
+def test_credential_rule_matches_whole_words_only(monkeypatch, tmp_path):
+    names = ("TOKENIZERS_PARALLELISM", "PYTHON_KEYRING_BACKEND", "MONKEY_PATCH")
+    for name in names:
+        monkeypatch.setenv(name, "1")
+    env = browser_child_env(tmp_path / "state")
+    assert all(env.get(name) == "1" for name in names)
+
+
+_CREDENTIAL_PROBE = r"""
+import json, os
+from pathlib import Path
+from api.profiles import _profile_secret_env_names
+print("PROBE " + json.dumps(sorted(_profile_secret_env_names(Path(os.environ["HERMES_HOME"])))))
+"""
+
+
+def test_every_credential_the_server_scrubs_is_removed(monkeypatch, tmp_path):
+    """The server's own credential list (api/profiles.py), not a copy of it."""
+    probe_env = browser_child_env(tmp_path / "probe")
+    proc = subprocess.run(
+        [sys.executable, "-c", _CREDENTIAL_PROBE],
+        cwd=REPO_ROOT, env=probe_env, capture_output=True, text=True, timeout=180,
+    )
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    lines = [line for line in proc.stdout.splitlines() if line.startswith("PROBE ")]
+    names = json.loads(lines[-1][len("PROBE "):])
+    assert {"ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_ACCESS_KEY_ID", "OPENAI_API_KEY"} <= set(names)
+    for name in names:
+        monkeypatch.setenv(name, MARKER)
+
+    env = browser_child_env(tmp_path / "state")
+
+    assert not sorted(k for k, v in env.items() if v == MARKER)
+
+
+def test_home_is_pinned_inside_state_dir_unless_the_gate_opts_out(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path / "operator-home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "operator-home"))
+    state = tmp_path / "state"
+
+    env = browser_child_env(state)
+    assert env["HOME"] == env["USERPROFILE"] == str(state / "home")
+    assert browser_child_env(state, extra={"HOME": str(state)})["HOME"] == str(state)
+
+    inherited = browser_child_env(state, isolate_home=False)
+    assert inherited["HOME"] == inherited["USERPROFILE"] == str(tmp_path / "operator-home")
+
+
+def test_agent_dir_gets_a_stub_but_a_gates_own_agent_is_kept(tmp_path):
+    env = browser_child_env(tmp_path / "state")
+    stub = Path(env["HERMES_WEBUI_AGENT_DIR"]) / "run_agent.py"
+    assert stub.is_file()
+
+    own_dir = tmp_path / "own" / "agent"
+    own_dir.mkdir(parents=True)
+    (own_dir / "run_agent.py").write_text("GATE_AGENT = 1\n", encoding="utf-8")
+    browser_child_env(tmp_path / "own", extra={"HERMES_WEBUI_AGENT_DIR": str(own_dir)})
+    assert (own_dir / "run_agent.py").read_text(encoding="utf-8") == "GATE_AGENT = 1\n"
+
+    env = browser_child_env(tmp_path / "none", agent_stub=False)
+    assert not Path(env["HERMES_WEBUI_AGENT_DIR"]).exists()
+
+
+_AGENT_PROBE = r"""
+import json
+import api.config as c
+import run_agent
+print("PROBE " + json.dumps({"agent_dir": str(c._AGENT_DIR), "run_agent": run_agent.__file__}))
+"""
+
+
+def test_agent_free_gate_never_loads_the_operators_agent(monkeypatch, tmp_path):
+    """An Agent installed under the operator's real HOME must not be the child's Agent."""
+    operator_home = tmp_path / "operator-home"
+    loaded = tmp_path / "operator-agent-loaded"
+    operator_agent = operator_home / ".hermes" / "hermes-agent"
+    operator_agent.mkdir(parents=True)
+    (operator_agent / "run_agent.py").write_text(
+        f"from pathlib import Path\nPath({str(loaded)!r}).write_text('loaded')\n", encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(operator_home))
+    monkeypatch.setenv("USERPROFILE", str(operator_home))
+    state = tmp_path / "state"
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _AGENT_PROBE],
+        cwd=REPO_ROOT, env=browser_child_env(state), capture_output=True, text=True, timeout=180,
+    )
+
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    lines = [line for line in proc.stdout.splitlines() if line.startswith("PROBE ")]
+    probe = json.loads(lines[-1][len("PROBE "):])
+    assert not loaded.exists(), "the child imported the operator's Agent"
+    assert _inside(probe["agent_dir"], state), probe
+    assert _inside(probe["run_agent"], state), probe
+
+
+def test_agent_free_gate_never_imports_an_agent_on_pythonpath(monkeypatch, tmp_path):
+    """api.config appends the Agent dir to sys.path, after PYTHONPATH entries."""
+    loaded = tmp_path / "operator-agent-loaded"
+    operator_agent = tmp_path / "operator-agent"
+    operator_agent.mkdir()
+    (operator_agent / "run_agent.py").write_text(
+        f"from pathlib import Path\nPath({str(loaded)!r}).write_text('loaded')\n", encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(operator_agent))
+    state = tmp_path / "state"
+
+    env = browser_child_env(state)
+    proc = subprocess.run(
+        [sys.executable, "-c", _AGENT_PROBE],
+        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=180,
+    )
+
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    lines = [line for line in proc.stdout.splitlines() if line.startswith("PROBE ")]
+    probe = json.loads(lines[-1][len("PROBE "):])
+    assert not loaded.exists(), "the child imported the Agent on the operator's PYTHONPATH"
+    assert _inside(probe["run_agent"], state), probe
+    assert browser_child_env(state, extra={"PYTHONPATH": str(state)})["PYTHONPATH"] == str(state)
 
 
 def test_helper_never_mutates_os_environ(monkeypatch, tmp_path):
