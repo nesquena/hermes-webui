@@ -1,6 +1,7 @@
 """Session-list cache helpers extracted from api.routes."""
 
 import copy
+import logging
 import os
 import re
 import threading
@@ -15,6 +16,8 @@ from api.models import (
     _active_stream_ids,
 )
 from api.profiles import _profiles_match
+
+logger = logging.getLogger(__name__)
 
 
 # Cron session ids are ``cron_{job_id}_{run_timestamp}`` where the run
@@ -48,7 +51,16 @@ _SESSIONS_CACHE_WAIT_SECONDS = 0.25
 _SESSIONS_CACHE_STALE_WAIT_SECONDS = 0.10
 _SESSIONS_CACHE: OrderedDict[tuple, tuple[float, tuple, dict]] = OrderedDict()
 _SESSIONS_CACHE_LOCK = threading.RLock()
-_SESSIONS_CACHE_INFLIGHT: dict[tuple, threading.Event] = {}
+# #9493: value is ``(event, claimed_at_monotonic)``. The timestamp is the
+# rebuild LEASE: an owner that never reaches ``_session_list_cache_done`` (its
+# builder never returned, or its request thread died) would otherwise pin the
+# marker forever and ``inflight_rebuilds`` would only grow. A claim that finds a
+# lease older than this takes ownership with a fresh event, so the marker always
+# drains and the next request can rebuild again. Kept far above any legitimate
+# build (the builder's reconcile walk is budgeted separately, see
+# ``api.models._sidebar_reconcile_budget_seconds``).
+_SESSIONS_CACHE_INFLIGHT_LEASE_SECONDS = 300.0
+_SESSIONS_CACHE_INFLIGHT: dict[tuple, tuple[threading.Event, float]] = {}
 _SESSIONS_CACHE_GLOBAL_INVALIDATION_VERSION = 0
 _SESSIONS_CACHE_ALL_PROFILES_INVALIDATION_VERSION = 0
 _SESSIONS_CACHE_PROFILE_INVALIDATION_VERSION: dict[str, int] = {}
@@ -838,20 +850,32 @@ def _session_list_runtime_sort_key(row: dict) -> tuple[int, float]:
 
 
 def _session_list_cache_claim_rebuild(key: tuple) -> tuple[threading.Event, bool]:
+    now = time.monotonic()
     with _SESSIONS_CACHE_LOCK:
         current = _SESSIONS_CACHE_INFLIGHT.get(key)
         if current is not None:
-            return current, False
+            event, claimed_at = current
+            if (now - claimed_at) < _SESSIONS_CACHE_INFLIGHT_LEASE_SECONDS:
+                return event, False
+            # #9493: abandoned lease. The owner never reached done() (builder
+            # hung or the request thread died), so reclaiming here is what keeps
+            # the marker from ratcheting forever. The old event is replaced, so
+            # the old owner's done() will not pop the new claim.
+            logger.warning(
+                "session-list cache rebuild lease expired after %.1fs; reclaiming key %r",
+                now - claimed_at,
+                key,
+            )
         event = threading.Event()
-        _SESSIONS_CACHE_INFLIGHT[key] = event
+        _SESSIONS_CACHE_INFLIGHT[key] = (event, now)
         return event, True
 
 
 def _session_list_cache_done(key: tuple, event: threading.Event | None) -> None:
+    if event is None:
+        return
     with _SESSIONS_CACHE_LOCK:
-        if event is None:
-            return
-        if _SESSIONS_CACHE_INFLIGHT.get(key) is event:
+        current = _SESSIONS_CACHE_INFLIGHT.get(key)
+        if current is not None and current[0] is event:
             _SESSIONS_CACHE_INFLIGHT.pop(key, None)
-    if event is not None:
-        event.set()
+    event.set()
