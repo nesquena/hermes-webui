@@ -3051,7 +3051,40 @@ function _kanbanRenderBoard(){
     board.innerHTML = unfilteredTotal > 0 ? _kanbanHiddenByFiltersHtml() : _kanbanEmptyBoardHtml();
     return;
   }
+  const scroll = _kanbanScrollSnapshot(board);
   board.innerHTML = _kanbanLanesByProfile ? _kanbanRenderProfileLanes(columns) : columns.map(_kanbanRenderColumn).join('');
+  _kanbanRestoreScroll(board, scroll);
+}
+
+// A re-render replaces every lane board and column body, so carry each
+// scroller's position across the swap: a live update must not move the reader (#9446).
+function _kanbanScrollKey(el){
+  const lane = el.closest('[data-kanban-lane]');
+  const col = el.closest('[data-kanban-status]');
+  return [el.classList.contains('kanban-column-body') ? 'col' : 'lane', lane ? lane.dataset.kanbanLane : '', col ? col.dataset.kanbanStatus : ''].join('\u0000');
+}
+
+// Offsets belong to one profile's board; another profile or board starts at the origin.
+function _kanbanScrollScope(){
+  return [(typeof S !== 'undefined' && S && S.activeProfile) || 'default', _kanbanCurrentBoard || 'default'].join('\u0000');
+}
+
+function _kanbanScrollSnapshot(board){
+  const scope = _kanbanScrollScope();
+  if (board.dataset.kanbanScrollScope !== scope) return {scope, pos: new Map([['', [0, 0]]])};
+  const pos = new Map([['', [board.scrollLeft, board.scrollTop]]]);
+  board.querySelectorAll('.kanban-board-in-lane, .kanban-column-body').forEach(el => {
+    if (el.scrollLeft || el.scrollTop) pos.set(_kanbanScrollKey(el), [el.scrollLeft, el.scrollTop]);
+  });
+  return {scope, pos};
+}
+
+function _kanbanRestoreScroll(board, snap){
+  board.dataset.kanbanScrollScope = snap.scope;
+  [board, ...board.querySelectorAll('.kanban-board-in-lane, .kanban-column-body')].forEach(el => {
+    const pos = snap.pos.get(el === board ? '' : _kanbanScrollKey(el));
+    if (pos) { el.scrollLeft = pos[0]; el.scrollTop = pos[1]; }
+  });
 }
 
 function _kanbanCard(task, status){
@@ -3189,9 +3222,11 @@ async function loadKanban(animate){
     // tab archived the previous board, /boards can fall back to default instead
     // of leaving config/board pinned to a ghost slug.
     await loadKanbanBoards();
+    const requestScope = _kanbanScrollScope();
     const config = await api('/api/kanban/config' + _kanbanBoardQuery());
     let assignees = null;
     try { assignees = await api('/api/kanban/assignees' + _kanbanBoardQuery()); } catch(e) { assignees = null; }
+    if (requestScope !== _kanbanScrollScope()) return;
     _kanbanApplyConfigDefaults(config);
     const filters = _kanbanCurrentFilters();
     const params = new URLSearchParams();
@@ -3202,6 +3237,7 @@ async function loadKanban(animate){
     if (_kanbanCurrentBoard) params.set('board', _kanbanCurrentBoard);
     const path = '/api/kanban/board' + (params.toString() ? '?' + params.toString() : '');
     const data = await api(path);
+    if (requestScope !== _kanbanScrollScope()) return;
     if (data && data.changed === false && _kanbanBoard) { _kanbanRenderBoard(); return; }
     _kanbanBoard = data || {columns: []};
     if ((!_kanbanBoard.columns || !_kanbanBoard.columns.length) && config && config.columns) {
@@ -3218,6 +3254,7 @@ async function loadKanban(animate){
     _kanbanSetSelectOptions($('kanbanAssigneeFilter'), _kanbanBoard.assignees || (assignees && assignees.assignees) || (config && config.assignees), 'kanban_all_assignees');
     _kanbanSetSelectOptions($('kanbanTenantFilter'), _kanbanBoard.tenants, 'kanban_all_tenants');
     await loadKanbanStats();
+    if (requestScope !== _kanbanScrollScope()) return;
     // Note: PR #1828 (v0.51.20) moved the boards refresh to the start of
     // loadKanban() so the active board is resolved BEFORE board-scoped
     // requests fire. The previous tail-of-function refresh has been removed
@@ -3257,7 +3294,7 @@ async function refreshKanbanEvents(){
     const events = await api(eventsEndpoint + _kanbanBoardQuery({since: _kanbanLatestEventId}));
     if (events && Array.isArray(events.events) && events.events.length) {
       _kanbanLatestEventId = Number(events.latest_event_id || events.cursor || _kanbanLatestEventId);
-      await loadKanban(true);
+      await loadKanban();
       if (_kanbanCurrentTaskId && events.events.some(ev => ev.task_id === _kanbanCurrentTaskId)) await loadKanbanTask(_kanbanCurrentTaskId);
     }
   } catch(e) { /* polling should not spam toasts */ }
@@ -3338,7 +3375,7 @@ function _scheduleKanbanRefresh(events){
     _kanbanRefreshPendingTaskIds.clear();
     if (_currentPanel !== 'kanban') return;
     try {
-      await loadKanban(true);
+      await loadKanban();
       if (_kanbanCurrentTaskId && taskIds.includes(_kanbanCurrentTaskId)) {
         await loadKanbanTask(_kanbanCurrentTaskId);
       }
@@ -4415,7 +4452,20 @@ async function loadKanbanBoards(){
   } else if (saved) {
     _kanbanSetSavedBoard('default');
   }
+  const board = $('kanbanBoard');
+  const previousScope = board && board.dataset.kanbanScrollScope;
   _kanbanCurrentBoard = (active === 'default') ? null : active;
+  // An archived board or another tab's selection can change the destination
+  // during a live refresh. Retire the old controls before the next await.
+  if (previousScope && previousScope !== _kanbanScrollScope()) {
+    _kanbanBoard = null;
+    _kanbanLatestEventId = 0;
+    closeKanbanTaskDetail();
+    board.innerHTML = '';
+    const list = $('kanbanList');
+    if (list) list.innerHTML = '';
+    delete board.dataset.kanbanScrollScope;
+  }
   // Keep the switcher visible because it is also the default-board settings path.
   switcher.hidden = false;
   // Update the toggle label/icon
