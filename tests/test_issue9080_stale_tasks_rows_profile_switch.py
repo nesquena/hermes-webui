@@ -124,6 +124,7 @@ let _currentCronDetailKey = '';
 let _cronDetailRefreshKey = null;
 let _cronMode = 'empty';
 let _cronModelPickerTouched = false;
+let _cronFormTouched = new Set();
 let _cronSelectedSkills = [];
 let _cronSkillsCache = null;
 let _cronList = null;

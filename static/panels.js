@@ -26,6 +26,7 @@ let _currentCronDetailKey = '';
 let _cronMode = 'empty'; // 'empty' | 'read' | 'create' | 'edit'
 let _cronPreFormDetail = null; // snapshot of prior selection when entering a form
 let _cronModelPickerTouched = false; // true once the user changes the model picker in the current form
+let _cronFormTouched = new Set(); // edit-form fields the user changed in the current form (#9403)
 let _showAllCronProfiles = false;
 let _cronOtherProfileCount = 0;
 let _currentWorkspaceDetail = null; // { path, name, is_default }
@@ -1884,6 +1885,7 @@ function duplicateCurrentCron(){
   if (typeof switchPanel === 'function' && _currentPanel !== 'tasks') switchPanel('tasks');
   _cronPreFormDetail = { ...job };
   _cronModelPickerTouched = false;
+  _cronFormTouched = new Set();
   _editingCronId = null;
   _cronMode = 'create';
   _cronIsDuplicate = true;
@@ -1941,6 +1943,7 @@ function openCronCreate(){
   if (typeof switchPanel === 'function' && _currentPanel !== 'tasks') switchPanel('tasks');
   _cronPreFormDetail = _currentCronDetail ? { ..._currentCronDetail } : null;
   _cronModelPickerTouched = false;
+  _cronFormTouched = new Set();
   _editingCronId = null;
   _cronMode = 'create';
   _cronIsDuplicate = false;
@@ -1959,6 +1962,7 @@ function openCronEdit(job){
   if (!job) return;
   _cronPreFormDetail = { ...job };
   _cronModelPickerTouched = false;
+  _cronFormTouched = new Set();
   _editingCronId = job.id;
   _cronMode = 'edit';
   _cronSelectedSkills = Array.isArray(job.skills) ? [...job.skills] : [];
@@ -2112,6 +2116,7 @@ function _renderCronForm({ name, schedule, prompt, deliver, profile, toast_notif
   _populateCronFormModelSelect(model, provider, isNoAgent);
   if (!isNoAgent) _renderCronSkillTags();
   _initCronSchedulePresetControls();
+  _bindCronFormTouched(body.querySelector('form.detail-form'));
   const focusEl = $('cronFormName');
   if (focusEl) focusEl.focus();
 }
@@ -2307,6 +2312,76 @@ function _cronProviderForClear(prevDetail, pickerTouched) {
   return (prev.model == null) ? prev.provider : null;
 }
 
+// #9403: which edit-form field a control belongs to. The schedule preset
+// controls (time, weekday, ...) all write the one schedule field.
+function _cronFormFieldForControl(id) {
+  if (!id) return null;
+  if (id.startsWith('cronFormSchedule')) return 'schedule';
+  return {
+    cronFormName: 'name',
+    cronFormPrompt: 'prompt',
+    cronFormDeliver: 'deliver',
+    cronFormProfile: 'profile',
+    cronFormToastNotifications: 'toast_notifications',
+    cronFormBadgeNotifications: 'badge_notifications',
+  }[id] || null;
+}
+
+function _bindCronFormTouched(form) {
+  if (!form) return;
+  const mark = (e) => {
+    const field = _cronFormFieldForControl(e.target && e.target.id);
+    if (field) _cronFormTouched.add(field);
+  };
+  form.addEventListener('input', mark);
+  form.addEventListener('change', mark);
+}
+
+function _cronFormControlText(text, multiline) {
+  // The value a form control reports for stored text: a textarea turns CRLF and
+  // lone CR into LF, and a single-line input drops line breaks altogether.
+  const value = String(text || '').replace(/\r\n?/g, '\n');
+  return multiline ? value : value.replace(/\n/g, '');
+}
+
+function _cronEditChangedFields(updates, prevDetail, pickerTouched, touchedFields) {
+  // #9403: the edit form is filled once, when it opens, and update_job merges
+  // the body over the stored job field by field. Re-sending a field the user
+  // left alone would revert a change made meanwhile (`hermes cron edit`, the
+  // agent's cronjob tool, another tab), and re-sending `schedule` also moves
+  // next_run_at. Keep only the fields that differ from what the form opened with,
+  // compared as the controls show them: a stored `a\r\nb` prompt reads back from
+  // its textarea as `a\nb` without the user touching it.
+  const prev = prevDetail || {};
+  const opened = {
+    schedule: _cronFormControlText(_cronScheduleForEdit(prev), false).trim(),
+    profile: prev.profile || '',
+    toast_notifications: prev.toast_notifications !== false,
+    badge_notifications: prev.badge_notifications !== false,
+    prompt: _cronFormControlText(prev.prompt, true).trim(),
+    name: _cronFormControlText(prev.name, false).trim(),
+    deliver: prev.deliver || 'local',
+  };
+  // A field the user edited in this form is always sent, even when it ends up
+  // equal to the opened value: the user chose it, so it must win over a change
+  // made elsewhere, including on a later save from the same form.
+  const touched = touchedFields || new Set();
+  const changed = {};
+  for (const [key, value] of Object.entries(updates)) {
+    if (key === 'model' || key === 'provider') continue;
+    if (!(key in opened) || touched.has(key) || value !== opened[key]) changed[key] = value;
+  }
+  // model and provider are one choice: send both, and only when the user
+  // changed the picker. The picker restores a saved model in its own spelling
+  // (`@openai:gpt-5` -> `gpt-5`, canonical aliases), so comparing its value with
+  // the saved pair would resend an untouched model over a newer one.
+  if (pickerTouched && ('model' in updates || 'provider' in updates)) {
+    changed.model = updates.model || null;
+    changed.provider = updates.provider || null;
+  }
+  return changed;
+}
+
 async function saveCronForm(){
   const nameEl=$('cronFormName');
   const schEl=$('cronFormSchedule');
@@ -2407,7 +2482,7 @@ async function saveCronForm(){
         // else: select not yet populated — omit model/provider to preserve saved value
       }
       const editedId = _editingCronId;
-      await api('/api/crons/update', {method:'POST', body: JSON.stringify(updates)});
+      await api('/api/crons/update', {method:'POST', body: JSON.stringify(_cronEditChangedFields(updates, _cronPreFormDetail, _cronModelPickerTouched, _cronFormTouched))});
       showToast(t('cron_job_updated'));
       const saveViewCurrent = formStillCurrent();
       if (!saveViewCurrent && _currentPanel !== 'tasks') return;
