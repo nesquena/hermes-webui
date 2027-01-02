@@ -2442,8 +2442,9 @@ async function saveCronForm(){
       body.model = _cronModelBareName(_cronPreFormDetail.model, _cronPreFormDetail.provider) || null;
       body.provider = _cronPreFormDetail.provider || null;
     }
+    const duplicateSubmission = body.enabled === false;
     const res = await api('/api/crons/create',{method:'POST',body:JSON.stringify(body)});
-    showToast(t('cron_job_created'));
+    showToast(t(duplicateSubmission ? 'cron_duplicated' : 'cron_job_created'));
     const newId = res && (res.id || (res.job && res.job.id));
     const saveViewCurrent = formStillCurrent();
     if (!saveViewCurrent && _currentPanel !== 'tasks') return;
