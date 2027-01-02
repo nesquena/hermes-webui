@@ -3715,6 +3715,7 @@ def _run_gateway_chat_streaming(
             display = merge_session_messages_append_only(
                 previous_messages,
                 display_context,
+                session_id=getattr(s, "session_id", None),
             )
             try:
                 from api.streaming import _merge_display_messages_after_agent_result

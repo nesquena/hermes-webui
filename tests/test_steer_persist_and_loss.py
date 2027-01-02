@@ -25,21 +25,42 @@ STEER LOSS
            undelivered steers survive until handled or deleted.
 """
 
+import threading
+
 from api.streaming import _merge_display_messages_after_agent_result, _handoff_pending_steers
 
 
 class _FakePart:
-    def __init__(self, text): self.text = text
+    def __init__(self, text, ticket=None, voice=None, steer_id=None, session_id=None):
+        self.text = text
+        self.ticket = ticket
+        self.voice = voice
+        self.steer_id = steer_id
+        self.session_id = session_id
+
+    def _replace(self, **changes):
+        values = {
+            "text": self.text, "ticket": self.ticket, "voice": self.voice,
+            "steer_id": self.steer_id, "session_id": self.session_id,
+        }
+        values.update(changes)
+        return _FakePart(**values)
 
 
 class _FakeAgent:
     def __init__(self):
         self._pending_steer_parts = []
         self._pending_steer = None
+        self._pending_steer_lock = threading.Lock()
         self.received = []
-    def steer(self, text):
+
+    def steer(self, text, *, ticket=None, voice=None, steer_id=None, session_id=None):
+        if steer_id is not None and session_id is None:
+            raise ValueError("session_id is required")
         self.received.append(text)
-        self._pending_steer_parts.append(_FakePart(text))
+        self._pending_steer_parts.append(
+            _FakePart(text, ticket, voice, steer_id, session_id)
+        )
         self._pending_steer = "\n".join(p.text for p in self._pending_steer_parts) or None
         return True
 
@@ -50,120 +71,111 @@ def test_steer_handoff_moves_pending_to_new_agent():
     old = _FakeAgent()
     old.steer("what time is it pacific time?")
     new = _FakeAgent()
-    assert _handoff_pending_steers(old, new) == 1
+    assert _handoff_pending_steers(old, new, "sess-1") == 1
     assert new.received == ["what time is it pacific time?"]
     assert old._pending_steer_parts == [] and old._pending_steer is None
     # Same-agent and empty-queue cases are no-ops.
-    assert _handoff_pending_steers(new, new) == 0
-    assert _handoff_pending_steers(_FakeAgent(), new) == 0
-    # _register_agent_if_current must call the real function.
+    assert _handoff_pending_steers(new, new, "sess-1") == 0
+    assert _handoff_pending_steers(_FakeAgent(), new, "sess-1") == 0
+    # _register_agent_if_current must call the real function with its owner.
     import pathlib
     src = pathlib.Path(__file__).parent.parent.joinpath("api/streaming.py").read_text()
     reg = src[src.index("def _register_agent_if_current"):src.index("def _agent_can_invoke")]
-    assert "_handoff_pending_steers(_old_agent, candidate)" in reg
+    assert "_handoff_pending_steers(_old_agent, candidate, session_id)" in reg
+
+
+def _steer_row(content, timestamp, steer_id, session_id="sess-1"):
+    return {
+        "role": "user", "content": content, "display_kind": "steer",
+        "timestamp": timestamp, "session_id": session_id, "steer_id": steer_id,
+    }
 
 
 def test_merge_stamps_steer_id_and_drops_by_id():
-    # Acceptance records stamp steer_id onto the row once; deletion then
-    # matches by id, not text — whitespace/case differences cannot escape.
     previous = [
         {"role": "user", "content": "prompt one", "timestamp": 1},
-        {"role": "user", "content": "continue  now", "display_kind": "steer", "timestamp": 3},
+        _steer_row("continue  now", 3, "steer-1"),
     ]
     result = list(previous) + [{"role": "assistant", "content": "answer", "timestamp": 4}]
     merged = _merge_display_messages_after_agent_result(
         previous, previous, result, "prompt one",
-        deleted_steers=["sess-1:steer-1"],
-        steer_ids=[{"steer_id": "steer-1", "text": "continue now"}],
-        session_id="sess-1")
-    steers = [m for m in merged if m.get("display_kind") == "steer"]
-    assert len(steers) == 0, "deleted by id must drop the stamped row"
-    # Dual key: another session's deletion must not drop this session's row.
+        deleted_steers=["sess-1:steer-1"], session_id="sess-1",
+    )
+    assert not [m for m in merged if m.get("display_kind") == "steer"]
+
+    # The same bare ID in another session must not match this deletion.
     merged_other = _merge_display_messages_after_agent_result(
         list(previous), list(previous), list(result), "prompt one",
-        deleted_steers=["other-sess:steer-1"],
-        steer_ids=[{"steer_id": "steer-1", "text": "continue now"}],
-        session_id="sess-1")
-    assert len([m for m in merged_other if m.get("display_kind") == "steer"]) == 1, (
-        "session_id:steer_id must not match across sessions"
+        deleted_steers=["other-sess:steer-1"], session_id="sess-1",
     )
+    assert len([m for m in merged_other if m.get("display_kind") == "steer"]) == 1
 
 
 def test_merge_stamps_candidate_steer_before_deleted_id_filter():
     previous = [{"role": "user", "content": "prompt", "timestamp": 1}]
-    candidate = {
-        "role": "user", "content": "continue", "display_kind": "steer", "timestamp": 3,
-    }
+    candidate = _steer_row("continue", 3, "steer-1")
     result = previous + [candidate, dict(candidate), {"role": "assistant", "content": "answer", "timestamp": 4}]
     merged = _merge_display_messages_after_agent_result(
         previous, previous, result, "prompt",
-        deleted_steers=["sess-1:1"],
-        steer_ids=[{"steer_id": "1", "text": "continue"}],
-        session_id="sess-1",
+        deleted_steers=["sess-1:steer-1"], session_id="sess-1",
     )
     assert not [m for m in merged if m.get("display_kind") == "steer"], merged
 
 
 def test_merge_consumes_duplicate_steer_ids_in_transcript_order():
     previous = [
-        {"role": "user", "content": "continue", "display_kind": "steer", "timestamp": 3},
-        {"role": "user", "content": "continue", "display_kind": "steer", "timestamp": 5},
-        {"role": "user", "content": "continue", "display_kind": "steer", "timestamp": 7},
+        _steer_row("continue", 3, "steer-1"),
+        _steer_row("continue", 5, "steer-2"),
+        _steer_row("continue", 7, "steer-3"),
     ]
     result = previous + [{"role": "assistant", "content": "answer", "timestamp": 6}]
     merged = _merge_display_messages_after_agent_result(
         previous, previous, result, "prompt",
-        deleted_steers=["sess-1:2"],
-        steer_ids=[
-            {"steer_id": "1", "text": "continue"},
-            {"steer_id": "2", "text": "continue"},
-            {"steer_id": "3", "text": "continue"},
-        ],
-        session_id="sess-1",
+        deleted_steers=["sess-1:steer-2"], session_id="sess-1",
     )
     steers = [m for m in merged if m.get("display_kind") == "steer"]
-    assert len(steers) == 2, merged
     assert [m["timestamp"] for m in steers] == [3, 7], merged
-    assert [m["steer_id"] for m in steers] == ["1", "3"], merged
+    assert [m["steer_id"] for m in steers] == ["steer-1", "steer-3"], merged
 
 
-def test_delete_only_drops_most_recent_identical_steer():
-    # Behavioral: two identical "continue" steers, one deleted — only
-    # the MOST RECENT occurrence drops; the earlier one stays.
+def test_delete_drops_only_the_matching_composite_identity():
     previous = [
         {"role": "user", "content": "prompt one", "timestamp": 1},
         {"role": "assistant", "content": "answer one", "timestamp": 2},
-        {"role": "user", "content": "continue", "display_kind": "steer", "timestamp": 3},
+        _steer_row("continue", 3, "steer-1"),
         {"role": "assistant", "content": "answer two", "timestamp": 4},
-        {"role": "user", "content": "continue", "display_kind": "steer", "timestamp": 5},
+        _steer_row("continue", 5, "steer-2"),
     ]
     result = list(previous) + [{"role": "assistant", "content": "answer three", "timestamp": 6}]
     merged = _merge_display_messages_after_agent_result(
         previous, previous, result, "prompt two",
-        deleted_steers=["continue"])
+        deleted_steers=["sess-1:steer-2"], session_id="sess-1",
+    )
     steers = [m for m in merged if m.get("display_kind") == "steer"]
-    assert len(steers) == 1, f"only the most recent identical steer drops: {steers}"
-    assert steers[0]["timestamp"] == 3, "the earlier identical steer must stay"
+    assert len(steers) == 1, steers
+    assert steers[0]["timestamp"] == 3
+    assert steers[0]["steer_id"] == "steer-1"
 
 
 def test_production_merge_dedupes_steer_and_keeps_order():
-    # Greptile P2: exercise the REAL merge function (not a Python
-    # re-implementation) so reverting the dedup/order fixes fails here.
+    steer = _steer_row("steer one", 3, "steer-1")
     previous = [
         {"role": "user", "content": "prompt one", "timestamp": 1},
         {"role": "assistant", "content": "answer one", "timestamp": 2},
-        {"role": "user", "content": "steer one", "display_kind": "steer", "timestamp": 3},
+        steer,
     ]
     result = [
         {"role": "user", "content": "prompt one", "timestamp": 1},
         {"role": "assistant", "content": "answer one", "timestamp": 2},
-        {"role": "user", "content": "steer one", "display_kind": "steer", "timestamp": 3},
+        dict(steer),
         {"role": "user", "content": "prompt two", "timestamp": 4},
     ]
     merged = _merge_display_messages_after_agent_result(
-        previous, previous, result, "prompt two")
-    assert merged.count({"role": "user", "content": "steer one",
-                        "display_kind": "steer", "timestamp": 3}) == 1
+        previous, previous, result, "prompt two", session_id="sess-1"
+    )
+    steers = [m for m in merged if m.get("display_kind") == "steer"]
+    assert len(steers) == 1
+    assert steers[0]["steer_id"] == "steer-1"
     contents = [m.get("content") for m in merged]
     assert contents.index("steer one") < contents.index("prompt two")
 

@@ -13048,6 +13048,7 @@ def _limited_webui_messages_for_display_with_sidecar(
     merged = merge_session_messages_append_only(
         sidecar_messages,
         state_db_messages,
+        session_id=getattr(session, "session_id", None),
         truncation_watermark=getattr(session, "truncation_watermark", None),
         truncation_boundary=getattr(session, "truncation_boundary", None),
         incoming_provenance="state_db",
@@ -13758,6 +13759,7 @@ def _merged_session_messages_for_display(session, cli_messages=None) -> list:
                 return merge_session_messages_append_only(
                     sidecar_messages,
                     cli_messages,
+                    session_id=getattr(session, "session_id", None),
                     truncation_watermark=getattr(session, "truncation_watermark", None),
                     truncation_boundary=getattr(session, "truncation_boundary", None),
                 )
@@ -17989,6 +17991,7 @@ def _handle_session_get(handler, parsed) -> bool:
                 _all_msgs = merge_session_messages_append_only(
                     sidecar_messages,
                     state_db_messages,
+                    session_id=getattr(s, "session_id", None),
                     truncation_watermark=getattr(s, "truncation_watermark", None),
                     truncation_boundary=getattr(s, "truncation_boundary", None),
                     incoming_provenance="state_db",
@@ -20254,6 +20257,69 @@ def _llm_update_summary(system_prompt: str, user_prompt: str, active_profile: st
         return str(result.get("final_response") or "").strip()
 
 
+def _handle_delete_steer(handler, body: dict, session_id):
+    """Delete one durable steer by its explicit ``session_id:steer_id`` pair."""
+    body = body or {}
+    try:
+        require(body, "session_id")
+        require(body, "steer_id")
+    except ValueError as e:
+        return bad(handler, str(e))
+    body_sid = str(body.get("session_id") or "").strip()
+    session_id = str(session_id or "").strip()
+    if not session_id or body_sid != session_id:
+        return bad(handler, "session_id required or mismatched")
+    if _session_is_subagent_view_only(session_id):
+        return bad(handler, "Subagent sessions are view-only", 400)
+    try:
+        s = get_session(session_id)
+    except KeyError:
+        return bad(handler, "Session not found", 404)
+    raw_steer_id = body.get("steer_id")
+    if raw_steer_id is None or isinstance(raw_steer_id, bool) or not str(raw_steer_id).strip():
+        return bad(handler, "steer_id required")
+    steer_id = str(raw_steer_id).strip()
+    with _get_session_agent_lock(session_id):
+        try:
+            s = _resolve_session_under_lock(session_id, s)
+        except KeyError:
+            s = None
+        if s is None:
+            return bad(handler, "Session not found", 404)
+        ds = list(getattr(s, "deleted_steers", None) or [])
+        dual_key = f"{session_id}:{steer_id}"
+
+        def _row_steer_key(message, session_id):
+            if not isinstance(message, dict) or not message.get("steer_id"):
+                return None
+            if session_id is None or not str(session_id).strip():
+                return None
+            owner = message.get("session_id") or message.get("_session_id") or session_id
+            return f"{owner}:{message.get('steer_id')}"
+
+        before = len(s.messages or [])
+        s.messages = [
+            message for message in (s.messages or [])
+            if _row_steer_key(message, session_id) != dual_key
+        ]
+        removed = before - len(s.messages or [])
+        if dual_key not in ds:
+            ds.append(dual_key)
+        s.deleted_steers = ds
+        s.save()
+        _publish_saved_session(session_id, s)
+        logger.info(
+            "delete-steer %s: removed %d row(s), steer_id=%r, deleted_steers=%d",
+            session_id, removed, steer_id, len(ds),
+        )
+    return j(handler, {
+        "ok": True,
+        "removed": removed,
+        "deleted_steers": list(getattr(s, "deleted_steers", None) or []),
+        "session": public_session_projection(s.compact() | {"messages": s.messages}),
+    })
+
+
 def handle_post(handler, parsed) -> bool:
     """Handle all POST routes. Returns True if handled, False for 404."""
     diag = RequestDiagnostics.maybe_start("POST", parsed.path, logger=logger, print_fn=getattr(handler, '_safe_webui_print', None))
@@ -22325,102 +22391,7 @@ def handle_post(handler, parsed) -> bool:
         )
 
     if parsed.path == "/api/session/delete-steer":
-        # Remove a delivered steer from the transcript (the database) and record
-        # its identity so the settlement merge does not re-append it. Replaces the
-        # frontend-only localStorage tombstone: the deletion is persisted in the
-        # session sidecar and syncs across every machine that loads this session.
-        # Body: {session_id, text}
-        try:
-            require(body, "session_id")
-            require(body, "text")
-        except ValueError as e:
-            return bad(handler, str(e))
-        if _session_is_subagent_view_only(body["session_id"]):
-            return bad(handler, "Subagent sessions are view-only", 400)
-        try:
-            s = get_session(body["session_id"])
-        except KeyError:
-            return bad(handler, "Session not found", 404)
-        raw = str(body.get("text") or "")
-        steer_id = str(body.get("steer_id") or "").strip() or None
-        # Normalize the same way the frontend does: strip the OOB marker and the
-        # workspace prefix, collapse whitespace, lowercase. This is the identity
-        # key stored in session.deleted_steers and matched by the merge.
-        from api.streaming import _steer_deleted_identity
-        # Single source of truth: the same normalization the settlement merge uses
-        # to drop deleted steers (api/streaming.py _steer_deleted_identity).
-        _norm_steer = _steer_deleted_identity
-        normalized = _norm_steer(raw)
-        if not normalized and not steer_id:
-            return bad(handler, "Empty steer text", 400)
-        with _get_session_agent_lock(body["session_id"]):
-            try:
-                s = _resolve_session_under_lock(body["session_id"], s)
-            except KeyError:
-                s = None
-            if s is None:
-                return bad(handler, "Session not found", 404)
-            # Select the row to remove. An explicit steer_id is authoritative:
-            # text fallback may select only an unsaved row without an ID, never
-            # an older completed row carrying a different ID.
-            ds = list(getattr(s, "deleted_steers", None) or [])
-            _dual_key = f"{body['session_id']}:{steer_id}" if steer_id else None
-            # A repeated request is idempotent; do not select the next older
-            # duplicate after the first request already recorded the deletion.
-            already_deleted = bool(
-                (_dual_key and _dual_key in ds)
-                or (normalized and normalized in ds)
-            )
-            _last_match_idx = None
-            if not already_deleted:
-                if steer_id:
-                    for _i, _m in enumerate(s.messages or []):
-                        if isinstance(_m, dict) and _m.get('steer_id') == steer_id:
-                            _last_match_idx = _i
-                if _last_match_idx is None and normalized:
-                    for _i, _m in enumerate(s.messages or []):
-                        if (
-                            isinstance(_m, dict)
-                            and _m.get("role") == "user"
-                            and (
-                                _m.get("display_kind") == "steer"
-                                or "[OUT-OF-BAND USER MESSAGE" in str(_m.get("content") or "")
-                            )
-                            and _norm_steer(_m.get("content")) == normalized
-                            and (not steer_id or not _m.get("steer_id"))
-                        ):
-                            _last_match_idx = _i
-            before = len(s.messages or [])
-            if _last_match_idx is not None:
-                s.messages = [
-                    m for _i, m in enumerate(s.messages or [])
-                    if _i != _last_match_idx
-                ]
-            removed = before - len(s.messages or [])
-            # Record the deletion so the merge skips it on the next settle —
-            # by the dual primary key session_id:steer_id when known,
-            # by normalized text otherwise.
-            _key = _dual_key or normalized
-            if _key and _key not in ds:
-                ds.append(_key)
-            s.deleted_steers = ds
-            s.save()
-            _publish_saved_session(body["session_id"], s)
-            logger.info(
-                "delete-steer %s: removed %d row(s), identity=%r, deleted_steers=%d",
-                body["session_id"], removed, normalized[:60], len(ds),
-            )
-        return j(
-            handler,
-            {
-                "ok": True,
-                "removed": removed,
-                "deleted_steers": list(getattr(s, "deleted_steers", None) or []),
-                "session": public_session_projection(
-                    s.compact() | {"messages": s.messages}
-                ),
-            },
-        )
+        return _handle_delete_steer(handler, body, body.get("session_id"))
 
     if parsed.path == "/api/session/heartbeat":
         # Persist the turn's processing heartbeat log (Prompt/Steer processing
@@ -22756,9 +22727,13 @@ def handle_post(handler, parsed) -> bool:
     if parsed.path == "/api/chat":
         return _handle_chat_sync(handler, body)
 
+    if parsed.path == "/api/session/import-pending-steers":
+        from api.streaming import _handle_legacy_pending_steer_import
+        return _handle_legacy_pending_steer_import(handler, body, body.get("session_id"))
+
     if parsed.path == "/api/chat/steer":
         from api.streaming import _handle_chat_steer
-        return _handle_chat_steer(handler, body)
+        return _handle_chat_steer(handler, body, body.get("session_id"))
 
     if parsed.path == "/api/terminal/start":
         return _handle_terminal_start(handler, body)

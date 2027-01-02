@@ -54,7 +54,7 @@ def _post_delete(monkeypatch, session, body):
 def test_delete_unsaved_steer_does_not_remove_completed_duplicate(monkeypatch):
     older = {
         "role": "user", "content": "continue", "display_kind": "steer",
-        "steer_id": "old", "timestamp": 1,
+        "session_id": "sess-1", "steer_id": "old", "timestamp": 1,
     }
     session = _Session([older])
     response = _post_delete(
@@ -71,11 +71,11 @@ def test_delete_unsaved_steer_does_not_remove_completed_duplicate(monkeypatch):
 def test_delete_retry_does_not_remove_next_older_duplicate(monkeypatch):
     older = {
         "role": "user", "content": "continue", "display_kind": "steer",
-        "steer_id": "old", "timestamp": 1,
+        "session_id": "sess-1", "steer_id": "old", "timestamp": 1,
     }
     pending = {
         "role": "user", "content": "continue", "display_kind": "steer",
-        "timestamp": 2,
+        "session_id": "sess-1", "steer_id": "new", "timestamp": 2,
     }
     session = _Session([older, pending])
     body = {"session_id": "sess-1", "text": "continue", "steer_id": "new"}

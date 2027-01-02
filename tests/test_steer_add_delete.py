@@ -36,6 +36,9 @@ def _run_node(source: str) -> dict:
 
 
 _FUNCS = [
+    "_steerCompositeKey",
+    "_newSteerId",
+    "_steerIsDeleted",
     "_steerPendingList",
     "_showSteerIndicator",
     "_removePendingSteerById",
@@ -125,36 +128,32 @@ def _delete_harness(ops_js: str) -> str:
 
 # --- add / delete lifecycle -------------------------------------------------
 
-def test_legacy_pending_entry_promotes_with_session_scoped_drain_flag():
-    """A legacy pending row has no sessionId; a drain flag keyed by the active
-    session must still promote it instead of leaving its stream row hidden."""
+def test_imported_pending_entry_promotes_with_session_scoped_drain_flag():
+    """An imported pending row and its drain flag share one session+ID identity."""
     m = _run_node(_steer_harness("""
-      window._steerPending.push({text:'Steer 1', permanent:false});
-      window._steerDrainPromoted = new Set(['sess-1|steer 1']);
-      S.messages.push({role:'user', content:'Steer 1', display_kind:'steer'});
+      window._steerPending.push({id:'steer-1',text:'Steer 1',sessionId:'sess-1',permanent:false});
+      window._steerDrainPromotedIds = new Set(['sess-1:steer-1']);
+      S.messages.push({role:'user', content:'Steer 1', display_kind:'steer', session_id:'sess-1', steer_id:'steer-1'});
       S.busy = true;
-      _steerIsRendered = () => true;
       _reappendSteerIndicator();
     """))
     assert m["pending"] == [], m
 
 
-def test_steer_add_dedupes_same_text():
-    """Adding the same steer text twice must yield ONE pending entry (the
-    optimistic + acceptance double-call must not double-display)."""
-    m = _run_node(_steer_harness(
-        "_showSteerIndicator('Steer 1'); _showSteerIndicator('Steer 1');"
-    ))
-    assert len(m["pending"]) == 1, (
-        f"same-text steer must dedupe to 1 entry, got {len(m['pending'])}"
-    )
+def test_acceptance_reuses_pending_entry_by_steer_id():
+    """Optimistic send plus acceptance for the same ID must not double-display."""
+    m = _run_node(_steer_harness("""
+      const first=_showSteerIndicator('Steer 1',{freshSend:true,sessionId:'sess-1'});
+      _showSteerIndicator('Steer 1',{fromAcceptance:true,sessionId:'sess-1',steerId:first.id});
+    """))
+    assert len(m["pending"]) == 1, m
     assert m["pending"][0]["text"] == "Steer 1"
 
 
 def test_steer_add_multiple_distinct():
     """Two distinct steers each get their own pending row."""
     m = _run_node(_steer_harness(
-        "_showSteerIndicator('Steer 1'); _showSteerIndicator('Steer 2');"
+        "_showSteerIndicator('Steer 1', {sessionId:'sess-1'}); _showSteerIndicator('Steer 2', {sessionId:'sess-1'});"
     ))
     assert len(m["pending"]) == 2
     assert [p["text"] for p in m["pending"]] == ["Steer 1", "Steer 2"]
@@ -162,7 +161,7 @@ def test_steer_add_multiple_distinct():
 
 def test_steer_add_records_session_owner():
     """Each pending steer carries the owning session id (cross-chat guard)."""
-    m = _run_node(_steer_harness("_showSteerIndicator('Steer 1');"))
+    m = _run_node(_steer_harness("_showSteerIndicator('Steer 1', {sessionId:'sess-1'});"))
     assert m["pending"][0]["sessionId"] == "sess-1"
 
 
@@ -170,26 +169,25 @@ def test_steer_delete_removes_by_id_and_tombstones():
     """Deleting a pending steer by id removes it and tombstones its text so a
     late acceptance cannot resurrect it."""
     ops = """
-    _showSteerIndicator('Steer 1');
-    _showSteerIndicator('Steer 2');
+    _showSteerIndicator('Steer 1', {sessionId:'sess-1'});
+    _showSteerIndicator('Steer 2', {sessionId:'sess-1'});
     const id1 = window._steerPending[0].id;
-    _removePendingSteerById(id1);
+    _removePendingSteerById(id1, 'sess-1');
+    _result={deletedId:id1};
     """
     m = _run_node(_steer_harness(ops))
     assert len(m["pending"]) == 1, f"delete should leave 1 steer, got {len(m['pending'])}"
     assert m["pending"][0]["text"] == "Steer 2"
-    assert "sess-1|steer 1" in m["tombstoned"], (
-        "deleted steer text must be tombstoned under its OWNING SESSION key "
-        "(P1 fix #5: a delete in chat A must not suppress the same text in chat B)"
-    )
+    assert f"sess-1:{m['result']['deletedId']}" in m["tombstoned"], m
+    assert not any("steer 1" in key for key in m["tombstoned"]), m
 
 
 def test_steer_remove_on_failure_drops_pending():
     """A steer whose delivery failed (upload error / empty text) is removed from
     the pending list, not left marked pending forever."""
     ops = """
-    _showSteerIndicator('Steer 1');
-    _removeSteerIndicator('Steer 1');
+    const entry = _showSteerIndicator('Steer 1', {sessionId:'sess-1'});
+    _removeSteerIndicator('sess-1', entry.id);
     """
     m = _run_node(_steer_harness(ops))
     assert len(m["pending"]) == 0, "a failed steer must be removed from pending"
@@ -198,8 +196,8 @@ def test_steer_remove_on_failure_drops_pending():
 def test_steer_mark_delivered_flags_entry():
     """Acceptance marks the already-pending steer delivered without re-adding it."""
     ops = """
-    _showSteerIndicator('Steer 1');
-    _markSteerDelivered('Steer 1');
+    const entry = _showSteerIndicator('Steer 1', {sessionId:'sess-1'});
+    _markSteerDelivered('sess-1', entry.id);
     """
     m = _run_node(_steer_harness(ops))
     assert len(m["pending"]) == 1
@@ -211,8 +209,8 @@ def test_drain_flag_scoped_to_session():
     'processing' with deletion locked (window._steerDrainPromoted is
     session-scoped)."""
     ops = """
-    window._steerPending.push({ text: 'steer 1', sessionId: 'chat-b', permanent: false });
-    window._steerDrainPromoted = new Set(['chat-a|steer 1']);
+    window._steerPending.push({ id:'steer-1', text: 'steer 1', sessionId: 'chat-b', permanent: false });
+    window._steerDrainPromotedIds = new Set(['chat-a:steer-1']);
     _renderPendingSteerArea();
     _result = { badgeState: window._steerBadgeState || null };
     """
@@ -225,24 +223,24 @@ def test_drain_flag_scoped_to_session():
 def test_reappend_does_not_promote_other_session_from_visible_chat():
     """Visible-chat DOM state must not promote another chat's pending steer."""
     ops = """
-    _showSteerIndicator('Chat A steer');
+    const entry = _showSteerIndicator('Chat A steer', {sessionId:'sess-1'});
     S.session.session_id='sess-2';
-    S.messages = [{ role: 'user', content: 'Chat A steer delivered' }];
-    window._steerDrainPromoted = new Set(['sess-1|chat a steer']);
+    S.messages = [{ role: 'user', content: 'Chat A steer delivered', session_id:'sess-1', steer_id:entry.id }];
+    window._steerDrainPromotedIds = new Set([`sess-1:${entry.id}`]);
     _reappendSteerIndicator();
     const awayPending = window._steerPending.filter(s => !s.permanent).length;
-    const awayFlags = Array.from(window._steerDrainPromoted);
+    const awayFlags = Array.from(window._steerDrainPromotedIds);
     S.session.session_id='sess-1';
     _reappendSteerIndicator();
     _result = {
       awayPending, awayFlags,
       backPending: window._steerPending.filter(s => !s.permanent).length,
-      backFlags: Array.from(window._steerDrainPromoted)
+      backFlags: Array.from(window._steerDrainPromotedIds)
     };
     """
     m = _run_node(_steer_harness(ops))
     assert m["result"]["awayPending"] == 1, m["result"]
-    assert m["result"]["awayFlags"] == ["sess-1|chat a steer"], m["result"]
+    assert len(m["result"]["awayFlags"]) == 1 and m["result"]["awayFlags"][0].startswith("sess-1:"), m["result"]
     assert m["result"]["backPending"] == 0, m["result"]
     assert m["result"]["backFlags"] == [], m["result"]
 
@@ -251,32 +249,30 @@ def test_leftover_cleanup_preserves_other_session_drain_flags():
     ops = """
     S.session.session_id = 'sess-2';
     window._steerPending = [
-      {id:'1', text:'same', sessionId:'sess-1', leftover:true, permanent:false},
-      {id:'1', text:'same', sessionId:'sess-2', permanent:false}
+      {id:'steer-1', text:'same', sessionId:'sess-1', leftover:true, permanent:false},
+      {id:'steer-1', text:'same', sessionId:'sess-2', permanent:false}
     ];
-    window._steerDrainPromoted = new Set(['sess-1|same', 'sess-2|same']);
-    window._steerDrainPromotedIds = new Set(['sess-1|1', 'sess-2|1']);
+    window._steerDrainPromotedIds = new Set(['sess-1:steer-1', 'sess-2:steer-1']);
     _steerIsRendered = () => false;
     _steerInlineBoxPresent = () => false;
     _reappendSteerIndicator();
     _result = {
-      textFlags: Array.from(window._steerDrainPromoted).sort(),
       idFlags: Array.from(window._steerDrainPromotedIds).sort()
     };
     """
     m = _run_node(_steer_harness(ops))
-    assert m["result"]["textFlags"] == ["sess-2|same"], m["result"]
-    assert m["result"]["idFlags"] == ["sess-2|1"], m["result"]
+    assert m["result"]["idFlags"] == ["sess-2:steer-1"], m["result"]
 
 
 def test_new_processing_cancels_previous_delivered_timer():
     ops = """
-    _showSteerIndicator('Steer 1');
-    window._steerDrainPromoted = new Set(['sess-1|steer 1']);
-    S.messages = [{ role: 'user', content: 'Steer 1', display_kind: 'steer' }];
+    const first = _showSteerIndicator('Steer 1', {sessionId:'sess-1'});
+    window._steerDrainPromotedIds = new Set([`sess-1:${first.id}`]);
+    S.messages = [{ role: 'user', content: 'Steer 1', display_kind:'steer', session_id:'sess-1', steer_id:first.id }];
     _reappendSteerIndicator();
-    _showSteerIndicator('Steer 2');
-    window._steerDrainPromoted.add('sess-1|steer 2');
+    const second = _showSteerIndicator('Steer 2', {sessionId:'sess-1'});
+    S.messages.push({ role:'user', content:'Steer 2', display_kind:'steer', session_id:'sess-1', steer_id:second.id });
+    window._steerDrainPromotedIds.add(`sess-1:${second.id}`);
     _renderPendingSteerArea();
     _result = { before: window._steerBadgeState, timers: _timers.length };
     _fireTimers();
@@ -288,7 +284,7 @@ def test_new_processing_cancels_previous_delivered_timer():
 
 def test_delete_last_pending_clears_delivered_badge():
     ops = """
-    _showSteerIndicator('Steer 1');
+    _showSteerIndicator('Steer 1', {sessionId:'sess-1'});
     window._steerBadgeState = 'delivered';
     _removePendingSteerById(window._steerPending[0].id, 'sess-1');
     _result = { state: window._steerBadgeState, pending: window._steerPending.length };
@@ -300,14 +296,13 @@ def test_delete_last_pending_clears_delivered_badge():
 def test_unmatched_drain_flag_is_pruned_when_pending_entry_is_gone():
     """A deleted or reloaded pending entry must not leave a reusable flag."""
     ops = """
-    _showSteerIndicator('Steer 1');
-    window._steerDrainPromoted = new Set(['sess-1|steer 1']);
-    const id1 = window._steerPending[0].id;
-    _removePendingSteerById(id1, 'sess-1');
+    const entry = _showSteerIndicator('Steer 1', {sessionId:'sess-1'});
+    window._steerDrainPromotedIds = new Set([`sess-1:${entry.id}`]);
+    _removePendingSteerById(entry.id, 'sess-1');
     _steerPendingList();
     _result = {
       pending: window._steerPending.length,
-      flags: Array.from(window._steerDrainPromoted)
+      flags: Array.from(window._steerDrainPromotedIds)
     };
     """
     m = _run_node(_steer_harness(ops))
@@ -316,26 +311,26 @@ def test_unmatched_drain_flag_is_pruned_when_pending_entry_is_gone():
 
 
 def test_unmatched_drain_id_flag_is_pruned_without_reusing_another_attempt():
-    """ID flags need the same lifecycle pruning as legacy text flags."""
+    """Composite ID flags are pruned when their pending entry is gone."""
     ops = """
     window._steerPending = [
-      {id:'2', text:'keep', sessionId:'sess-1', permanent:false}
+      {id:'steer-2', text:'keep', sessionId:'sess-1', permanent:false}
     ];
-    window._steerDrainPromotedIds = new Set(['sess-1|1', 'sess-1|2']);
+    window._steerDrainPromotedIds = new Set(['sess-1:steer-1', 'sess-1:steer-2']);
     _steerPendingList();
     _result = { flags: Array.from(window._steerDrainPromotedIds) };
     """
     m = _run_node(_steer_harness(ops))
-    assert m["result"]["flags"] == ["sess-1|2"], m["result"]
+    assert m["result"]["flags"] == ["sess-1:steer-2"], m["result"]
 
 
 def test_remove_steer_indicator_scoped_to_session():
     """A failure in chat B must not remove chat A's pending steer when the
     labels are identical (file-only 'Attached files: notes.txt')."""
     ops = """
-    window._steerPending.push({ text: 'Attached files: notes.txt', sessionId: 'chat-a', permanent: false });
-    window._steerPending.push({ text: 'Attached files: notes.txt', sessionId: 'chat-b', permanent: false });
-    _removeSteerIndicator('Attached files: notes.txt', 'chat-b');
+    window._steerPending.push({ id:'steer-a', text: 'Attached files: notes.txt', sessionId: 'chat-a', permanent: false });
+    window._steerPending.push({ id:'steer-b', text: 'Attached files: notes.txt', sessionId: 'chat-b', permanent: false });
+    _removeSteerIndicator('chat-b', 'steer-b');
     _result = window._steerPending.map(s => s.sessionId);
     """
     m = _run_node(_steer_harness(ops))
@@ -368,7 +363,8 @@ def test_drain_is_not_a_promotion_boundary():
     assert "return _orig_steer_drain()" in drain
     assert "_queue.pop(0)" not in drain
     activation = src[src.index("def _webui_steer_activated"):src.index("agent._webui_steer_activated = _webui_steer_activated")]
-    assert "_emit(_steer_text, phase='drain')" in activation
+    assert "_emit(_steer_text, phase='drain', steer_id=_steer_id, session_id=activation_session_id)" in activation
+    assert "phase='acceptance'" not in activation
 
 
 def test_show_steer_indicator_uses_passed_identity():
@@ -378,8 +374,9 @@ def test_show_steer_indicator_uses_passed_identity():
     import pathlib
     cmds = (pathlib.Path(__file__).resolve().parent.parent / "static" / "commands.js").read_text(encoding="utf-8")
     show = cmds[cmds.index("function _showSteerIndicator"):cmds.index("function _markSteerDelivered")]
-    assert "sessionId:(opts&&opts.sessionId)||_currentSessionId()" in show, "entry must use the passed sessionId"
-    assert "streamId:(opts&&opts.streamId)||_currentStreamId()" in show, "entry must use the passed streamId"
+    assert "const sid=opts.sessionId;" in show, "entry must use only the passed sessionId"
+    assert "if(!sid) return null;" in show, "missing owner must be rejected"
+    assert "streamId:opts.streamId||_currentStreamId()" in show, "entry must use the passed streamId"
     msgs = (pathlib.Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
     leftover = msgs[msgs.index("source.addEventListener('pending_steer_leftover'"):msgs.index("source.addEventListener('steer_delivered'")]
     assert "fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true" in leftover, "leftover handler must pass the payload identity"
@@ -394,7 +391,7 @@ def test_acceptance_steer_uses_originating_identity():
     ops = f"""
     S.session.session_id='B';
     function runAcceptance(){{
-      const d={{phase:'acceptance'}};
+      const d={{phase:'acceptance',steer_id:'steer-a'}};
       const txt='Steer A';
       const sid='A';
       const streamId='stream-A';
@@ -460,60 +457,33 @@ def test_processing_log_retention_cap():
     assert "s.processing_log = log[-200:]" in block, "accumulated log must be capped at 200"
 
 
-def test_clear_steer_tombstone_preserves_id_scoped_markers():
-    """An ID-scoped resend must not erase an earlier attempt's deletion marker."""
-    import pathlib
-    src = (pathlib.Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
-    clear = src[src.index("def _clear_steer_tombstone"):src.index("def _deliver_steer_with_tombstone")]
-    assert "if steer_id:" in clear
-    assert "_prev_ids" not in clear
-    assert "for _pid in _prev_ids" not in clear
+def test_legacy_text_tombstone_cleanup_is_removed():
+    """Post-import acceptance must not consult normalized-text tombstones."""
+    src = (REPO / "api" / "streaming.py").read_text(encoding="utf-8")
+    assert "def _clear_steer_tombstone" not in src
+    assert "def _steer_deleted_identity" not in src
     deliver = src[src.index("def _deliver_steer_with_tombstone"):src.index("def _handle_chat_steer")]
-    assert "_clear_steer_tombstone(sid, text, steer_id)" in deliver, "acceptance must pass steer_id"
+    assert "_clear_steer_tombstone" not in deliver
+    assert "_steer_deleted_identity" not in deliver
 
 
-def test_seed_and_show_steer_ids_increment_without_corrupting_counter():
-    production = "\n".join(
-        function_body(CMDS_JS, name)
-        for name in ("_seedSteerTombstonesFromSession", "_steerPendingList", "_showSteerIndicator")
-    )
-    script = r"""
-const window = { _steerPending: [] };
-const S = {
-  session: {
-    session_id: 'sess',
-    steer_ids: [{ steer_id: 2 }, { steer_id: 4 }],
-    deleted_steers: []
-  },
-  activeStreamId: 'stream'
-};
-const _steerDeletedTombstones = new Map();
-function _stripSteerOobWrapper(text) { return String(text || ''); }
-function _steerSegCount() { return 0; }
-function _setupSteerResponseWatch() {}
-function _renderPendingSteerArea() {}
-function _currentSessionId() { return 'sess'; }
-function _currentStreamId() { return 'stream'; }
-""" + production + r"""
-_seedSteerTombstonesFromSession();
-_showSteerIndicator('first');
-_showSteerIndicator('second');
-console.log(JSON.stringify({
-  ids: window._steerPending.map(s => s.id),
-  counter: window._steerSeqBySid,
-  counterType: typeof window._steerSeqBySid
-}));
-"""
-    m = _run_node(script)
-    assert m["ids"] == ["5", "6"], m
-    assert m["counterType"] == "object", m
-    assert m["counter"]["sess"] == 6, m
+def test_fresh_steer_ids_do_not_require_legacy_counter():
+    ops = """
+    const first = _showSteerIndicator('first', {sessionId:'sess-1'});
+    const second = _showSteerIndicator('second', {sessionId:'sess-1'});
+    _result = {ids:[first.id, second.id], counter:window._steerSeqBySid || null};
+    """
+    m = _run_node(_steer_harness(ops))
+    ids = m["result"]["ids"]
+    assert len(set(ids)) == 2, m
+    assert all(not str(value).isdigit() for value in ids), m
+    assert m["result"]["counter"] is None, m
 
 
 def test_fresh_steer_ids_are_unique_across_tabs():
     production = "\n".join(
         function_body(CMDS_JS, name)
-        for name in ("_seedSteerTombstonesFromSession", "_steerPendingList", "_showSteerIndicator")
+        for name in ("_steerCompositeKey", "_newSteerId", "_seedSteerTombstonesFromSession", "_steerPendingList", "_showSteerIndicator")
     )
     script = r"""
 const vm = require('vm');
@@ -549,8 +519,8 @@ function makeTab() {
 }
 const tabA = makeTab();
 const tabB = makeTab();
-vm.runInContext("_showSteerIndicator('tab A', {freshSend:true});", tabA);
-vm.runInContext("_showSteerIndicator('tab B', {freshSend:true});", tabB);
+vm.runInContext("_showSteerIndicator('tab A', {freshSend:true,sessionId:'sess'});", tabA);
+vm.runInContext("_showSteerIndicator('tab B', {freshSend:true,sessionId:'sess'});", tabB);
 console.log(JSON.stringify({
   a: vm.runInContext('window._steerPending[0].id', tabA),
   b: vm.runInContext('window._steerPending[0].id', tabB)
@@ -560,23 +530,21 @@ console.log(JSON.stringify({
     assert result["a"] != result["b"], result
 
 
-def test_seed_seeds_steer_counter_and_loadsession_seeds_tombstones():
-    """The counter must seed from session.steer_ids (no restart at 1), and
-    loadSession must call the seeder so deletes persist across reloads."""
-    import pathlib
-    cmds = (pathlib.Path(__file__).resolve().parent.parent / "static" / "commands.js").read_text(encoding="utf-8")
+def test_loadsession_seeds_composite_tombstones():
+    """Session load seeds only session:steer_id tombstones before rendering."""
+    cmds = CMDS_JS
     seed = cmds[cmds.index("function _seedSteerTombstonesFromSession"):cmds.index("window._seedSteerTombstonesFromSession")]
-    assert "window._steerSeqBySid" in seed, "counter must seed from session.steer_ids"
-    assert "Math.max(window._steerSeqBySid[sid]||0,_max)" in seed, "counter must not restart below the max"
-    sessions = (pathlib.Path(__file__).resolve().parent.parent / "static" / "sessions.js").read_text(encoding="utf-8")
+    assert "k.startsWith(sid+':')" in seed
+    assert "_steerDeletedTombstones.set(k,Infinity)" in seed
+    assert "window._steerSeqBySid" not in seed
+    sessions = (REPO / "static" / "sessions.js").read_text(encoding="utf-8")
     load = sessions[sessions.index("async function loadSession"):]
-    assert "_seedSteerTombstonesFromSession" in load, "loadSession must seed tombstones"
+    assert "_seedSteerTombstonesFromSession" in load
     seed_pos = load.index("_seedSteerTombstonesFromSession")
     render_pos = load.index("renderMessages(", seed_pos)
-    assert seed_pos < render_pos, "database tombstones must be seeded before the first reload render"
-    # The delete filter must check the dual key sid|sid:steer_id.
+    assert seed_pos < render_pos
     filt = cmds[cmds.index("window._applySteerDeleteFilter"):cmds.index("window._applySteerDeleteFilter")+1200]
-    assert "curSid+'|'+curSid+':'+m.steer_id" in filt, "filter must check the dual key"
+    assert "_steerCompositeKey" in filt
 
 
 def test_steer_lookups_use_composite_key():
@@ -586,11 +554,11 @@ def test_steer_lookups_use_composite_key():
     import pathlib
     src = (pathlib.Path(__file__).resolve().parent.parent / "static" / "commands.js").read_text(encoding="utf-8")
     show = src[src.index("function _showSteerIndicator"):src.index("function _markSteerDelivered")]
-    assert "s.sessionId!==sid" in show, "dedupe must be session-scoped"
+    assert "_steerCompositeKey(s.sessionId,s.id)===targetKey" in show, "dedupe must use the composite key"
     mark = src[src.index("function _markSteerDelivered"):src.index("function _removeSteerFromStreamMessages")]
-    assert "s.sessionId===sessionId" in mark, "mark-delivered must be session-scoped"
-    rm = src[src.index("function _removePendingSteerById"):src.index("function _removePendingSteerById")+400]
-    assert "s.sessionId===sessionId" in rm, "remove-by-id must use the composite key"
+    assert "_steerCompositeKey(s.sessionId,s.id)===key" in mark, "mark-delivered must use the composite key"
+    rm = src[src.index("function _removePendingSteerById"):src.index("function _removePendingSteerById")+500]
+    assert "_steerCompositeKey(s.sessionId,s.id)===key" in rm, "remove-by-id must use the composite key"
 
 
 def test_ispending_extracts_text_parts():
@@ -615,15 +583,21 @@ def test_pending_steer_render_creates_row_before_style_access():
     assert "row=document.createElement('div')" in block
 
 
-def test_steer_id_is_per_session_integer_counter():
-    """The dual key sessionId:steerId lets each session index its own steers
-    starting at 1 — no global uniqueness needed."""
-    import pathlib
-    src = (pathlib.Path(__file__).resolve().parent.parent / "static" / "commands.js").read_text(encoding="utf-8")
-    show = src[src.index("function _showSteerIndicator"):src.index("function _markSteerDelivered")]
-    assert "window._steerSeqBySid" in show, "steer_id must be a per-session integer counter"
-    assert "id:String(_steerSeq)" in show, "entry id must be the per-session integer"
-    assert "steer-'+Date.now()" not in show, "random global ids are no longer used"
+def test_steer_identity_requires_session_and_steer_id():
+    production = function_body(CMDS_JS, "_steerCompositeKey")
+    script = production + r"""
+console.log(JSON.stringify({
+  composite:_steerCompositeKey('sess-1','steer-1'),
+  otherSession:_steerCompositeKey('sess-2','steer-1'),
+  missingSession:_steerCompositeKey(null,'steer-1'),
+  missingId:_steerCompositeKey('sess-1',null)
+}));
+"""
+    m = _run_node(script)
+    assert m["composite"] == "sess-1:steer-1", m
+    assert m["otherSession"] == "sess-2:steer-1", m
+    assert m["missingSession"] is None, m
+    assert m["missingId"] is None, m
 
 
 def test_loadSession_resets_explicit_detach():
@@ -680,19 +654,18 @@ def test_drain_respects_deleted_steer_tombstone():
     start = msgs.index("source.addEventListener('steer_delivered'")
     end = msgs.index("source.addEventListener('compressing'", start)
     drain = msgs[start:end]
-    assert "_steerIsDeleted(sid,txt" in drain, "drain must honor deletion before appending"
-    assert drain.index("_steerIsDeleted(sid,txt") < drain.index("S.messages.push"), (
-        "the deletion guard must run before the direct stream-row append"
-    )
+    assert "_steerIsDeleted(sid,_steerId)" in drain, "drain must honor deletion before appending"
+    assert drain.index("_steerIsDeleted(sid,_steerId)") < drain.index("S.messages.push")
 
-    production = function_body(CMDS_JS, "_steerIsDeleted")
+    production = "\n".join(
+        function_body(CMDS_JS, name) for name in ("_steerCompositeKey", "_steerIsDeleted")
+    )
     script = r"""
-const _steerDeletedTombstones = new Map([['sess-1|steer 1', 1]]);
-function _stripSteerOobWrapper(text) { return String(text || ''); }
+const _steerDeletedTombstones = new Map([['sess-1:steer-1', 1]]);
 """ + production + r"""
 console.log(JSON.stringify({
-  deleted: _steerIsDeleted('sess-1', 'Steer 1'),
-  otherSession: _steerIsDeleted('sess-2', 'Steer 1')
+  deleted: _steerIsDeleted('sess-1', 'steer-1'),
+  otherSession: _steerIsDeleted('sess-2', 'steer-1')
 }));
 """
     m = _run_node(script)
@@ -713,21 +686,13 @@ def test_heartbeat_timer_stopped_on_all_exits():
     )
 
 
-def test_inline_box_lookup_uses_stream_scoped_key():
-    """renderMessages() and _steerInlineBoxPresent must look up the
-    stream-scoped data-steer-inline key, or the S.messages copy is
-    drawn alongside the inline box (steer appears twice)."""
+def test_inline_box_lookup_uses_composite_key():
+    """Saved rows and inline boxes share sessionId:steerId, not stream/text keys."""
     ui = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
-    assert "const _key=_streamId+'|'" in ui, (
-        "renderMessages inline-box lookup must use the stream-scoped key"
-    )
-    assert "_preservedLiveTurn&&sid&&INFLIGHT[sid]?INFLIGHT[sid].streamId:''" in ui, (
-        "busy-to-idle handoff must retain the preserved live stream's key"
-    )
-    cmds = (REPO / "static" / "commands.js").read_text(encoding="utf-8")
-    assert "const key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'" in cmds, (
-        "_steerInlineBoxPresent must use the writer's stream-scoped key format"
-    )
+    assert "const _key=_steerCompositeKey(m.session_id" in ui
+    assert "const _key=_streamId+'|'" not in ui
+    cmds = CMDS_JS
+    assert "const key=_steerCompositeKey(s.sessionId,s.id)" in cmds
 
 
 def test_buffers_scoped_by_session_and_stream():
@@ -740,8 +705,8 @@ def test_buffers_scoped_by_session_and_stream():
     assert "window._processingPromptBuffer=" not in msgs and "window._processingSteerBuffer=" not in msgs, (
         "page-wide buffers must not exist"
     )
-    assert "_key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'" in msgs, (
-        "inline-box keys must include the stream id"
+    assert "const _key=_steerCompositeKey(sid,_steerId)" in msgs, (
+        "inline-box keys must include the complete steer identity"
     )
 
 
@@ -760,28 +725,28 @@ def test_posting_never_overrides_manual_scroll():
     assert "_wasPinnedBeforePush" not in msgs, "stale pre-yield pin must not be used"
 
 
-def test_steer_is_rendered_matches_user_row():
-    """A pending steer matches a rendered user row by its 60-char text head."""
+def test_steer_is_rendered_matches_composite_identity_not_text():
     ops = """
-    S.messages = [{ role: 'user', content: 'Steer 1 delivered as a user row' }];
-    _result = _steerIsRendered({ text: 'Steer 1' });
+    S.messages = [{ role: 'user', content: 'different display text', session_id:'sess-1', steer_id:'steer-1' }];
+    _result = _steerIsRendered({ sessionId:'sess-1', id:'steer-1' });
     """
     m = _run_node(_steer_harness(ops))
     assert m["result"] is True
 
 
-def test_steer_is_rendered_reads_text_parts():
-    """Message content can be an array of text parts. String(content) would yield
-    '[object Object]' and never match — the parts must be extracted (P1 fix
-    #4982258329)."""
+def test_steer_is_rendered_rejects_bare_or_missing_identity():
     ops = """
-    S.messages = [{ role: 'user', content: [{ text: 'Steer 1 delivered' }] }];
-    _result = _steerIsRendered({ text: 'Steer 1' });
+    S.messages = [
+      { role:'user', content:'Steer 1', session_id:'sess-2', steer_id:'steer-1' },
+      { role:'user', content:[{text:'Steer 1'}] }
+    ];
+    _result = {
+      otherSession:_steerIsRendered({sessionId:'sess-1',id:'steer-1'}),
+      missingRowId:_steerIsRendered({sessionId:'sess-1',id:'steer-2'})
+    };
     """
     m = _run_node(_steer_harness(ops))
-    assert m["result"] is True, (
-        "text-parts content must be extracted; String(content) gives '[object Object]'"
-    )
+    assert m["result"] == {"otherSession":False, "missingRowId":False}, m
 
 
 # --- status badge lifecycle (Joe's relocation directive) --------------------
@@ -791,10 +756,10 @@ def test_steer_processing_badge_renders_above_rows():
     rows ONLY when the agent is actively committing a steer (its row has landed in
     the stream). A steer merely parked in the composer shows no badge."""
     ops = """
-    _showSteerIndicator('Steer 1');
+    const entry = _showSteerIndicator('Steer 1', {sessionId:'sess-1'});
     // The steer's row landing in the stream = the agent is actively working it.
-    S.messages = [{ role: 'user', content: 'Steer 1 topic' }];
-    window._steerDrainPromoted = new Set(['sess-1|steer 1']);
+    S.messages = [{ role:'user', content:'Steer 1 topic', display_kind:'steer', session_id:'sess-1', steer_id:entry.id }];
+    window._steerDrainPromotedIds = new Set([`sess-1:${entry.id}`]);
     _renderPendingSteerArea();
     const area = document.getElementById('steerPendingArea');
     _result = area.children.map(c => ({cls: c.className, text: c.textContent}));
@@ -812,7 +777,7 @@ def test_parked_steer_shows_no_processing_badge():
     with the original prompt shows plain and visible — NO processing badge. The
     user can see it sitting there, so a badge on it is redundant."""
     ops = """
-    _showSteerIndicator('Steer 1');
+    _showSteerIndicator('Steer 1', {sessionId:'sess-1'});
     _renderPendingSteerArea();
     const area = document.getElementById('steerPendingArea');
     _result = {
@@ -836,10 +801,10 @@ def test_steer_promotion_sets_delivered_badge():
     """Once a steer is promoted into the stream, the badge state becomes
     'delivered' and the relocated badge replaces 'Steer processing'."""
     ops = """
-    _showSteerIndicator('Steer 1');
+    const entry = _showSteerIndicator('Steer 1', {sessionId:'sess-1'});
     window._steerBadgeState='processing';
-    S.messages = [{ role: 'user', content: 'Steer 1 delivered' }];
-    window._steerDrainPromoted = new Set(['sess-1|steer 1']);
+    S.messages = [{ role:'user', content:'Steer 1 delivered', display_kind:'steer', session_id:'sess-1', steer_id:entry.id }];
+    window._steerDrainPromotedIds = new Set([`sess-1:${entry.id}`]);
     _reappendSteerIndicator();
     const area = document.getElementById('steerPendingArea');
     _result = {
@@ -861,10 +826,10 @@ def test_handled_steers_removed_from_pending_list():
     Steer list.' Only the steers that reached the stream (promoted) leave the
     pending list; unhandled ones stay."""
     ops = """
-    _showSteerIndicator('Steer 1');
-    _showSteerIndicator('Steer 2');
-    S.messages = [{ role: 'user', content: 'Steer 1 delivered' }];
-    window._steerDrainPromoted = new Set(['sess-1|steer 1']);
+    const first = _showSteerIndicator('Steer 1', {sessionId:'sess-1'});
+    _showSteerIndicator('Steer 2', {sessionId:'sess-1'});
+    S.messages = [{ role:'user', content:'Steer 1 delivered', display_kind:'steer', session_id:'sess-1', steer_id:first.id }];
+    window._steerDrainPromotedIds = new Set([`sess-1:${first.id}`]);
     _reappendSteerIndicator();
     _result = window._steerPending.filter(s => !s.permanent).map(s => s.text);
     """
@@ -877,8 +842,8 @@ def test_handled_steers_removed_from_pending_list():
 def test_settled_saved_row_promotes_without_drain_flag():
     """done + a saved steer row is sufficient when the Gateway emitted no drain event."""
     ops = """
-    _showSteerIndicator('Steer 1');
-    S.messages = [{ role: 'user', content: 'Steer 1', display_kind: 'steer' }];
+    const entry = _showSteerIndicator('Steer 1', {sessionId:'sess-1'});
+    S.messages = [{ role:'user', content:'Steer 1', display_kind:'steer', session_id:'sess-1', steer_id:entry.id }];
     _reappendSteerIndicator({ settled: true });
     _result = window._steerPending.filter(s => !s.permanent).map(s => s.text);
     """
@@ -888,7 +853,7 @@ def test_settled_saved_row_promotes_without_drain_flag():
 
 def test_settled_normal_user_row_does_not_promote_pending_steer():
     ops = """
-    _showSteerIndicator('Steer 1');
+    _showSteerIndicator('Steer 1', {sessionId:'sess-1'});
     S.messages = [{ role: 'user', content: 'Steer 1' }];
     _reappendSteerIndicator({ settled: true });
     _result = window._steerPending.filter(s => !s.permanent).map(s => s.text);
@@ -899,9 +864,9 @@ def test_settled_normal_user_row_does_not_promote_pending_steer():
 
 def test_settled_saved_row_does_not_promote_an_explicit_leftover():
     ops = """
-    _showSteerIndicator('Steer 1');
+    const entry = _showSteerIndicator('Steer 1', {sessionId:'sess-1'});
     _steerPendingList()[0].leftover = true;
-    S.messages = [{ role: 'user', content: 'Steer 1', display_kind: 'steer' }];
+    S.messages = [{ role:'user', content:'Steer 1', display_kind:'steer', session_id:'sess-1', steer_id:entry.id }];
     _reappendSteerIndicator({ settled: true });
     _result = window._steerPending.filter(s => !s.permanent).map(s => s.text);
     """
@@ -1014,8 +979,8 @@ def test_trySteer_acceptance_shows_steer_no_processing_badge():
     see it sitting there). The badge only appears later, when the agent starts
     actively committing it. The old top-right 'delivered' toast is gone."""
     ops = """
-    _showSteerIndicator('hint');
-    const delivered = await _trySteer('hint', false);
+    const attempt = _showSteerIndicator('hint', {freshSend:true,sessionId:'sess-1'});
+    const delivered = await _trySteer('hint', false, attempt.id);
     const area = document.getElementById('steerPendingArea');
     _result = {
       delivered: delivered,
@@ -1047,10 +1012,10 @@ def test_trySteer_acceptance_shows_steer_no_processing_badge():
 def test_trySteer_rejection_removes_optimistic_pending_entry():
     """A rejected delivery must not leave the optimistic steer pending forever."""
     ops = """
-    _showSteerIndicator('hint');
+    const attempt = _showSteerIndicator('hint', {freshSend:true,sessionId:'sess-1'});
     api = async () => ({accepted:false, fallback:'no_cached_agent'});
     globalThis._showSteerRecovery = function() {};
-    const delivered = await _trySteer('hint', false);
+    const delivered = await _trySteer('hint', false, attempt.id);
     _result = { delivered, pendingCount: window._steerPending.length };
     """
     m = _run_node(_trysteer_harness(ops))
@@ -1069,7 +1034,7 @@ def test_late_rejection_keeps_original_pending_when_newer_draft_wins():
     S.activeStreamId = 'run';
     S.session.active_stream_id = 'run';
     S.busy = true;
-    const attempt = _showSteerIndicator('hint', {freshSend:true});
+    const attempt = _showSteerIndicator('hint', {freshSend:true,sessionId:'sess-1'});
     const recoveries = [];
     _showSteerRecovery = (...args) => recoveries.push(args);
     api = async () => {
@@ -1104,7 +1069,7 @@ def test_late_rejection_does_not_recreate_dismissed_steer():
     S.activeStreamId = 'run';
     S.session.active_stream_id = 'run';
     S.busy = true;
-    const attempt = _showSteerIndicator('hint', {freshSend:true});
+    const attempt = _showSteerIndicator('hint', {freshSend:true,sessionId:'sess-1'});
     const recoveries = [];
     _showSteerRecovery = (...args) => recoveries.push(args);
     api = async (url) => {
@@ -1129,7 +1094,7 @@ def test_late_rejection_does_not_recreate_dismissed_steer():
     assert result["delivered"] is False
     assert result["pending"] == [], result
     assert result["composer"] == "newer draft"
-    assert any(key.startswith("sess-1|") for key in result["tombstones"]), result
+    assert any(key.startswith("sess-1:") for key in result["tombstones"]), result
     assert result["toasts"] == []
     assert result["recoveries"] == []
 
@@ -1140,11 +1105,11 @@ def test_deleting_last_steers_clears_stale_processing_badge():
     stale badge so it doesn't linger over an empty composer. ('delivered' is
     left alone — it is the transient post-promotion badge with its own timer.)"""
     ops = """
-    _showSteerIndicator('Steer 1');
+    _showSteerIndicator('Steer 1', {sessionId:'sess-1'});
     window._steerBadgeState='processing';
     _renderPendingSteerArea();
     const id1 = window._steerPending[0].id;
-    _removePendingSteerById(id1);
+    _removePendingSteerById(id1, 'sess-1');
     _result = {
       badgeState: window._steerBadgeState || null,
       pendingCount: window._steerPending.length
@@ -1164,12 +1129,12 @@ def test_promo_rerender_preserves_scroll():
     only captured for pinned/manually-unpinned readers and the rebuild snaps
     to the bottom."""
     ops = """
-    _showSteerIndicator('Steer 1');
+    const entry = _showSteerIndicator('Steer 1', {sessionId:'sess-1'});
     window._steerBadgeState='processing';
-    S.messages = [{ role: 'user', content: 'Steer 1 delivered' }];
+    S.messages = [{ role:'user', content:'Steer 1 delivered', display_kind:'steer', session_id:'sess-1', steer_id:entry.id }];
     let promoOpts = 'unset';
     renderMessages = function(opts){ promoOpts = opts || null; };
-    window._steerDrainPromoted = new Set(['sess-1|steer 1']);
+    window._steerDrainPromotedIds = new Set([`sess-1:${entry.id}`]);
     _reappendSteerIndicator();
     _result = { preserveScroll: !!(promoOpts && promoOpts.preserveScroll === true) };
     """
@@ -1187,7 +1152,7 @@ def test_other_session_steers_do_not_render_in_current_composer():
     session off S (mirroring production _currentSessionId), so the switch is real.
     """
     ops = """
-    _showSteerIndicator('Chat A steer');
+    _showSteerIndicator('Chat A steer', {sessionId:'sess-1'});
     S.session.session_id='sess-2';
     _renderPendingSteerArea();
     const awayArea = document.getElementById('steerPendingArea');
@@ -1212,10 +1177,10 @@ def test_other_session_steers_do_not_render_in_current_composer():
 def test_reappend_does_not_promote_other_session_steer_with_matching_row():
     """A visible matching row in chat B must not promote chat A's pending steer."""
     ops = """
-    _showSteerIndicator('Chat A steer');
+    const entry = _showSteerIndicator('Chat A steer', {sessionId:'sess-1'});
     S.session.session_id='sess-2';
-    S.messages = [{ role: 'user', content: 'Chat A steer delivered' }];
-    window._steerDrainPromoted = new Set(['sess-1|chat a steer', 'sess-2|chat a steer']);
+    S.messages = [{ role:'user', content:'Chat A steer delivered', session_id:'sess-2', steer_id:entry.id }];
+    window._steerDrainPromotedIds = new Set([`sess-1:${entry.id}`, `sess-2:${entry.id}`]);
     _reappendSteerIndicator();
     """
     m = _run_node(_steer_harness(ops))
@@ -1224,18 +1189,15 @@ def test_reappend_does_not_promote_other_session_steer_with_matching_row():
     assert m["pending"][0]["permanent"] is False, m
 
 
-def test_legacy_ownerless_steers_still_render():
-    """Backward compat: a pending entry with no sessionId (pre-fix legacy entry)
-    still renders — the session guard only hides steers OWNED by another session.
-    """
+def test_acceptance_without_composite_identity_is_ignored():
+    """An acceptance without both sessionId and steerId cannot claim a pending row."""
     ops = """
-    window._steerPending.push({ id: 'legacy-1', text: 'Legacy steer', permanent: false });
-    _renderPendingSteerArea();
-    const area = document.getElementById('steerPendingArea');
-    _result = area.children.filter(c => c.className.indexOf('steer-pending-row') === 0).length;
+    const entry = _showSteerIndicator('Steer 1', {fromAcceptance:true, sessionId:'sess-1'});
+    _result = {entry, pending:window._steerPending.length};
     """
     m = _run_node(_steer_harness(ops))
-    assert m["result"] == 1, "an ownerless legacy steer must still render"
+    assert m["result"]["entry"] is None, m
+    assert m["result"]["pending"] == 0, m
 
 
 # --- delivered-badge clear timer lifecycle ------------------------------------
@@ -1246,9 +1208,9 @@ def test_delivered_badge_timer_clears_after_beat():
     clear it (the harness stubs setTimeout so the beat is deterministic).
     """
     ops = """
-    _showSteerIndicator('Steer 1');
-    S.messages = [{ role: 'user', content: 'Steer 1 delivered' }];
-    window._steerDrainPromoted = new Set(['sess-1|steer 1']);
+    const entry = _showSteerIndicator('Steer 1', {sessionId:'sess-1'});
+    S.messages = [{ role:'user', content:'Steer 1 delivered', display_kind:'steer', session_id:'sess-1', steer_id:entry.id }];
+    window._steerDrainPromotedIds = new Set([`sess-1:${entry.id}`]);
     _reappendSteerIndicator();
     const before = window._steerBadgeState;
     _fireTimers();
@@ -1267,15 +1229,15 @@ def test_delivered_timer_does_not_wipe_a_newer_processing_badge():
     the stream, badge='processing'). The stale timer must NOT null the state — B is
     actively being processed and its badge must survive."""
     ops = """
-    _showSteerIndicator('A');
-    S.messages = [{ role: 'user', content: 'A delivered' }];
-    window._steerDrainPromoted = new Set(['sess-1|a']);
+    const first = _showSteerIndicator('A', {sessionId:'sess-1'});
+    S.messages = [{ role:'user', content:'A delivered', display_kind:'steer', session_id:'sess-1', steer_id:first.id }];
+    window._steerDrainPromotedIds = new Set([`sess-1:${first.id}`]);
     _reappendSteerIndicator();
-    _showSteerIndicator('B');
-    const delivered = await _trySteer('B', false);
+    const second = _showSteerIndicator('B', {freshSend:true,sessionId:'sess-1'});
+    const delivered = await _trySteer('B', false, second.id);
     // Joe's steer bug #1: B becomes 'processing' once its row lands in the stream.
-    S.messages.push({ role: 'user', content: 'B topic' });
-    window._steerDrainPromoted = new Set(['sess-1|b']);
+    S.messages.push({ role:'user', content:'B topic', display_kind:'steer', session_id:'sess-1', steer_id:second.id });
+    window._steerDrainPromotedIds = new Set([`sess-1:${second.id}`]);
     _renderPendingSteerArea();
     _fireTimers();
     const area = document.getElementById('steerPendingArea');
@@ -1302,12 +1264,12 @@ def test_trySteer_attachment_preserves_pending_attempt_id(original_msg):
     """Uploading attachment text must not detach the optimistic attempt ID."""
     ops = f"""
     const files = [{{name:'doc.txt', size:1, lastModified:1}}];
-    _showSteerIndicator(_steerIndicatorText({json.dumps(original_msg)}, files));
+    const attempt = _showSteerIndicator(_steerIndicatorText({json.dumps(original_msg)}, files), {{freshSend:true,sessionId:'sess-1'}});
     S.pendingFiles = files;
     uploadPendingFiles = async () => [{{path:'/uploads/doc.txt'}}];
     let requestBody = null;
     api = async (url, opts) => {{ requestBody = JSON.parse(opts.body); return {{accepted:true}}; }};
-    await _trySteer({json.dumps(original_msg)}, false);
+    await _trySteer({json.dumps(original_msg)}, false, attempt.id);
     _result = {{ requestBody, pendingId: window._steerPending[0] && window._steerPending[0].id }};
     """
     result = _run_node(_trysteer_harness(ops))["result"]
@@ -1318,8 +1280,8 @@ def test_trySteer_attachment_preserves_pending_attempt_id(original_msg):
 def test_fresh_same_text_steers_have_distinct_attempt_ids():
     """Independent sends must not share an optimistic entry or request ID."""
     ops = """
-    const first = _showSteerIndicator('inspect', {freshSend:true});
-    const second = _showSteerIndicator('inspect', {freshSend:true});
+    const first = _showSteerIndicator('inspect', {freshSend:true,sessionId:'sess-1'});
+    const second = _showSteerIndicator('inspect', {freshSend:true,sessionId:'sess-1'});
     const bodies = [];
     api = async (url, opts) => { bodies.push(JSON.parse(opts.body)); return {accepted:true}; };
     S.pendingFiles = [{name:'a.txt', size:1, lastModified:1}];
@@ -1342,8 +1304,8 @@ def test_fresh_same_text_steers_have_distinct_attempt_ids():
 
 def test_failed_steer_removes_only_its_attempt():
     ops = """
-    const first = _showSteerIndicator('inspect', {freshSend:true});
-    const second = _showSteerIndicator('inspect', {freshSend:true});
+    const first = _showSteerIndicator('inspect', {freshSend:true,sessionId:'sess-1'});
+    const second = _showSteerIndicator('inspect', {freshSend:true,sessionId:'sess-1'});
     api = async () => ({accepted:false, fallback:'rejected'});
     await _trySteer('inspect', false, second.id);
     _result = {
@@ -1361,15 +1323,15 @@ def test_delete_one_same_text_steer_preserves_other_id():
     """An ID-scoped delete must not remove a different same-text row."""
     ops = """
     window._steerPending.push(
-      {id:'1', text:'inspect', sessionId:'sess-1', permanent:false},
-      {id:'2', text:'inspect', sessionId:'sess-1', permanent:false}
+      {id:'steer-1', text:'inspect', sessionId:'sess-1', permanent:false},
+      {id:'steer-2', text:'inspect', sessionId:'sess-1', permanent:false}
     );
     S.messages = [
-      {role:'user', content:'inspect', display_kind:'steer', steer_id:'1'},
-      {role:'user', content:'inspect', display_kind:'steer', steer_id:'2'}
+      {role:'user', content:'inspect', display_kind:'steer', session_id:'sess-1', steer_id:'steer-1'},
+      {role:'user', content:'inspect', display_kind:'steer', session_id:'sess-1', steer_id:'steer-2'}
     ];
-    api = async () => ({deleted_steers:['sess-1:1']});
-    _removePendingSteerById('1', 'sess-1');
+    api = async () => ({deleted_steers:['sess-1:steer-1']});
+    _removePendingSteerById('steer-1', 'sess-1');
     _result = {
       pending: window._steerPending.map(s => s.id),
       messages: S.messages.map(m => m.steer_id),
@@ -1377,6 +1339,6 @@ def test_delete_one_same_text_steer_preserves_other_id():
     };
     """
     result = _run_node(_delete_harness(ops))["result"]
-    assert result["pending"] == ["2"], result
-    assert result["messages"] == ["2"], result
-    assert "sess-1|sess-1:1" in result["tombstones"], result
+    assert result["pending"] == ["steer-2"], result
+    assert result["messages"] == ["steer-2"], result
+    assert "sess-1:steer-1" in result["tombstones"], result

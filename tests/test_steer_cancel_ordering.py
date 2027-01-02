@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from api import config, streaming
-from tests.test_real_steer import _captured_response, _make_handler
+from tests.test_real_steer import _captured_response, _make_handler, _post_chat_steer
 
 
 class ObservedLock:
@@ -72,7 +72,7 @@ def scene(monkeypatch):
 
 def steer():
     handler = _make_handler()
-    streaming._handle_chat_steer(handler, {"session_id": "original", "text": "guidance"})
+    _post_chat_steer(handler, {"session_id": "original", "text": "guidance"})
     return _captured_response(handler)
 
 
@@ -131,7 +131,7 @@ def test_steer_claimed_first_enqueues_before_cancel(scene, registered):
     release = threading.Event()
     order = []
 
-    def enqueue(text):
+    def enqueue(text, **kwargs):
         assert lock.owner == threading.get_ident()
         reached.set()
         assert release.wait(5), "steer enqueue barrier timed out"
@@ -198,7 +198,7 @@ def test_cache_only_steer_is_atomic_with_stop(scene, monkeypatch, gap):
         reached.set()
         assert release.wait(5), "cache-only steer barrier timed out"
 
-    def enqueue(text):
+    def enqueue(text, **kwargs):
         state["enqueue"] = {
             "held": lock.owner == threading.get_ident(),
             "alive": "run" in config.STREAMS,
@@ -238,7 +238,10 @@ def test_cache_only_steer_is_atomic_with_stop(scene, monkeypatch, gap):
     if order == ["steer", "cancel"]:
         # Steer queued before Stop claimed cancellation, under the stream lock.
         assert result == {"accepted": True, "fallback": None, "stream_id": "run"}
-        agent.steer.assert_called_once_with("guidance")
+        agent.steer.assert_called_once_with(
+            "guidance", ticket=None, voice=None,
+            steer_id="steer-test", session_id="original",
+        )
         assert state["enqueue"] == {"held": True, "alive": True, "phase": "running"}
     else:
         # Stop claimed first: the cached worker must not be steered afterwards.

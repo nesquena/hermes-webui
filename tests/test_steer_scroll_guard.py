@@ -19,8 +19,13 @@ def _listener_script(before_emit: str = "", after_emit: str = "") -> str:
     start = source.index("e=>{", start)
     end = source.index("\n    });", start)
     listener = source[start:end] + "}"
+    commands = (ROOT / "static" / "commands.js").read_text(encoding="utf-8")
+    key_start = commands.index("function _steerCompositeKey(")
+    key_end = commands.index("function _newSteerId(", key_start)
+    key_fn = commands[key_start:key_end]
     return f"""
 const window = {{ _autoScrollFollow: true }};
+{key_fn}
 const el = {{ scrollHeight: 1000, scrollTop: 800, clientHeight: 100 }};
 const document = {{ getElementById(id) {{ return id === 'messages' ? el : null; }} }};
 let _scrollPinned = true;
@@ -60,7 +65,7 @@ let listener;
 const source = {{ addEventListener(name, fn) {{ if (name === 'steer_delivered') listener = fn; }} }};
 listener = {listener};
 {before_emit}
-listener({{ data: JSON.stringify({{ text: 'guidance', session_id: 'sess',
+listener({{ data: JSON.stringify({{ text: 'guidance', session_id: 'sess', steer_id: 'steer-1',
   stream_id: 'stream', phase: 'drain' }}) }});
 {after_emit}
 while (raf.length) {{ frames++; raf.shift()(); }}

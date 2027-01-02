@@ -929,6 +929,18 @@ to the active conversation rather than a global app setting.
     // Purpose: if user switches sessions while a request is pending,
     //   switching back shows the in-progress state instead of the saved state
 
+### 5.2.1 Steer identity invariant
+
+`steer_id` is unique **only within a single session**; it is not a globally
+unique identifier. Every identity used to compare, delete, deduplicate, replay,
+order, or render a steer must include both halves as **`session_id:steer_id`**
+(`sessionId:steerId` in JavaScript). Separate `session_id` and `steer_id` fields
+in an API payload are valid only when the consumer uses them together. A bare
+`steer_id`, message text, timestamp, or stream ID must never substitute for the
+session half. If either half is missing, preserve the record as ambiguous rather
+than matching it by text; this prevents inter-session collisions when IDs restart
+or are reused in another chat.
+
 ### 5.3 Key Functions Reference
 
 Session management:

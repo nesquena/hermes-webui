@@ -15,7 +15,7 @@ def test_plain_sidecar_steer_and_typed_durable_oob_row_reconcile_once():
         "content": "Steer 2",
         "display_kind": "steer",
         "timestamp": timestamp,
-        "steer_id": "138",
+        "steer_id": "138", "session_id": "sess",
     }
     durable_steer = {
         "id": 97614,
@@ -27,6 +27,7 @@ def test_plain_sidecar_steer_and_typed_durable_oob_row_reconcile_once():
         ),
         "display_kind": "steer",
         "timestamp": timestamp,
+        "steer_id": "138", "session_id": "sess",
         "message_uid": "952faa0c9bac4410b22f00149c4d07f0",
         "display_order": 97614,
     }
@@ -34,7 +35,7 @@ def test_plain_sidecar_steer_and_typed_durable_oob_row_reconcile_once():
     merged = merge_session_messages_append_only(
         [prompt, sidecar_steer, response],
         [prompt, durable_steer, response],
-        incoming_provenance="state_db",
+        incoming_provenance="state_db", session_id="sess",
     )
     _strip_oob_markers_from_messages(merged)
 
@@ -52,7 +53,7 @@ def test_existing_identical_sidecar_steer_copies_are_reconciled_with_durable_row
         "content": "Steer 2",
         "display_kind": "steer",
         "timestamp": timestamp,
-        "steer_id": "138",
+        "steer_id": "138", "session_id": "sess",
     }
     durable_steer = {
         "id": 97614,
@@ -64,6 +65,7 @@ def test_existing_identical_sidecar_steer_copies_are_reconciled_with_durable_row
         ),
         "display_kind": "steer",
         "timestamp": timestamp,
+        "steer_id": "138", "session_id": "sess",
         "message_uid": "952faa0c9bac4410b22f00149c4d07f0",
         "display_order": 97614,
     }
@@ -71,7 +73,7 @@ def test_existing_identical_sidecar_steer_copies_are_reconciled_with_durable_row
     merged = merge_session_messages_append_only(
         [prompt, dict(sidecar_steer), response, dict(sidecar_steer)],
         [prompt, durable_steer, response],
-        incoming_provenance="state_db",
+        incoming_provenance="state_db", session_id="sess",
     )
     _strip_oob_markers_from_messages(merged)
 
@@ -91,7 +93,7 @@ def test_ambiguous_or_distinct_steer_rows_are_preserved():
     merged = merge_session_messages_append_only(
         [without_id, dict(without_id), other_id, first_id],
         [],
-        incoming_provenance="state_db",
+        incoming_provenance="state_db", session_id="sess",
     )
 
     steers = [m for m in merged if m.get("display_kind") == "steer"]
@@ -103,7 +105,7 @@ def test_plain_and_oob_copies_with_same_steer_identity_collapse():
     timestamp = 1798700843.2542048
     plain = {
         "role": "user", "content": "Steer 2", "display_kind": "steer",
-        "timestamp": timestamp, "steer_id": "138",
+        "timestamp": timestamp, "steer_id": "138", "session_id": "sess",
     }
     wrapped = dict(
         plain,
@@ -115,7 +117,7 @@ def test_plain_and_oob_copies_with_same_steer_identity_collapse():
         message_uid="952faa0c9bac4410b22f00149c4d07f0",
     )
 
-    deduplicated, removed = _deduplicate_steer_replay_messages([plain, wrapped])
+    deduplicated, removed = _deduplicate_steer_replay_messages([plain, wrapped], session_id="sess")
 
     assert removed == 1
     assert deduplicated == [plain]
@@ -125,11 +127,11 @@ def test_same_steer_id_with_different_text_is_not_a_replay():
     timestamp = 1798700843.2542048
     first = {
         "role": "user", "content": "Steer 2", "display_kind": "steer",
-        "timestamp": timestamp, "steer_id": "138",
+        "timestamp": timestamp, "steer_id": "138", "session_id": "sess",
     }
     different = dict(first, content="Steer 3")
 
-    deduplicated, removed = _deduplicate_steer_replay_messages([first, different])
+    deduplicated, removed = _deduplicate_steer_replay_messages([first, different], session_id="sess")
 
     assert removed == 0
     assert deduplicated == [first, different]
@@ -146,7 +148,7 @@ def test_session_save_deduplicates_only_identified_steer_replays(tmp_path, monke
     timestamp = 1798700843.2542048
     identified = {
         "role": "user", "content": "Steer 2", "display_kind": "steer",
-        "timestamp": timestamp, "steer_id": "138",
+        "timestamp": timestamp, "steer_id": "138", "session_id": "sess",
     }
     unidentified = {
         "role": "user", "content": "Steer 2", "display_kind": "steer",

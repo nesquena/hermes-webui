@@ -24,7 +24,7 @@ def _prepare_long_transcript(page, *, with_pending: bool):
     else:
         pending = "[]"
     setup = _SETUP.replace(
-        "window._steerPending=[{text:'STEER TEXT',sessionId:'probe'}];",
+        "window._steerPending=[{id:'steer-1',text:'STEER TEXT',sessionId:'probe'}];",
         "window._steerPending=" + pending + ";",
     )
     assert setup != _SETUP, "steer fixture setup drifted"

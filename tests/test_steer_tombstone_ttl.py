@@ -27,11 +27,15 @@ def _script() -> str:
     ttl = re.search(r"const\s+_STEER_TOMBSTONE_TTL_MS\s*=\s*(\d+)\s*;", source)
     assert ttl, "commands.js must define _STEER_TOMBSTONE_TTL_MS"
     ttl_ms = int(ttl.group(1))
+    key_start = source.index("function _steerCompositeKey(")
+    key_end = source.index("function _newSteerId(", key_start)
+    key_fn = source[key_start:key_end]
     return f"""
 const window = {{}};
+{key_fn}
 const _steerDeletedTombstones = new Map([
-  ['sid|old text', Date.now() - {ttl_ms + 1000}],
-  ['sid|persistent text', Infinity],
+  ['sid:old-steer', Date.now() - {ttl_ms + 1000}],
+  ['sid:persistent-steer', Infinity],
 ]);
 const _STEER_TOMBSTONE_TTL_MS = {ttl_ms};
 function _stripSteerOobWrapper(s) {{ return String(s || '').trim(); }}
@@ -40,8 +44,8 @@ function _stripSteerOobWrapper(s) {{ return String(s || '').trim(); }}
 const S = {{
   session: {{ session_id: 'sid' }},
   messages: [
-    {{ role: 'user', content: 'Old Text', display_kind: 'steer' }},
-    {{ role: 'user', content: 'Persistent Text', display_kind: 'steer' }},
+    {{ role: 'user', content: 'Old Text', display_kind: 'steer', session_id: 'sid', steer_id: 'old-steer' }},
+    {{ role: 'user', content: 'Persistent Text', display_kind: 'steer', session_id: 'sid', steer_id: 'persistent-steer' }},
   ],
 }};
 window._applySteerDeleteFilter();
@@ -59,5 +63,5 @@ def test_expired_race_tombstone_does_not_hide_row_but_database_tombstone_does():
     output = json.loads(result.stdout.strip().splitlines()[-1])
     assert output == {
         "messages": ["Old Text"],
-        "tombstones": ["sid|persistent text"],
+        "tombstones": ["sid:persistent-steer"],
     }, output

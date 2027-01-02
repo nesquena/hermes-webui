@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from api import config, gateway_chat, streaming
-from tests.test_real_steer import _captured_response, _make_handler
+from tests.test_real_steer import _captured_response, _make_handler, _post_chat_steer
 
 
 class _GatewayStub(BaseHTTPRequestHandler):
@@ -63,7 +63,7 @@ def gateway(monkeypatch):
 
 def steer():
     h = _make_handler()
-    streaming._handle_chat_steer(h, {"session_id": "sid", "text": "go left"})
+    _post_chat_steer(h, {"session_id": "sid", "text": "go left"})
     return _captured_response(h)
 
 

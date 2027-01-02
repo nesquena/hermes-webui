@@ -3189,6 +3189,7 @@ async function loadSession(sid){
     return loadSession(continuationSid,{...opts,_continuationParentSid:sid,skipLineageResolve:true,skipContinuationResolve:true,force:true,_preloadNotified:true});
   }
   S.session=data.session;
+  if(typeof _importLegacyPendingSteers==='function') await _importLegacyPendingSteers(sid);
   if(typeof _adoptRegenerationRevision==='function') _adoptRegenerationRevision(data.session);
   if(typeof _clearEmptyComposerModelOverride==='function') _clearEmptyComposerModelOverride();
   // Seed the steer-delete tombstones from the authoritative database record
@@ -5250,17 +5251,10 @@ function _mergeInflightTailMessages(baseMessages, inflightMessages, turnOwnerSta
     return text.includes('[OUT-OF-BAND USER MESSAGE')||text.includes('STEER_MARKER');
   };
   const sameSteerRow=(a,b)=>{
-    if(!isSteerRow(a)||!isSteerRow(b)) return false;
-    const aId=String(a.steer_id||a.id||'');
-    const bId=String(b.steer_id||b.id||'');
-    if(aId&&bId) return aId===bId;
-    if(aId||bId) return false;
-    if(a===b) return true;
-    const aTs=_messageTimestampValue(a);
-    const bTs=_messageTimestampValue(b);
-    if(aTs!==null&&bTs!==null) return aTs===bTs&&_sameTranscriptMessage(a,b);
-    // Without an id or timestamp, two rows cannot be proven to be the same steer.
-    return false;
+    if(!isSteerRow(a)||!isSteerRow(b)||!a.steer_id||!b.steer_id) return false;
+    const aKey=_steerCompositeKey(a.session_id||a._session_id,a.steer_id);
+    const bKey=_steerCompositeKey(b.session_id||b._session_id,b.steer_id);
+    return !!(aKey&&bKey&&aKey===bKey);
   };
   const placeRecoveredPrompt=(row,turnStart)=>{
     if(ownerStart) row._recoveredTurnStart=ownerStart;

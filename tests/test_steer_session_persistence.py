@@ -143,12 +143,12 @@ def test_accepted_delivery_persists_steer_acceptance_record(tmp_path, monkeypatc
     )
 
     delivered = streaming._deliver_steer_with_tombstone(
-        "sess-accept", {}, "continue", steer_id="7"
+        "sess-accept", {}, "continue", steer_id="steer-7"
     )
     assert delivered["accepted"] is True
-    assert session.steer_ids == [{"steer_id": "7", "text": "continue"}]
+    assert session.steer_ids == [{"session_id": "sess-accept", "steer_id": "steer-7"}]
 
     models.SESSIONS.clear()
     loaded = Session.load_metadata_only("sess-accept")
     assert loaded is not None
-    assert loaded.steer_ids == [{"steer_id": "7", "text": "continue"}]
+    assert loaded.steer_ids == [{"session_id": "sess-accept", "steer_id": "steer-7"}]

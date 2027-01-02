@@ -17,17 +17,57 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 NODE, NODE_AVAILABLE = node_config()
 
 
+def _sequence_agent(texts=(), session_id="session-1", steer_ids=None):
+    from agent.interrupt_control import SteerPart
+
+    ids = list(steer_ids or [f"steer-{i + 1}" for i in range(len(texts))])
+    parts = [
+        SteerPart(None, text, steer_id=steer_id, session_id=session_id)
+        for text, steer_id in zip(texts, ids)
+    ]
+    agent = SimpleNamespace(
+        session_id=session_id,
+        _pending_steer_parts=parts,
+        _pending_steer="\n".join(texts) or None,
+        _pending_steer_lock=threading.Lock(),
+    )
+
+    def drain():
+        with agent._pending_steer_lock:
+            remaining = list(agent._pending_steer_parts)
+            if not remaining:
+                return None
+            part = remaining.pop(0)
+            agent._pending_steer_parts = remaining
+            agent._pending_steer = "\n".join(p.text for p in remaining) or None
+            agent._steer_last_drain = (part.text, [part])
+            return part.text
+
+    agent._drain_pending_steer = drain
+    return agent
+
+
+def _set_sequence_drain(agent, text, steer_id, session_id="session-1"):
+    from agent.interrupt_control import SteerPart
+
+    part = SteerPart(None, text, steer_id=steer_id, session_id=session_id)
+    agent._steer_last_drain = (text, [part])
+
+
 def test_acceptance_is_not_a_drain_promotion():
     events = []
     agent = SimpleNamespace(
-        _webui_steer_emit=lambda text, phase="drain": events.append((text, phase)),
+        _webui_steer_emit=lambda text, phase="drain", steer_id=None, session_id=None: events.append(
+            (text, phase, steer_id, session_id)
+        ),
         _webui_steer_emitted=set(),
-        _webui_steer_first_acceptance=True,
     )
 
-    streaming._emit_acceptance(agent, "a whole sentence of guidance")
+    streaming._emit_acceptance(
+        agent, "a whole sentence of guidance", "session-1", "steer-1"
+    )
 
-    assert events == [("a whole sentence of guidance", "acceptance")]
+    assert events == [("a whole sentence of guidance", "acceptance", "steer-1", "session-1")]
     assert agent._webui_steer_emitted == set(), (
         "acceptance must not claim the steer was already drained"
     )
@@ -36,26 +76,21 @@ def test_acceptance_is_not_a_drain_promotion():
 def test_activation_is_required_for_stream_promotion():
     """A drain return value is not visible activation; the callback is required."""
     events = []
-    agent = SimpleNamespace(pending=["guidance"])
-
-    def drain():
-        text = "\n".join(agent.pending) or None
-        agent.pending.clear()
-        return text
-
-    agent._drain_pending_steer = drain
+    agent = _sequence_agent(["guidance"], session_id="session")
     streaming._install_webui_steer_hooks(
         agent, lambda event, data: events.append((event, data)), "session"
     )
 
-    agent._drain_pending_steer()
+    assert agent._drain_pending_steer() == "guidance"
     assert events == []
 
-    agent._webui_steer_activated("guidance")
+    agent._webui_steer_activated("guidance", "session")
     assert [(event, data["phase"]) for event, data in events] == [
         ("steer_delivered", "drain")
     ]
     assert events[0][1]["text"] == "guidance"
+    assert events[0][1]["session_id"] == "session"
+    assert events[0][1]["steer_id"] == "steer-1"
 
 
 def test_real_agent_row_append_emits_webui_activation():
@@ -67,7 +102,7 @@ def test_real_agent_row_append_emits_webui_activation():
     agent._pending_steer = None
     agent._pending_steer_lock = threading.Lock()
     agent._pending_steer_parts = []
-    agent.steer("applied guidance")
+    agent.steer("applied guidance", steer_id="steer-applied", session_id="integration-session")
     events = []
     streaming._install_webui_steer_hooks(
         agent, lambda event, data: events.append((event, data)), "integration-session"
@@ -81,6 +116,7 @@ def test_real_agent_row_append_emits_webui_activation():
         ("steer_delivered", "drain")
     ]
     assert events[0][1]["text"] == "applied guidance"
+    assert events[0][1]["session_id"] == "integration-session"
     assert agent._pending_steer is None
 
 
@@ -93,8 +129,8 @@ def test_real_agent_and_webui_activate_one_steer_per_boundary():
     agent._pending_steer = None
     agent._pending_steer_lock = threading.Lock()
     agent._pending_steer_parts = []
-    agent.steer("first steer")
-    agent.steer("second steer")
+    agent.steer("first steer", steer_id="steer-first", session_id="integration-session")
+    agent.steer("second steer", steer_id="steer-second", session_id="integration-session")
     events = []
     streaming._install_webui_steer_hooks(
         agent, lambda event, data: events.append((event, data)), "integration-session"
@@ -116,27 +152,29 @@ def test_real_agent_and_webui_activate_one_steer_per_boundary():
 
 def test_steer_events_carry_attempt_id_through_acceptance_and_drain():
     events = []
-    agent = SimpleNamespace()
+    agent = _sequence_agent()
     streaming._install_webui_steer_hooks(
         agent, lambda event, data: events.append((event, data)), "session-1"
     )
     text = "inspect\n\n[Attached files: /uploads/a.txt]"
-    streaming._emit_acceptance(agent, text, steer_id="41")
-    agent._webui_steer_activated(text)
+    _set_sequence_drain(agent, text, "41")
+    streaming._emit_acceptance(agent, text, "session-1", "41")
+    agent._webui_steer_activated(text, "session-1")
     assert [data.get("steer_id") for event, data in events] == ["41", "41"], events
     assert [data["phase"] for event, data in events] == ["acceptance", "drain"], events
+    assert all(data["session_id"] == "session-1" for event, data in events)
 
 
 def test_same_text_steer_activations_use_distinct_attempt_ids():
     events = []
-    agent = SimpleNamespace()
+    agent = _sequence_agent()
     streaming._install_webui_steer_hooks(
         agent, lambda event, data: events.append((event, data)), "session-1"
     )
-    streaming._emit_acceptance(agent, "inspect", steer_id="1")
-    streaming._emit_acceptance(agent, "inspect", steer_id="2")
-    agent._webui_steer_activated("inspect")
-    agent._webui_steer_activated("inspect")
+    for steer_id in ("1", "2"):
+        _set_sequence_drain(agent, "inspect", steer_id)
+        streaming._emit_acceptance(agent, "inspect", "session-1", steer_id)
+        agent._webui_steer_activated("inspect", "session-1")
     assert [data.get("steer_id") for event, data in events if data["phase"] == "drain"] == [
         "1", "2"
     ], events
@@ -144,18 +182,19 @@ def test_same_text_steer_activations_use_distinct_attempt_ids():
 
 def test_reinstall_does_not_reuse_an_old_same_text_acceptance_id():
     events = []
-    agent = SimpleNamespace()
+    agent = _sequence_agent()
     streaming._install_webui_steer_hooks(
         agent, lambda event, data: events.append((event, data)), "session-1"
     )
-    streaming._emit_acceptance(agent, "inspect", steer_id="1")
+    streaming._emit_acceptance(agent, "inspect", "session-1", "1")
 
     # A cached agent can be reinstalled for a later turn with a new attempt.
     streaming._install_webui_steer_hooks(
         agent, lambda event, data: events.append((event, data)), "session-1"
     )
-    streaming._emit_acceptance(agent, "inspect", steer_id="2")
-    agent._webui_steer_activated("inspect")
+    _set_sequence_drain(agent, "inspect", "2")
+    streaming._emit_acceptance(agent, "inspect", "session-1", "2")
+    agent._webui_steer_activated("inspect", "session-1")
 
     assert [data.get("steer_id") for event, data in events if data["phase"] == "drain"] == [
         "2"
@@ -167,7 +206,7 @@ def test_completion_returns_never_drained_steer_as_leftover(worker_scene):
 
     def running():
         scene.agent.session_id = "compressed-child"
-        scene.agent.steer("a whole sentence that was never processed")
+        scene.agent.steer("a whole sentence that was never processed", steer_id="steer-unprocessed", session_id="original")
 
     scene.on_run = running
     scene.run()
@@ -183,13 +222,15 @@ def test_completion_returns_never_drained_steer_as_leftover(worker_scene):
 def test_leftover_cannot_be_promoted_by_stale_drain_flag():
     commands = (REPO_ROOT / "static" / "commands.js").read_text(encoding="utf-8")
     names = [
+        "_steerCompositeKey",
+        "_newSteerId",
         "_steerPendingList",
         "_showSteerIndicator",
         "_reappendSteerIndicator",
     ]
     functions = "\n".join(function_body(commands, name) for name in names)
     driver = r"""
-global.window = { _steerPending: [], _steerDrainPromoted: new Set() };
+global.window = { _steerPending: [], _steerDrainPromotedIds: new Set() };
 global.S = { session: { session_id: 'sess' }, activeStreamId: 'stream', busy: true, messages: [] };
 global.document = { getElementById: () => null };
 global._steerSegCount = () => 0;
@@ -198,6 +239,7 @@ global._currentStreamId = () => 'stream';
 global._setupSteerResponseWatch = () => {};
 global._stripSteerOobWrapper = (text) => text;
 global._steerDeletedTombstones = new Set();
+global._steerIsDeleted = () => false;
 global._renderPendingSteerArea = () => {};
 global._steerIsRendered = () => true;
 global._steerInlineBoxPresent = () => true;
@@ -205,16 +247,16 @@ global.requestAnimationFrame = () => {};
 global.setTimeout = () => 0;
 """ + functions + r"""
 const text = 'a whole sentence of guidance';
-_showSteerIndicator(text, { fromAcceptance: true, sessionId: 'sess', streamId: 'stream' });
-_showSteerIndicator(text, { fromAcceptance: true, sessionId: 'sess', streamId: 'stream', leftover: true });
-window._steerDrainPromoted.add('sess|' + text.trim().toLowerCase());
+_showSteerIndicator(text, { fromAcceptance: true, sessionId: 'sess', streamId: 'stream', steerId: 'steer-1' });
+_showSteerIndicator(text, { fromAcceptance: true, sessionId: 'sess', streamId: 'stream', steerId: 'steer-1', leftover: true });
+window._steerDrainPromotedIds.add('sess:steer-1');
 _reappendSteerIndicator();
 const entry = _steerPendingList()[0];
 process.stdout.write(JSON.stringify({
   pending: _steerPendingList().map(s => s.text),
   permanent: entry ? !!entry.permanent : null,
   leftover: entry ? !!entry.leftover : null,
-  drainFlags: Array.from(window._steerDrainPromoted),
+  drainFlags: Array.from(window._steerDrainPromotedIds),
 }));
 """
     result = subprocess.run(
@@ -239,14 +281,14 @@ def test_leftover_reconciliation_preserves_owned_draft():
 const _steerUncertainBySid = new Map();
 const _steerAcceptedBySid = new Map();
 const retired = [];
-const entry = { text: 'guidance', settled: true, delivered: false, owned: { text: 'guidance' } };
+const entry = { id: 'steer-1', text: 'guidance', settled: true, delivered: false, owned: { text: 'guidance' } };
 const entries = new Set([entry]);
 _steerUncertainBySid.set('A', entries);
 const _steerUncertainDrop = (sid, value) => entries.delete(value);
 const _steerRetireOwnedDraft = (sid, owned) => retired.push(owned);
 const _steerLeftoverContains = (leftover, text) => leftover === text;
 """ + function + r"""
-_steerReconcileLeftover('A', 'guidance');
+_steerReconcileLeftover('A', 'steer-1');
 process.stdout.write(JSON.stringify({
   leftover: !!entry.leftover,
   delivered: !!entry.delivered,

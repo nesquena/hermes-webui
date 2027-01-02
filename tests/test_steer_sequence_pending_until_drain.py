@@ -5,11 +5,15 @@ from api import streaming
 
 
 def test_acceptance_waits_for_actual_steer_activation():
+    from agent.interrupt_control import SteerPart
+
     events = []
     agent = SimpleNamespace(drained=False)
 
     def original_drain():
         agent.drained = True
+        part = SteerPart(None, "guidance", steer_id="steer-1", session_id="session-1")
+        agent._steer_last_drain = ("guidance", [part])
         return "guidance"
 
     agent._drain_pending_steer = original_drain
@@ -19,7 +23,7 @@ def test_acceptance_waits_for_actual_steer_activation():
         "session-1",
     )
 
-    streaming._emit_acceptance(agent, "guidance")
+    streaming._emit_acceptance(agent, "guidance", "session-1", "steer-1")
 
     # Acceptance is only a pending-queue acknowledgement. It must not emit the
     # stream-promotion phase before the agent has consumed the steer.
@@ -38,9 +42,11 @@ def test_acceptance_waits_for_actual_steer_activation():
         ("steer_delivered", "acceptance")
     ]
 
-    agent._webui_steer_activated("guidance")
+    agent._webui_steer_activated("guidance", "session-1")
     assert [(event, data["phase"]) for event, data in events] == [
         ("steer_delivered", "acceptance"),
         ("steer_delivered", "drain"),
     ]
     assert events[-1][1]["text"] == "guidance"
+    assert events[-1][1]["session_id"] == "session-1"
+    assert events[-1][1]["steer_id"] == "steer-1"

@@ -18,9 +18,9 @@ from tests.test_steer_add_delete import CMDS_JS, _steer_harness, _run_node
 
 def test_steer_dedupe_no_double_display():
     result = _run_node(_steer_harness("""
-      _showSteerIndicator('Steer 1');
-      _showSteerIndicator('Steer 1');
-      _showSteerIndicator('Steer 2');
+      const first = _showSteerIndicator('Steer 1', {sessionId:'sess-1'});
+      _showSteerIndicator('Steer 1', {fromAcceptance:true, sessionId:'sess-1', steerId:first.id});
+      _showSteerIndicator('Steer 2', {sessionId:'sess-1'});
     """))
     assert [s["text"] for s in result["pending"]] == ["Steer 1", "Steer 2"], result
 
@@ -35,10 +35,12 @@ def test_steer_hide_while_pending():
     pending_end = ui_js.index("\n", pending_line) + 1
     pending_predicate = ui_js[pending_start:pending_end]
     pending_list = function_body(CMDS_JS, "_steerPendingList")
+    composite_key = function_body(CMDS_JS, "_steerCompositeKey")
     script = f"""
     const window = {{ _steerPending: [], _steerDrainPromoted: new Set() }};
     const S = {{ session: {{ session_id: 'sess' }}, activeStreamId: null }};
     function _currentSessionId() {{ return 'sess'; }}
+    {composite_key}
     {pending_list}
     window._steerPendingList=_steerPendingList;
     {row_predicate}
@@ -47,14 +49,15 @@ def test_steer_hide_while_pending():
       {pending_predicate}
       return isPending;
     }}
-    window._steerPending = [{{ text:'Steer 1', sessionId:'sess', permanent:false }}];
-    const steerRow = {{ role:'user', content:'Steer 1', display_kind:'steer' }};
+    window._steerPending = [{{ id:'steer-1', text:'Steer 1', sessionId:'sess', permanent:false }}];
+    const steerRow = {{ role:'user', content:'Steer 1', display_kind:'steer', session_id:'sess', steer_id:'steer-1' }};
     const ordinaryRow = {{ role:'user', content:'Steer 1' }};
     const results = [evaluate(steerRow), evaluate(ordinaryRow)];
     window._steerPending[0].permanent = true;
     results.push(evaluate(steerRow));
     window._steerPending[0].permanent = false;
     window._steerPending[0].text = 'Different';
+    window._steerPending[0].id = 'steer-2';
     results.push(evaluate(steerRow));
     console.log(JSON.stringify(results));
     """
@@ -90,8 +93,8 @@ def test_oob_marker_stripping():
 
 def test_adjacent_steers_stay_separate():
     result = _run_node(_steer_harness("""
-      _showSteerIndicator('Steer 1');
-      _showSteerIndicator('Steer 2');
+      _showSteerIndicator('Steer 1', {sessionId:'sess-1'});
+      _showSteerIndicator('Steer 2', {sessionId:'sess-1'});
     """))
     assert [s["text"] for s in result["pending"]] == ["Steer 1", "Steer 2"], result
     ui_js = (Path(__file__).resolve().parent.parent / "static" / "ui.js").read_text(encoding="utf-8")
@@ -141,13 +144,13 @@ def test_done_event_scroll_snapshot():
 def test_steer_never_vanishes():
     result = _run_node(_steer_harness("""
       S.messages = [
-        { role:'user', content:'Steer 1' },
+        { role:'user', content:'Steer 1', display_kind:'steer', session_id:'sess-1', steer_id:'steer-1' },
         { role:'assistant', content:'Response to steer 1' }
       ];
-      const steer = _steerIsRendered({ text:'Steer 1' });
-      const missing = _steerIsRendered({ text:'Steer 2' });
-      S.messages = [{ role:'user', content:[{ text:'Steer 1' }, { text:' extra' }] }];
-      const parts = _steerIsRendered({ text:'Steer 1' });
+      const steer = _steerIsRendered({ sessionId:'sess-1', id:'steer-1' });
+      const missing = _steerIsRendered({ sessionId:'sess-1', id:'steer-2' });
+      S.messages = [{ role:'user', content:[{ text:'Steer 1' }, { text:' extra' }], display_kind:'steer', session_id:'sess-1', steer_id:'steer-1' }];
+      const parts = _steerIsRendered({ sessionId:'sess-1', id:'steer-1' });
       _result = { steer, missing, parts };
     """))
     assert result["result"] == {"steer": True, "missing": False, "parts": True}, result
@@ -214,7 +217,8 @@ def test_steer_delivered_promotes_out_of_pending():
     assert "_webui_steer_drain_wrapped" in streaming_py, "steer drain wrap guard missing in streaming.py"
     assert "_webui_drain_with_emit" in streaming_py, "steer drain emit closure missing in streaming.py"
     assert "'steer_delivered'" in streaming_py, "steer_delivered event emission missing in streaming.py"
-    assert "last_drained_steer_parts" in streaming_py, "per-part steer emission missing in streaming.py"
+    assert "_drained_steer_part_records" in streaming_py and "_steer_last_drain" in streaming_py, \
+        "per-part steer emission must use drained-part metadata"
     # The settle drain must suppress emission so leftovers queue for the next turn.
     assert "_webui_steer_emit = None" in streaming_py, "settle drain suppression missing in streaming.py"
 
@@ -222,7 +226,7 @@ def test_steer_delivered_promotes_out_of_pending():
     assert "source.addEventListener('steer_delivered'" in messages_js, "steer_delivered handler missing in messages.js"
     assert "display_kind:'steer'" in messages_js, "steer_delivered row not marked display_kind='steer' (no yellow marker)"
     assert "_reappendSteerIndicator()" in messages_js, "steer_delivered handler does not promote out of pending"
-    assert "_steerIsRendered({text:txt}" in messages_js, "steer_delivered push lacks the already-rendered dedupe guard"
+    assert "_steerIsRendered({id:_steerId,sessionId:sid})" in messages_js, "steer_delivered push must dedupe by composite identity"
 
 
 def test_steer_acceptance_emits_delivered():
@@ -247,8 +251,10 @@ def test_steer_acceptance_emits_delivered():
     assert "_webui_steer_emitted" in streaming_py, "acceptance/drain dedupe set missing"
     # Stream-bound and cache-only paths emit on acceptance, deferred
     # until after STREAMS_LOCK is released (put() does journal writes).
-    assert streaming_py.count("_pending_acceptance = (agent, text, steer_id) if accepted else None") == 2, \
-        "both steer paths must defer acceptance emission past the lock"
+    assert streaming_py.count("_pending_acceptance = (agent, text, session_id, steer_id) if accepted else None") == 1, \
+        "stream-bound path must defer acceptance emission past the lock"
+    assert streaming_py.count("_pending_acceptance = (agent, text, sid, steer_id) if accepted else None") == 1, \
+        "cache-only path must defer acceptance emission past the lock"
     assert streaming_py.count("if _pending_acceptance:\n        _emit_acceptance(*_pending_acceptance)") == 2, \
         "deferred acceptance emission must fire after lock release"
 
@@ -426,12 +432,12 @@ def test_steer_choreography_acceptance_vs_drain_phase():
 
     # Backend: emitter carries a phase param. Every acceptance is pending-only;
     # only the post-append activation callback emits the promotion phase.
-    assert "lambda _steer_text, phase='drain'" in streaming_py, \
-        "steer_delivered emitter must carry a phase (acceptance vs drain)"
+    assert "def _webui_steer_emit(_steer_text, phase='drain', steer_id=None, session_id=None):" in streaming_py, \
+        "steer_delivered emitter must carry phase and composite identity"
     accept_idx = streaming_py.index("def _emit_acceptance")
     accept_end = streaming_py.index("def _steer_bound_stream", accept_idx)
     accept_body = streaming_py[accept_idx:accept_end]
-    assert "_emit(_t, phase='acceptance')" in accept_body, \
+    assert "_emit(_t, phase='acceptance', steer_id=_steer_id, session_id=_session_id)" in accept_body, \
         "acceptance must acknowledge the pending queue without promoting"
     assert "_emit(_t, phase='drain')" not in accept_body, \
         "acceptance must not promote before the agent drains"
@@ -441,7 +447,7 @@ def test_steer_choreography_acceptance_vs_drain_phase():
     # Draining alone must not queue or emit a stream-promotion event.
     assert "_webui_steer_activated" in streaming_py, \
         "activation callback missing from streaming.py"
-    assert "_emit(_steer_text, phase='drain')" in streaming_py, \
+    assert "_emit(_steer_text, phase='drain', steer_id=_steer_id, session_id=activation_session_id)" in streaming_py, \
         "activation must emit the stream-promotion phase"
     assert "_queue.pop(0)" not in streaming_py, \
         "drain must not emit a queued steer"
@@ -452,7 +458,7 @@ def test_steer_choreography_acceptance_vs_drain_phase():
     assert "_phase==='acceptance'" in msgs, \
         "handler must branch on the acceptance phase"
     # On acceptance: mark delivered in the pending box, no stream promotion.
-    assert "_markSteerDelivered(txt,sid" in msgs, \
+    assert "_markSteerDelivered(sid,_steerId)" in msgs, \
         "acceptance must mark the originating session's steer delivered in the pending box"
     # The acceptance branch returns before the stream promotion (S.messages push),
     # so an accepted steer is NOT pushed into the stream.
@@ -551,7 +557,7 @@ def test_pending_removal_gated_on_drain_promotion():
     assert "window._steerDrainPromoted" in cmds, \
         "promotion must remain gated on drain confirmation"
     # messages.js drain handler sets the flag before _reappendSteerIndicator().
-    flag_idx = msgs.index("window._steerDrainPromoted.add")
+    flag_idx = msgs.index("window._steerDrainPromotedIds.add")
     reappend_idx = msgs.index("if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();", flag_idx)
     assert flag_idx < reappend_idx, \
         "drain handler must flag the steer before re-appending indicators"
@@ -598,7 +604,7 @@ def test_inline_box_position_preserved_and_cancel_preserves():
     assert "const _target=_segs[boxes[k].segCount-1]" in msgs, \
         "rebuilds must restore the box after the recorded segment"
     # (2) badge gated on drain flag.
-    assert "window._steerDrainPromoted.has(_k)" in cmds, \
+    assert "window._steerDrainPromotedIds.has(key)" in cmds, \
         "badge must only stay on while a steer is being promoted"
     assert "_actedOn=(s)=>{ try{ return _steerIsRendered(s)" not in cmds, \
         "badge must not be based on persisted-row match alone"
@@ -629,7 +635,7 @@ def test_settle_carries_promoted_steers():
     fetch — _restoreSettledSession replaces S.messages wholesale with the
     durable tail, which can race the agent's append, dropping promoted
     steers on cancel. Promoted rows missing from the tail are carried
-    forward (substring match, since durable rows carry the OOB wrapper).
+    forward only when the complete session_id:steer_id identity matches.
     """
     from pathlib import Path
     msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
@@ -639,8 +645,8 @@ def test_settle_carries_promoted_steers():
         "settle must carry drain-promoted steer rows forward"
     assert "_resolvedMessages.splice(_insertAt,0,..._missing)" in settle, \
         "missing promoted steers must be inserted before the last assistant row"
-    assert ".includes(_t)" in settle, \
-        "match must be substring (durable rows carry the OOB wrapper)"
+    assert "_settledRowKey" in settle and "_promotedKeys.has(key)" in settle, \
+        "match must use the complete composite identity"
     # Guard lift: promoted steers carried forward must be marked permanent
     # before the settle render, else the isPending guard hides them on cancel.
     assert "_reappendSteerIndicator();" in settle, \
@@ -812,9 +818,9 @@ def test_settle_gap_restore_and_drain_promotion_and_immediate_steer_line():
         "marker strip must require both markers (complete frame only)"
     # Greptile 0/5 #29: slash steers create a pending row before delivery
     # (with the attachment label for file-only steers).
-    assert "_showSteerIndicator(_steerIndicatorText(msg,_filesSnap),{freshSend:true})" in cmds, \
+    assert "_showSteerIndicator(_steerIndicatorText(msg,_filesSnap),{freshSend:true,sessionId:_currentSessionId()})" in cmds, \
         "cmdSteer must create a fresh pending attempt before _trySteer"
-    assert "_showSteerIndicator(_steerIndicatorText(text,S.pendingFiles),{freshSend:true})" in msgs, \
+    assert "_showSteerIndicator(_steerIndicatorText(text,S.pendingFiles),{freshSend:true,sessionId:_currentSessionId()})" in msgs, \
         "busy-mode steers must use the same attachment label as cmdSteer"
     assert "streamId:(typeof S!=='undefined'&&S.activeStreamId)||null" in msgs, \
         "inline boxes must record their run's stream id"

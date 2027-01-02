@@ -38,7 +38,7 @@ global.fetchCalls = [];
 global.fetch = (url, opts) => {
   global.fetchCalls.push({ url, body: opts && opts.body });
   // The server records the deletion in session.deleted_steers and echoes it back.
-  return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, removed: 1, deleted_steers: ['steer 1'] }) });
+  return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, removed: 1, deleted_steers: global.deletedSteerId ? ['sess1:'+global.deletedSteerId] : [] }) });
 };
 // _removePendingSteerById guards on window.fetch but calls the bare fetch().
 global.window.fetch = global.fetch;
@@ -49,7 +49,7 @@ global.window.fetch = global.fetch;
 global.apiCalls = [];
 global.api = (url, opts) => {
   global.apiCalls.push({ url, method: opts && opts.method, body: opts && opts.body });
-  return Promise.resolve({ ok: true, removed: 1, deleted_steers: ['steer 1'] });
+  return Promise.resolve({ ok: true, removed: 1, deleted_steers: global.deletedSteerId ? ['sess1:'+global.deletedSteerId] : [] });
 };
 global.window.api = global.api;
 let renderCount = 0;
@@ -77,6 +77,8 @@ function extractFn(marker) {
 }
 
 eval([
+  extractFn('function _steerCompositeKey'),
+  extractFn('function _newSteerId'),
   extractFn('function _steerPendingList'),
   extractFn('function _seedSteerTombstonesFromSession'),
   extractFn('function _showSteerIndicator'),
@@ -89,24 +91,25 @@ eval([
 (async () => {
 const out = {};
 // 1. optimistic send adds the pending steer
-_showSteerIndicator('steer 1');
+_showSteerIndicator('steer 1', {sessionId:'sess1'});
 out.pendingAfterSend = _steerPendingList().map(s => s.text);
 const id = _steerPendingList()[0].id;
+global.deletedSteerId = id;
 out.pendingSteerId = id;
 // 2. backend persists the steer into the transcript
-S.messages.push({ role: 'user', display_kind: 'steer', content: '[OUT-OF-BAND USER MESSAGE] steer 1' });
+S.messages.push({ role: 'user', display_kind: 'steer', content: '[OUT-OF-BAND USER MESSAGE] steer 1', session_id: 'sess1', steer_id: id });
 S.messages.push({ role: 'assistant', content: 'working on it' });
 out.userRowsAfterPersist = S.messages.filter(m => m.role === 'user').length;
 // 3. user deletes while the POST is still in flight
-_removePendingSteerById(id);
+_removePendingSteerById(id, 'sess1');
 out.pendingAfterDelete = _steerPendingList().map(s => s.text);
 out.tombstonesAfterDelete = Array.from(_steerDeletedTombstones.keys());
 out.userRowsAfterDelete = S.messages.filter(m => m.role === 'user').length;
 // 4. late acceptance must NOT resurrect the deleted steer
-_markSteerDelivered('steer 1');
+_markSteerDelivered('sess1', id);
 out.pendingAfterAcceptance = _steerPendingList().map(s => s.text);
 // 5. done-event repopulation re-appends the persisted row; the filter must drop it
-S.messages.push({ role: 'user', display_kind: 'steer', content: '[OUT-OF-BAND USER MESSAGE] steer 1' });
+S.messages.push({ role: 'user', display_kind: 'steer', content: '[OUT-OF-BAND USER MESSAGE] steer 1', session_id: 'sess1', steer_id: id });
 out.userRowsAfterRepopulate = S.messages.filter(m => m.role === 'user').length;
 window._applySteerDeleteFilter();
 out.userRowsAfterFilter = S.messages.filter(m => m.role === 'user').length;
@@ -115,7 +118,7 @@ await new Promise(r => setTimeout(r, 10)); // let the api() .then chain settle
 out.deleteSteerApiCalls = apiCalls.map(c => ({ url: c.url, method: c.method, body: JSON.parse(c.body) }));
 // 7. page reload: tombstone map cleared, re-seeded from the DB record
 _steerDeletedTombstones.clear();
-S.session = { session_id: 'sess1', deleted_steers: ['steer 1'] };
+S.session = { session_id: 'sess1', deleted_steers: ['sess1:'+id] };
 _seedSteerTombstonesFromSession();
 out.tombstonesAfterReload = Array.from(_steerDeletedTombstones.keys());
 out.renderCount = renderCount;
@@ -156,10 +159,9 @@ class TestSteerDeleteDeterminism:
 
     def test_delete_tombstones_the_key(self, driver_path):
         out = _run(driver_path)
-        # P1 fix (#5): deletion records both the legacy text key and the
-        # composite attempt key so late acceptance stays suppressed without
-        # hiding a different same-text attempt.
-        assert set(out["tombstonesAfterDelete"]) == {"sess1|steer 1", "sess1|sess1:1"}, out
+        # Deletion has exactly one session-scoped identity key.  A same-text
+        # attempt with another ID cannot be hidden by this tombstone.
+        assert set(out["tombstonesAfterDelete"]) == {f"sess1:{out['pendingSteerId']}"}, out
 
     def test_delete_removes_from_transcript(self, driver_path):
         out = _run(driver_path)
@@ -181,14 +183,11 @@ class TestSteerDeleteDeterminism:
         assert calls[0]["url"] == "/api/session/delete-steer", out
         body = calls[0]["body"]
         assert body["session_id"] == "sess1", out
-        assert body["text"] == "steer 1", out
         assert body["steer_id"] == out["pendingSteerId"], out
-        assert set(body) == {"session_id", "text", "steer_id"}, out
+        assert set(body) == {"session_id", "steer_id"}, out
 
     def test_tombstone_survives_reload(self, driver_path):
-        # After a reload the tombstone map is re-seeded from the database record
-        # (session.deleted_steers), not from browser storage. The re-seed scopes
-        # each bare-text record with the owning session id (P1 fix #5), matching
-        # the key shape _removePendingSteerById wrote.
+        # After a reload only the database's dual session:steer_id record is
+        # re-seeded; legacy normalized-text records are not identity inputs.
         out = _run(driver_path)
-        assert out["tombstonesAfterReload"] == ["sess1|steer 1"], out
+        assert out["tombstonesAfterReload"] == [f"sess1:{out['pendingSteerId']}"], out

@@ -1876,7 +1876,7 @@ async function send(){
         // Do NOT clear pendingFiles yet — _trySteer uploads with clearPending=false,
         // and a failed steer must keep staged files available for the user's next explicit action.
         // Show the steer in the composer immediately (optimistic), then deliver in background.
-        const _steerAttempt=(typeof _showSteerIndicator==='function')?_showSteerIndicator(_steerIndicatorText(text,S.pendingFiles),{freshSend:true}):null;
+        const _steerAttempt=(typeof _showSteerIndicator==='function')?_showSteerIndicator(_steerIndicatorText(text,S.pendingFiles),{freshSend:true,sessionId:_currentSessionId()}):null;
         _trySteer(text, /*explicitSteer=*/false, _steerAttempt?_steerAttempt.id:null);
         // _trySteer clears staged files only after /api/chat/steer accepts, and
         // only when the visible session still matches the captured owner sid.
@@ -8134,10 +8134,10 @@ function _wireSSE(source){
       // cancellation, or error. Never auto-queue or auto-resend it.
       try{
         const d=JSON.parse(e.data||'{}');
-        const sid=d.session_id||activeSid;
+        const sid=d.session_id;
         const txt=String(d.text||'').trim();
         const _steerId=d.steer_id?String(d.steer_id):null;
-        if(!txt||sid!==activeSid) return;
+        if(!txt||sid!==activeSid||!_steerId) return;
         _applyToAnchor('pending_steer_leftover',d,e);
         try{
           // Restore as a non-fresh send: a deleted steer (tombstone) must
@@ -8146,7 +8146,7 @@ function _wireSSE(source){
           // originating chat, not the visible one.
           if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId,leftover:true,steerId:_steerId});
         }catch(_){}
-        if(typeof _steerReconcileLeftover==='function') _steerReconcileLeftover(sid,txt);
+        if(typeof _steerReconcileLeftover==='function') _steerReconcileLeftover(sid,_steerId);
       }catch(_){}
     });
 
@@ -8157,16 +8157,16 @@ function _wireSSE(source){
       // phase and returns above without promotion.
       try{
         const d=JSON.parse(e.data||'{}');
-        const sid=d.session_id||activeSid;
+        const sid=d.session_id;
         const txt=String(d.text||'').trim();
         const _steerId=d.steer_id?String(d.steer_id):null;
-        if(!txt||sid!==activeSid) return;
+        if(!txt||sid!==activeSid||!_steerId) return;
         const _scrollOwner={
           sessionId:sid,
           loadGeneration:typeof _loadSessionGeneration==='number'?_loadSessionGeneration:null
         };
         if(!_scrollContentOwnerIsCurrent(_scrollOwner)) return;
-        if(typeof _steerIsDeleted==='function'&&_steerIsDeleted(sid,txt,_steerId)) return;
+        if(typeof _steerIsDeleted==='function'&&_steerIsDeleted(sid,_steerId)) return;
         const _phase=d.phase||'drain';
         if(_phase==='acceptance'){
           // Acceptance is a pending-queue acknowledgement, not handling. Keep
@@ -8174,7 +8174,7 @@ function _wireSSE(source){
           // the agent's post-append activation callback emits phase='drain'.
           try{
             if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId,steerId:_steerId});
-            if(typeof _markSteerDelivered==='function') _markSteerDelivered(txt,sid,_steerId);
+            if(typeof _markSteerDelivered==='function') _markSteerDelivered(sid,_steerId);
           }catch(_){}
           return;
         }
@@ -8219,17 +8219,14 @@ function _wireSSE(source){
         if(!Array.isArray(S.messages)) S.messages=[];
         // Dedupe: a steer already rendered as a user row (e.g. a mid-turn reload
         // pulled the persisted row into the window) must not be pushed twice.
-        const alreadyRendered=(typeof _steerIsRendered==='function')&&_steerIsRendered({text:txt},_steerId);
-        const _hadPendingEntry=(window._steerPending||[]).some(s=>s&&!s.permanent&&(!s.sessionId||s.sessionId===sid)&&(
-          _steerId?String(s.id)===_steerId:String(s.text||'').trim().toLowerCase()===txt.toLowerCase()
-        ));
+        const alreadyRendered=(typeof _steerIsRendered==='function')&&_steerIsRendered({id:_steerId,sessionId:sid});
+        const _hadPendingEntry=(window._steerPending||[]).some(s=>s&&!s.permanent&&s.sessionId===sid&&String(s.id)===_steerId);
         let _steerRowAppended=false;
         if(!alreadyRendered){
-          // Push the steer as a committed user row. display_kind='steer' makes
-          // _isSteerRow() attach the yellow "Steer" marker; the text head match
-          // flips _steerIsRendered() so _reappendSteerIndicator() promotes it out
-          // of the pending composer area.
-          S.messages.push({role:'user',content:txt,display_kind:'steer',_ts:Date.now()/1000,...(_steerId?{steer_id:_steerId}:{})});
+          // Push the steer as a committed user row with both identity halves.
+          // display_kind='steer' attaches the yellow "Steer" marker;
+          // _steerIsRendered() uses session_id:steer_id, never text.
+          S.messages.push({role:'user',content:txt,display_kind:'steer',session_id:sid,steer_id:_steerId,_ts:Date.now()/1000});
           _steerRowAppended=true;
         }
         // Joe steer bug #2 (2026-12-21): the steer's box must land at the CURRENT
@@ -8247,8 +8244,7 @@ function _wireSSE(source){
           const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
           _steerInlineKey='';
           if(_blocks){
-            const _normalized=txt.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
-            const _key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'+( _steerId ? 'id:'+String(_steerId).replace(/[^a-z0-9]/gi,'') : _normalized);
+            const _key=_steerCompositeKey(sid,_steerId);
             _steerInlineKey=_key;
             if(_key&&!_blocks.querySelector('[data-steer-inline="'+_key+'"]')){
               // Record the box's position as the count of .assistant-segment
@@ -8266,7 +8262,7 @@ function _wireSSE(source){
                 const _orders=(_scene&&Array.isArray(_scene.activity_rows))?_scene.activity_rows.map(r=>Number(r.order_index)).filter(Number.isFinite):[];
                 if(_orders.length) _steerOrderIndex=Math.max(..._orders);
               }catch(_){}
-              window._steerInlineBoxes[_key]={text:txt,segCount:_blocks.querySelectorAll('.assistant-segment').length,textLen:(typeof assistantText==='string'?assistantText.length:0),streamId:(typeof S!=='undefined'&&S.activeStreamId)||null,orderIndex:_steerOrderIndex,steerId:_steerId||null};
+              window._steerInlineBoxes[_key]={text:txt,segCount:_blocks.querySelectorAll('.assistant-segment').length,textLen:(typeof assistantText==='string'?assistantText.length:0),sessionId:sid,streamId:(typeof S!=='undefined'&&S.activeStreamId)||null,orderIndex:_steerOrderIndex,steerId:_steerId};
               // Render exactly like a normal user prompt row (msg-row +
               // msg-body + the small yellow Steer badge) — not a distinct
               // bordered box (Joe: steers must show in the stream the same
@@ -8304,15 +8300,10 @@ function _wireSSE(source){
         // removes it from the pending box now (and only now — persisted-row
         // matches alone must not yank pending steers out).
         try{
-          if(!window._steerDrainPromoted) window._steerDrainPromoted=new Set();
-          // Scope by session (AGENTS.md: caches scoped by complete identity)
-          // so a drain in one chat cannot mark another chat's matching steer.
-          const _drainSid=(typeof activeSid!=='undefined'&&activeSid?activeSid:'');
-          if(_steerId){
-            if(!window._steerDrainPromotedIds) window._steerDrainPromotedIds=new Set();
-            window._steerDrainPromotedIds.add(_drainSid+'|'+_steerId);
-          }
-          window._steerDrainPromoted.add(_drainSid+'|'+String(txt||'').trim().toLowerCase());
+          // Scope the drain flag by session and durable steer ID only.
+          const _drainKey=_steerCompositeKey(sid,_steerId);
+          if(!window._steerDrainPromotedIds) window._steerDrainPromotedIds=new Set();
+          if(_drainKey) window._steerDrainPromotedIds.add(_drainKey);
         }catch(_){}
         if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
         else if(typeof renderMessages==='function'){ try{ renderMessages({preserveScroll:true}); }catch(_e){} }
@@ -8807,22 +8798,28 @@ function _wireSSE(source){
         const _previousMessages=Array.isArray(S.messages)?S.messages:[];
         const _cancelText=m=>Array.isArray(m&&m.content)?m.content.map(p=>typeof p==='string'?p:(p&&p.text)||'').join(''):String((m&&m.content)||'');
         const _cancelPending=typeof window._steerPendingList==='function'?window._steerPendingList():[];
-        const _inlineCancelTexts=new Set(typeof document.querySelectorAll==='function'
-          ? Array.from(document.querySelectorAll('#liveAssistantTurn .steer-inline-box .msg-body')).map(el=>el.textContent||'')
-          : []);
-        const _isPendingCancelSteer=m=>{
-          const head=_cancelText(m).trim().toLowerCase().slice(0,60);
-          return _cancelPending.some(s=>s&&!s.permanent&&(!s.sessionId||s.sessionId===activeSid)&&String(s.text||'').trim().toLowerCase().slice(0,60)===head);
-        };
-        const _promotedCancelSteers=new Set(_previousMessages.filter(m=>m&&m.role==='user'&&
-          (m.display_kind==='steer'||_cancelText(m).includes('[OUT-OF-BAND USER MESSAGE')||_cancelText(m).includes('{STEER_MARKER'))&&
-          (_inlineCancelTexts.has(_cancelText(m))||!_isPendingCancelSteer(m))));
+        const _pendingCancelKeys=new Set(_cancelPending
+          .filter(s=>s&&!s.permanent&&s.sessionId===activeSid)
+          .map(s=>_steerCompositeKey(s.sessionId,s.id))
+          .filter(Boolean));
+        const _promotedCancelKeys=new Set();
+        if(window._steerDrainPromotedIds) window._steerDrainPromotedIds.forEach(key=>{
+          if(typeof key==='string'&&key.startsWith(activeSid+':')) _promotedCancelKeys.add(key);
+        });
+        const _cancelRowKey=m=>_steerCompositeKey(m.session_id||m._session_id,m.steer_id);
+        const _promotedCancelSteers=new Set(_previousMessages.filter(m=>{
+          if(!m||m.role!=='user'||!m.steer_id) return false;
+          const key=_cancelRowKey(m);
+          const isSteer=m.display_kind==='steer'||_cancelText(m).includes('[OUT-OF-BAND USER MESSAGE')||_cancelText(m).includes('{STEER_MARKER');
+          return isSteer&&key&&(_promotedCancelKeys.has(key)||!_pendingCancelKeys.has(key));
+        }));
         if(_promotedCancelSteers.size){
           const _merged=[..._nextMsgs3018];
           for(let _i=0;_i<_previousMessages.length;_i++){
             const _m=_previousMessages[_i];
             if(!_promotedCancelSteers.has(_m)) continue;
-            const _existing=_merged.find(n=>n&&n.role==='user'&&_cancelText(n)===_cancelText(_m));
+            const _mKey=_cancelRowKey(_m);
+            const _existing=_merged.find(n=>n&&n.role==='user'&&n.steer_id&&_cancelRowKey(n)===_mKey);
             if(_existing){
               if(_existing.display_kind!=='steer') _existing.display_kind='steer';
               continue;
@@ -8909,17 +8906,25 @@ function _wireSSE(source){
   // (loadSession, _restoreSettledSession, external active-session poll,
   // SSE error recovery) replaces S.messages with fresh server data, those
   // fields are dropped and the usage badge / duration / gateway routing
-  // pill flashes-then-disappears. Carry them forward by matching messages
-  // on (role, timestamp, content prefix) — the same identity the renderer
-  // already uses for stable keys.
+  // pill flashes-then-disappears. Non-steer messages retain their existing
+  // role/timestamp/content-prefix carry-forward. Steer rows never use that
+  // generic text key: identified rows use sessionId:steerId, and rows missing
+  // either half are excluded rather than matched ambiguously.
   function _messageIdentityKey(m){
     if(!m||!m.role) return '';
-    const ts=m._ts||m.timestamp||'';
     let body='';
     if(typeof m.content==='string') body=m.content;
     else if(Array.isArray(m.content)){
-      try{ body=m.content.map(p=>(p&&typeof p==='object')?(p.text||p.input_text||'')||'':String(p||'')).join('').slice(0,160); }catch(_){ body=''; }
+      try{ body=m.content.map(p=>(p&&typeof p==='object')?(p.text||p.input_text||'')||'':String(p||'')).join(''); }catch(_){ body=''; }
     }
+    const isSteer=!!(m.display_kind==='steer'||m.steer_id||
+      body.includes('[OUT-OF-BAND USER MESSAGE')||body.includes('STEER_MARKER'));
+    if(isSteer){
+      const key=typeof _steerCompositeKey==='function'
+        ? _steerCompositeKey(m.session_id||m._session_id,m.steer_id) : null;
+      return key ? `steer:${key}` : '';
+    }
+    const ts=m._ts||m.timestamp||'';
     return `${m.role}|${ts}|${body.slice(0,160)}`;
   }
   const _EPHEMERAL_TURN_FIELDS=['_turnUsage','_turnDuration','_turnTps','_gatewayRouting','_statusCard','_anchor_stream_id','_anchor_activity_scene'];
@@ -9240,18 +9245,18 @@ function _wireSSE(source){
         // user rows missing from the fetched tail (before the last assistant
         // row, so they precede the response).
         try{
-          const _promotedTexts=new Set();
-          if(window._steerDrainPromoted) window._steerDrainPromoted.forEach(t=>{
-            const _p=String(t||'').indexOf('|');
-            if(_p>=0 && String(t).slice(0,_p)!==activeSid) return; // other chat's drain
-            _promotedTexts.add(String(t||'').slice(_p>=0?_p+1:0).trim().toLowerCase());
+          const _promotedKeys=new Set();
+          if(window._steerDrainPromotedIds) window._steerDrainPromotedIds.forEach(key=>{
+            if(typeof key==='string'&&key.startsWith(activeSid+':')) _promotedKeys.add(key);
           });
-          const _have=new Set(_resolvedMessages.map(m=>String(m&&m.content||'').trim().toLowerCase()));
-          // Durable steer rows carry the [OUT-OF-BAND] wrapper, so match by
-          // substring to avoid duplicating an already-durable row.
+          const _settledRowKey=m=>_steerCompositeKey(m.session_id||m._session_id,m.steer_id);
+          // Carry forward only rows whose complete durable identity is in the
+          // active drain set. Same-text and bare-ID rows are not candidates.
           const _missing=_currentMessages.filter(m=>{
-            const _t=String(m&&m.content||'').trim().toLowerCase();
-            return m&&m.role==='user'&&_promotedTexts.has(_t)&&!_resolvedMessages.some(r=>String(r&&r.content||'').toLowerCase().includes(_t));
+            if(!m||m.role!=='user'||!m.steer_id) return false;
+            const key=_settledRowKey(m);
+            return key&&_promotedKeys.has(key)
+              &&!_resolvedMessages.some(r=>r&&r.steer_id&&_settledRowKey(r)===key);
           });
           if(_missing.length){
             const _lastAsstIdx=_resolvedMessages.map((m,i)=>({m,i})).filter(x=>x.m&&x.m.role==='assistant').pop();

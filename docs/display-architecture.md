@@ -136,12 +136,13 @@ tool-call/result blocks are left unchanged. Regressions:
 `tests/test_steer_order_merge.py`, including
 `test_adjacent_steers_keep_durable_order_when_response_is_first`.
 
-Exact settlement replay copies are removed only when a typed steer has the same
-non-null `steer_id`, exact timestamp, and normalized unwrapped text. The
-append-only display merge and `Session.save` apply this guard; rows without a
-shared steer ID, or with different IDs/text, remain unchanged. The existing
-deep-snapshot save guard runs first so concurrent alias appends retain their
-current behavior. Regression: `tests/test_steer_duplicate_rows.py`.
+Steer replay copies are identified by the composite `session_id:steer_id`
+key, never by a bare `steer_id`, timestamp, or normalized text. Both halves must
+be present; an unidentified row is preserved as ambiguous rather than matched by
+its label. The append-only display merge and `Session.save` apply that composite
+identity guard, so rows with different composite identities remain unchanged. The
+existing deep-snapshot save guard runs first so concurrent alias appends retain
+their current behavior. Regression: `tests/test_steer_duplicate_rows.py`.
 
 ### Steer-created live segments
 
@@ -234,43 +235,40 @@ Regression coverage: `tests/test_session_updated_atomic_swap.py`,
 
 ### Identity: durable dual key + session-scoped pending matching
 
-Every steer carries a `steer_id`. Fresh sends use a UUID attempt ID (with a
-random fallback) so independent tabs cannot allocate the same ID from the same
-persisted counter. Legacy numeric IDs remain supported for old acceptance and
-restore events and for existing transcripts; `window._steerSeqBySid` is retained
-for those legacy paths. The backend records the ID on acceptance
-(`session.steer_ids`, capped at 50) and the settlement merge stamps it once onto
-the persisted steer row. Where an ID is available, durable deletion and ID-aware
-settlement matching use the **dual primary key `sessionId:steerId`**.
+**`steer_id` is unique only within one session; it is not a global identifier.**
+Every cross-record identity, comparison, deletion marker, replay key, and DOM
+identity must use **`session_id:steer_id`** (written `sessionId:steerId` in
+JavaScript). A payload may carry `session_id` and `steer_id` as separate fields,
+but the pair must be used together. If either half is missing, there is no valid
+composite identity: preserve the row and do not fall back to text matching.
 
-Every **fresh send** creates a new pending entry and unique attempt `steer_id`,
+Fresh sends use UUID attempt IDs (with a random fallback) so independent tabs do
+not allocate the same attempt ID from a shared counter. That does not make a bare
+ID globally unique: legacy numeric IDs can restart at 1 in another session, and
+fresh UUIDs still need their session context when records are compared. Pending
+legacy entries are converted to the new ID style at session open; handled
+transcript rows are not rewritten or matched through legacy text.
+
+Every **fresh send** creates a new pending entry with its own attempt `steer_id`,
 even when its normalized prompt text matches an earlier send. Acceptance and
-drain notifications for that same attempt are deduped by the composite key
-`sessionId:steerId`; they do not create another pending row. Acceptance and
-drain payloads carry `steer_id` so the browser can resolve the exact attempt.
+drain notifications for that attempt are deduped by `sessionId:steerId`; they do
+not create another pending row. The backend records the ID on acceptance
+(`session.steer_ids`, capped at 50) and the settlement merge stamps it onto the
+persisted steer row. Durable deletion, settlement/replay matching, ordering, and
+pending-row hiding all require the same composite identity. Identical text or a
+different stamped row with a bare matching ID never satisfies the lookup.
 
-When both a pending entry and a rendered row have IDs, `_steerIsRendered`,
-pending-row hiding, settlement matching, and deletion all require the same
-composite identity. A different stamped row with identical text never satisfies
-the lookup. Normalized text is only a legacy fallback for events or rows without
-IDs; it must not override a conflicting stamped identity. Inline boxes use
-`streamId|id:<steer_id>` for identified attempts and the old
-`streamId|normalized-text` key only for legacy events. Drain flags likewise have
-an ID-scoped set (`_steerDrainPromotedIds`) alongside the legacy text set.
-`_steerPendingList()` prunes both flag sets when their matching pending entry is
-gone, including reload, deletion, and other-tab delivery with no local entry.
-`_reappendSteerIndicator` applies the same ownership rule to drain-key cleanup:
-an owned entry removes only its own session's text/ID keys, while the active-session
-alias is used only for legacy entries with no `sessionId`. Regression:
+Inline DOM and stream ownership keys may additionally carry `streamId` for
+cleanup, but `streamId` is not a substitute for the session half of steer
+identity. Drain flags likewise use the composite session/steer key;
+`_steerPendingList()` prunes flags when their matching pending entry is gone,
+including reload, deletion, and other-tab delivery. `_reappendSteerIndicator`
+applies the same ownership rule to cleanup: an owned entry removes only its own
+session's flags. Regression:
 `tests/test_steer_add_delete.py::test_leftover_cleanup_preserves_other_session_drain_flags`.
 Runtime acceptance records are reset at each steer-hook installation so a cached
 agent cannot reuse an old ID for a later same-text attempt; durable
 `session.steer_ids` metadata is retained separately.
-
-The session half matters because a bare `steer_id` can be reused in another chat.
-Fresh sends use UUID attempt IDs; legacy numeric IDs may still start at 1 within
-a session. Identical text can occur in the same or different chats; composite
-identity keeps deletion, promotion, and pending matching isolated by construction.
 Same-text and cross-tab regression coverage includes
 `test_fresh_steer_ids_are_unique_across_tabs`,
 `test_same_text_steer_events_keep_attempt_ids`,
@@ -303,9 +301,10 @@ Same-text and cross-tab regression coverage includes
 
 4. **STREAM ROW (hidden while pending)**
    - Next `/api/session` load includes the steer as a user row
-   - `ui.js` render: when both the row and pending entry have IDs, require the
-     same `sessionId:steerId`; otherwise use the legacy normalized-text fallback.
-     A matching non-permanent entry hides the stream row (`display:none`).
+   - `ui.js` render: require the row and pending entry to have the same complete
+     `sessionId:steerId` pair. If either half is missing, preserve the row as
+     ambiguous; never use normalized text as a substitute identity. A matching
+     non-permanent entry hides the stream row (`display:none`).
    - Steer is ONLY visible in the composer
 
 5. **PROMOTION (post-append activation; one steer per boundary)**
@@ -318,8 +317,8 @@ Same-text and cross-tab regression coverage includes
      `_webui_steer_activated` emits phase='drain' and promotes that one steer.
    - If no standalone row is appended, the steer is requeued and remains pending.
    - The activation handler appends a DOM inline box in the live turn and flags
-     the entry in `window._steerDrainPromotedIds` (or the legacy text set for an
-     event without an ID).
+     the entry in `window._steerDrainPromotedIds` using `sessionId:steerId`.
+     An event without a complete pair is not promoted or matched by text.
    - `_reappendSteerIndicator()` promotes only entries flagged for that attempt
      AND rendered (`_steerIsRendered` or an inline box present). It marks
      `s.permanent = true` and removes the entry from the pending box.
@@ -559,17 +558,17 @@ previous user prompt, while pinned followers finish at the current tail.
 1. **Steer in ONE place** — composer while pending, stream after promotion. Never both.
 2. **Steers show immediately** — optimistic render on enter, delivery in background.
 3. **No duplicate attempts or notifications** — fresh sends get distinct
-   session-scoped IDs; acceptance/drain notifications dedupe by that ID, with
-   normalized text only as a legacy fallback.
+   session-scoped IDs; acceptance/drain notifications dedupe by the complete
+   `sessionId:steerId` pair, never by bare ID or normalized text.
 4. **Clean display** — OOB markers (header + footer + steer markers) stripped at render time.
 5. **Adjacent steers stay separate** — no adjacency-based merge; related-steer classification is deferred.
 6. **No done-jump** — retain the live snapshot through settlement/collapse;
    pinned readers use the synchronous tail snap, and unpinned readers keep their
    position.
 7. **Steers never vanish — and never change sequence** — promotion is
-   activation-gated (`window._steerDrainPromotedIds`, or the legacy text set for
-   no-ID events, set by `_webui_steer_activated`, plus inline-box presence via
-   `_steerInlineBoxPresent`); a leftover restored
+   activation-gated by `window._steerDrainPromotedIds` using the complete
+   `sessionId:steerId` pair, set by `_webui_steer_activated`, plus inline-box
+   presence via `_steerInlineBoxPresent`; a leftover restored
    before `done` stays pending and deletable and is never blanket-promoted at settle.
 8. **Render window** — backend caps message list (~50). Steers outside the window stay in composer until confirmed rendered.
 
@@ -586,8 +585,9 @@ previous user prompt, while pinned followers finish at the current tail.
 **Mistake:** Calling `_showSteerIndicator` twice for the same attempt (once optimistically, once by an acceptance/drain notification).
 
 **Fix:** Fresh sends use `{freshSend:true}` and receive distinct IDs. Acceptance
-and drain notifications resolve the existing entry by `sessionId:steerId` instead
-of pushing another row; normalized text is only the legacy no-ID fallback.
+and drain notifications resolve the existing entry by the complete
+`sessionId:steerId` pair instead of pushing another row; normalized text is not
+an identity fallback after pending-legacy conversion.
 
 ### 3. OOB Marker Leaking
 
@@ -611,8 +611,8 @@ apply one fraction/gap formula to both pin states.
 **Mistake:** Promoting a steer from the composer to the stream without confirming it's actually rendered in `S.messages`.
 
 **Fix:** Promotion is activation-gated: `_reappendSteerIndicator` promotes only
-entries flagged by `_webui_steer_activated` (`window._steerDrainPromotedIds`, or
-the legacy text set for no-ID events) and confirmed present for that attempt
+entries flagged by `_webui_steer_activated` in `window._steerDrainPromotedIds`
+using `sessionId:steerId`, and confirmed present for that same composite attempt
 (`_steerIsRendered` or `_steerInlineBoxPresent`). A
 `pending_steer_leftover` restored before `done` remains editable and is excluded
 from settle promotion; never mark all pending entries permanent.

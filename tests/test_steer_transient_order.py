@@ -42,9 +42,9 @@ _SETUP = r"""
   S.session={session_id:'probe',title:'Probe',workspace:'/home/jvierra/workspace',messages:[],message_count:1,model:'',profile:'default'};
   S.messages=[{role:'user',content:'LAST PROMPT',timestamp:1}];
   S.busy=true; S.activeStreamId='stream-probe';
-  window._steerPending=[{text:'STEER TEXT',sessionId:'probe'}];
+  window._steerPending=[{id:'steer-1',text:'STEER TEXT',sessionId:'probe'}];
   window._steerInlineBoxes={};
-  window._steerDrainPromoted=new Set();
+  window._steerDrainPromotedIds=new Set();
   window._steerTestMode=()=>false;
   renderMessages({preserveScroll:true});
   attachLiveStream('probe','stream-probe');
@@ -76,7 +76,7 @@ _INSPECT = r"""
 def test_delivered_row_renders_without_local_pending_entry(steer_page):
     page = steer_page
     setup = _SETUP.replace(
-        "window._steerPending=[{text:'STEER TEXT',sessionId:'probe'}];",
+        "window._steerPending=[{id:'steer-1',text:'STEER TEXT',sessionId:'probe'}];",
         "window._steerPending=[];",
     )
     page.evaluate(setup)
@@ -86,7 +86,7 @@ def test_delivered_row_renders_without_local_pending_entry(steer_page):
       if(blocks) blocks.remove();
     }""")
     _emit(page, "steer_delivered", {
-        "text": "STEER TEXT", "session_id": "probe", "stream_id": "stream-probe", "phase": "drain",
+        "text": "STEER TEXT", "session_id": "probe", "stream_id": "stream-probe", "phase": "drain", "steer_id": "steer-1",
     })
     page.wait_for_timeout(300)
     state = page.evaluate("""() => ({
@@ -102,12 +102,12 @@ def test_delivered_row_renders_without_local_pending_entry(steer_page):
 def test_same_text_steer_events_keep_attempt_ids(steer_page):
     page = steer_page
     setup = _SETUP.replace(
-        "window._steerPending=[{text:'STEER TEXT',sessionId:'probe'}];",
-        "window._steerPending=[{id:'1',text:'STEER TEXT',sessionId:'probe'},"
-        "{id:'2',text:'STEER TEXT',sessionId:'probe'}];",
+        "window._steerPending=[{id:'steer-1',text:'STEER TEXT',sessionId:'probe'}];",
+        "window._steerPending=[{id:'steer-1',text:'STEER TEXT',sessionId:'probe'},"
+        "{id:'steer-2',text:'STEER TEXT',sessionId:'probe'}];",
     )
     page.evaluate(setup)
-    for steer_id in ("1", "2"):
+    for steer_id in ("steer-1", "steer-2"):
         _emit(page, "steer_delivered", {
             "text": "STEER TEXT", "session_id": "probe", "stream_id": "stream-probe",
             "phase": "acceptance", "steer_id": steer_id,
@@ -118,7 +118,7 @@ def test_same_text_steer_events_keep_attempt_ids(steer_page):
     assert len(state) == 2, state
     assert all(item["delivered"] for item in state), state
 
-    for steer_id in ("1", "2"):
+    for steer_id in ("steer-1", "steer-2"):
         _emit(page, "steer_delivered", {
             "text": "STEER TEXT", "session_id": "probe", "stream_id": "stream-probe",
             "phase": "drain", "steer_id": steer_id,
@@ -130,43 +130,43 @@ def test_same_text_steer_events_keep_attempt_ids(steer_page):
       inlineIds:Array.from(document.querySelectorAll('.steer-inline-box'))
         .map(el=>el.dataset.steerId||null),
     })""")
-    assert set(state["rows"]) == {"1", "2"}, state
+    assert set(state["rows"]) == {"steer-1", "steer-2"}, state
     assert len(state["rows"]) == 2, state
-    assert set(state["inlineIds"]) == {"1", "2"}, state
+    assert set(state["inlineIds"]) == {"steer-1", "steer-2"}, state
     assert len(state["inlineIds"]) == 2, state
 
 
-def test_legacy_text_drain_claims_only_one_same_text_attempt(steer_page):
-    page = steer_page
-    setup = _SETUP.replace(
-        "window._steerPending=[{text:'STEER TEXT',sessionId:'probe'}];",
-        "window._steerPending=["
-        "{id:'1',text:'STEER TEXT',sessionId:'probe'},"
-        "{id:'2',text:'STEER TEXT',sessionId:'probe'}];",
-    )
-    page.evaluate(setup)
-    page.evaluate("""() => {
-      S.messages=[{role:'user',content:'STEER TEXT',display_kind:'steer'}];
-      window._steerDrainPromoted=new Set(['probe|steer text']);
+def test_composite_drain_claims_only_matching_same_text_attempt(steer_page):
+    steer_page.evaluate(_SETUP)
+    steer_page.evaluate("""() => {
+      window._steerPending=[
+        {id:'steer-1',text:'STEER TEXT',sessionId:'probe'},
+        {id:'steer-2',text:'STEER TEXT',sessionId:'probe'}
+      ];
+      window._steerDrainPromotedIds=new Set(['probe:steer-1']);
+      S.messages=[
+        {role:'user',content:'STEER TEXT',display_kind:'steer',session_id:'probe',steer_id:'steer-1'},
+        {role:'user',content:'STEER TEXT',display_kind:'steer',session_id:'probe',steer_id:'steer-2'}
+      ];
       window._reappendSteerIndicator();
     }""")
-    state = page.evaluate("() => window._steerPending.map(s => ({id:s.id,permanent:!!s.permanent}))")
-    assert state == [{"id":"2", "permanent":False}], state
+    state = steer_page.evaluate("() => window._steerPending.map(s => ({id:s.id,permanent:!!s.permanent}))")
+    assert state == [{"id":"steer-2", "permanent":False}], state
 
 
 def test_pending_hiding_uses_row_attempt_id(steer_page):
     page = steer_page
     setup = _SETUP.replace(
-        "window._steerPending=[{text:'STEER TEXT',sessionId:'probe'}];",
+        "window._steerPending=[{id:'steer-1',text:'STEER TEXT',sessionId:'probe'}];",
         "window._steerPending=["
-        "{id:'1',text:'STEER TEXT',sessionId:'probe',permanent:true},"
-        "{id:'2',text:'STEER TEXT',sessionId:'probe',permanent:false}];",
+        "{id:'steer-1',text:'STEER TEXT',sessionId:'probe',permanent:true},"
+        "{id:'steer-2',text:'STEER TEXT',sessionId:'probe',permanent:false}];",
     )
     page.evaluate(setup)
     page.evaluate("""() => {
       S.messages=[
-        {role:'user',content:'STEER TEXT',display_kind:'steer',steer_id:'1'},
-        {role:'user',content:'STEER TEXT',display_kind:'steer',steer_id:'2'}
+        {role:'user',content:'STEER TEXT',display_kind:'steer',session_id:'probe',steer_id:'steer-1'},
+        {role:'user',content:'STEER TEXT',display_kind:'steer',session_id:'probe',steer_id:'steer-2'}
       ];
       renderMessages();
     }""")
@@ -174,25 +174,24 @@ def test_pending_hiding_uses_row_attempt_id(steer_page):
       id:m.steer_id,
       display:(document.getElementById('msg-user-'+i)||{}).style?.display || ''
     }))""")
-    assert state == [{"id":"1", "display":""}, {"id":"2", "display":"none"}], state
+    assert state == [{"id":"steer-1", "display":""}, {"id":"steer-2", "display":"none"}], state
 
 
 def test_settlement_does_not_promote_wrong_same_text_attempt(steer_page):
     page = steer_page
     setup = _SETUP.replace(
-        "window._steerPending=[{text:'STEER TEXT',sessionId:'probe'}];",
-        "window._steerPending=[{id:'2',text:'STEER TEXT',sessionId:'probe',permanent:false}];",
+        "window._steerPending=[{id:'steer-1',text:'STEER TEXT',sessionId:'probe'}];",
+        "window._steerPending=[{id:'steer-2',text:'STEER TEXT',sessionId:'probe',permanent:false}];",
     )
     page.evaluate(setup)
     page.evaluate("""() => {
-      S.messages=[{role:'user',content:'STEER TEXT',display_kind:'steer',steer_id:'1'}];
-      window._steerDrainPromoted=new Set();
+      S.messages=[{role:'user',content:'STEER TEXT',display_kind:'steer',session_id:'probe',steer_id:'steer-1'}];
       window._steerDrainPromotedIds=new Set();
       window._steerInlineBoxes={};
       window._reappendSteerIndicator({settled:true});
     }""")
     state = page.evaluate("() => window._steerPending.map(s => s.id)")
-    assert state == ["2"], state
+    assert state == ["steer-2"], state
 
 
 def test_live_rebuild_never_shows_saved_and_inline_steer_rows_together(steer_page):
@@ -200,7 +199,7 @@ def test_live_rebuild_never_shows_saved_and_inline_steer_rows_together(steer_pag
     page.evaluate(_SETUP)
     page.evaluate("()=>fixtureStream().emit('token',{text:'PRE-STEER TEXT',session_id:'probe',stream_id:'stream-probe'})")
     page.wait_for_timeout(200)
-    page.evaluate("()=>fixtureStream().emit('steer_delivered',{text:'STEER TEXT',session_id:'probe',stream_id:'stream-probe',phase:'drain'})")
+    page.evaluate("()=>fixtureStream().emit('steer_delivered',{text:'STEER TEXT',session_id:'probe',stream_id:'stream-probe',phase:'drain',steer_id:'steer-1'})")
     page.wait_for_timeout(200)
     page.evaluate("()=>fixtureStream().emit('token',{text:'POST-STEER RESPONSE',session_id:'probe',stream_id:'stream-probe'})")
     page.wait_for_timeout(200)
@@ -237,7 +236,7 @@ def _expanded_steer_sequence(page, mode="compact"):
     page.wait_for_timeout(250)
     _emit(page, "tool", {"name": "terminal", "tid": "qa-tool", "args": {"command": "pwd"}, "session_id": "probe", "stream_id": "stream-probe"})
     page.wait_for_timeout(250)
-    _emit(page, "steer_delivered", {"text": "STEER TEXT", "session_id": "probe", "stream_id": "stream-probe", "phase": "drain"})
+    _emit(page, "steer_delivered", {"text": "STEER TEXT", "session_id": "probe", "stream_id": "stream-probe", "phase": "drain", "steer_id": "steer-1"})
     page.wait_for_timeout(250)
     _emit(page, "tool_complete", {"name": "terminal", "tid": "qa-tool", "result": "done", "session_id": "probe", "stream_id": "stream-probe"})
     page.wait_for_timeout(250)
@@ -336,7 +335,7 @@ def test_steer_insertion_eagerly_creates_fresh_segment_at_current_text_position(
     })
     steer_page.wait_for_timeout(200)
     _emit(steer_page, "steer_delivered", {
-        "text": "STEER TEXT", "session_id": "probe", "stream_id": "stream-probe", "phase": "drain",
+        "text": "STEER TEXT", "session_id": "probe", "stream_id": "stream-probe", "phase": "drain", "steer_id": "steer-1",
     })
     steer_page.wait_for_timeout(200)
 
@@ -394,7 +393,10 @@ def test_two_steer_boundaries_keep_each_response_after_its_box(steer_page):
     ]:
         _emit(steer_page, name, {
             "text": text, "session_id": "probe", "stream_id": "stream-probe",
-            **({"phase": "drain"} if name == "steer_delivered" else {}),
+            **({
+                "phase": "drain",
+                "steer_id": "steer-1" if text == "STEER-ONE" else "steer-2",
+            } if name == "steer_delivered" else {}),
         })
         steer_page.wait_for_timeout(180)
     steer_page.wait_for_timeout(800)
@@ -438,7 +440,7 @@ def test_token_before_steer_is_not_lost_when_steer_precedes_render(steer_page):
       const frames=[]; let sampling=true;
       const sample=()=>{if(!sampling)return;frames.push(snapshot());requestAnimationFrame(sample);};
       emit('token',{text:'PRE-STEER PARAGRAPH',session_id:'probe',stream_id:'stream-probe'});
-      emit('steer_delivered',{text:'STEER TEXT',session_id:'probe',stream_id:'stream-probe',phase:'drain'});
+      emit('steer_delivered',{text:'STEER TEXT',session_id:'probe',stream_id:'stream-probe',phase:'drain',steer_id:'steer-1'});
       emit('tool',{name:'terminal',tid:'qa-tool',args:{command:'pwd'},session_id:'probe',stream_id:'stream-probe'});
       requestAnimationFrame(sample);
       await new Promise(resolve=>setTimeout(resolve,300));
@@ -453,3 +455,37 @@ def test_token_before_steer_is_not_lost_when_steer_precedes_render(steer_page):
         if sum("PRE-STEER PARAGRAPH" in row["text"] for row in frame) > 1
     ]
     assert not duplicate_frames, duplicate_frames
+
+
+def test_three_steer_boxes_survive_redraw_after_third_promotion(steer_page):
+    """Each activated steer prompt must survive a rebuild after the third one."""
+    steer_page.evaluate(_SETUP.replace(
+        "window._steerTestMode=()=>false;",
+        "window._steerTestMode=()=>true;",
+    ))
+    for steer_id, text in enumerate(("STEER-ONE", "STEER-TWO", "STEER-THREE"), 1):
+        _emit(steer_page, "steer_delivered", {
+            "text": text, "session_id": "probe", "stream_id": "stream-probe",
+            "phase": "drain", "steer_id": f"steer-{steer_id}",
+        })
+        steer_page.wait_for_timeout(150)
+        _emit(steer_page, "token", {
+            "text": f"RESPONSE-{steer_id}", "session_id": "probe",
+            "stream_id": "stream-probe",
+        })
+        steer_page.wait_for_timeout(150)
+
+    steer_page.evaluate("""() => {
+      renderMessages({preserveScroll:true});
+      if(window.__reappendProcessingSteerLines) window.__reappendProcessingSteerLines();
+    }""")
+    steer_page.wait_for_timeout(300)
+    state = steer_page.evaluate("""() => ({
+      registry:Object.keys(window._steerInlineBoxes||{}),
+      boxes:Array.from(document.querySelectorAll('.steer-inline-box'))
+        .map(box=>({text:box.textContent,connected:box.isConnected,
+          visible:!!box.getClientRects().length&&getComputedStyle(box).display!=='none'})),
+    })""")
+    assert [box["text"] for box in state["boxes"] if box["visible"]] == [
+        "SteerSTEER-ONE", "SteerSTEER-TWO", "SteerSTEER-THREE"
+    ], state

@@ -2286,7 +2286,7 @@ class Session:
             'steer_ids',
         ]
         guarded_messages, exact_replay_rows_removed = _deduplicate_exact_stable_messages(self.messages)
-        guarded_messages, steer_replay_rows_removed = _deduplicate_steer_replay_messages(guarded_messages)
+        guarded_messages, steer_replay_rows_removed = _deduplicate_steer_replay_messages(guarded_messages, self.session_id)
         exact_replay_rows_removed += steer_replay_rows_removed
         if exact_replay_rows_removed:
             logger.warning(
@@ -2424,7 +2424,7 @@ class Session:
                             (
                                 existing_guarded_messages,
                                 existing_steer_replay_rows_removed,
-                            ) = _deduplicate_steer_replay_messages(existing_guarded_messages)
+                            ) = _deduplicate_steer_replay_messages(existing_guarded_messages, self.session_id)
                             existing_exact_replay_rows_removed += existing_steer_replay_rows_removed
                     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, AttributeError):
                         existing_msg_count = -1  # corrupt → always back up
@@ -2471,7 +2471,7 @@ class Session:
                                 (
                                     existing_guarded_messages,
                                     existing_steer_replay_rows_removed,
-                                ) = _deduplicate_steer_replay_messages(existing_guarded_messages)
+                                ) = _deduplicate_steer_replay_messages(existing_guarded_messages, self.session_id)
                                 existing_exact_replay_rows_removed += existing_steer_replay_rows_removed
                         except (json.JSONDecodeError, ValueError, AttributeError):
                             existing = None
@@ -13232,14 +13232,14 @@ def _decode_state_db_content(value):
     return decoded
 
 
-def _project_state_db_message(row, available, id_col, optional, *, include_row_identity=False):
+def _project_state_db_message(
+    row, available, id_col, optional, *, session_id, include_row_identity=False
+):
     """Authoritative state.db row → WebUI message projection (#6826 r4).
 
-    Shared by ``get_state_db_session_messages`` and the regeneration
-    single-snapshot helper so the bounded tail can never drift from the
-    canonical reader: JSON-decode content/tool_calls/reasoning payloads, omit
-    empty fields, keep durable row id private for provider replays and native
-    image projections, and apply ``tool_name → name``.
+    ``session_id`` is explicitly supplied by the reader.  A steer ID is restored
+    only when that context can be combined into a complete owner/ID identity;
+    an unidentified row remains present but never acquires a bare steer ID.
     """
     msg = {
         'role': row['role'],
@@ -13252,9 +13252,47 @@ def _project_state_db_message(row, available, id_col, optional, *, include_row_i
         value = row[col]
         if value in (None, ''):
             continue
-        if col in {'tool_calls', 'reasoning_details', 'codex_reasoning_items', 'codex_message_items'}:
+        if col in {
+            'tool_calls', 'reasoning_details', 'codex_reasoning_items', 'codex_message_items',
+            'display_metadata',
+        }:
             value = _json_loads_if_string(value)
         msg[col] = value
+    # ``steer_id`` is display identity, not provider content.  The agent
+    # persists it in display_metadata because the SQLite messages table has no
+    # dedicated steer column; restore the complete pair on every DB read.
+    display_metadata = msg.get('display_metadata')
+    if isinstance(display_metadata, dict):
+        steer_id = display_metadata.get('steer_id')
+        if steer_id is not None and not isinstance(steer_id, bool) and str(steer_id).strip():
+            row_keys = set(row.keys())
+            row_session_id = (
+                row['session_id'] if 'session_id' in row_keys
+                else row['_session_id'] if '_session_id' in row_keys
+                else None
+            )
+            owner_session_id = None
+            if session_id is not None and not isinstance(session_id, bool) and str(session_id).strip():
+                owner_session_id = row_session_id or session_id
+            if owner_session_id is not None:
+                owner_session_id = str(owner_session_id).strip()
+                msg['session_id'] = owner_session_id
+                msg['steer_id'] = str(steer_id).strip()
+                display_metadata = dict(display_metadata)
+                display_metadata['steer_id'] = msg['steer_id']
+                display_metadata['session_id'] = owner_session_id
+                msg['display_metadata'] = display_metadata
+            else:
+                # Preserve the row and its other metadata, but never expose a
+                # bare steer ID without its owning session.
+                msg.pop('steer_id', None)
+                display_metadata = dict(display_metadata)
+                display_metadata.pop('steer_id', None)
+                display_metadata.pop('session_id', None)
+                if display_metadata:
+                    msg['display_metadata'] = display_metadata
+                else:
+                    msg.pop('display_metadata', None)
     native_image_projection = (
         msg.get('role') == 'user'
         and isinstance(msg.get('content'), str)
@@ -13392,6 +13430,8 @@ def get_state_db_session_messages(
                 # sidecar in the WebUI's internal history; the provider-safe
                 # projection strips it before any direct API request.
                 'api_content',
+                'display_kind',
+                'display_metadata',
             ]
             id_col = ['id'] if 'id' in available else []
             revision_cols = []
@@ -13546,6 +13586,7 @@ def get_state_db_session_messages(
                 msgs.append(
                     _project_state_db_message(
                         row, available, bool(id_col), optional,
+                        session_id=sid,
                         include_row_identity=include_row_identity,
                     )
                 )
@@ -13807,7 +13848,7 @@ def get_state_db_regeneration_tail_snapshot(
             optional = [
                 'tool_call_id', 'tool_calls', 'tool_name', 'reasoning',
                 'reasoning_details', 'codex_reasoning_items', 'reasoning_content',
-                'codex_message_items', 'api_content',
+                'codex_message_items', 'api_content', 'display_kind', 'display_metadata',
             ]
             tail_select = ['id', 'role', 'content', 'timestamp'] if 'id' in available else ['role', 'content', 'timestamp']
             for col in optional + (['active'] if 'active' in available else []):
@@ -13820,7 +13861,9 @@ def get_state_db_regeneration_tail_snapshot(
             )
             cur.execute(tail_sql, (str(sid), floor_ts))
             tail_rows = [
-                _project_state_db_message(r, available, 'id' in available, optional)
+                _project_state_db_message(
+                    r, available, 'id' in available, optional, session_id=sid
+                )
                 for r in cur.fetchall()
             ]
             tail_keys = [
@@ -14031,6 +14074,7 @@ def _reconciled_visible_count_for_sidebar(
         merged = merge_session_messages_append_only(
             sidecar_messages,
             stamped,
+            session_id=getattr(session, 'session_id', None),
             truncation_watermark=getattr(session, 'truncation_watermark', None),
             truncation_boundary=getattr(session, 'truncation_boundary', None),
         )
@@ -16250,79 +16294,98 @@ def _is_steer_message_for_order(message: dict) -> bool:
     return isinstance(text, str) and "[OUT-OF-BAND USER MESSAGE" in text
 
 
-def _message_order_key(message: dict):
-    """Return an exact sequence-matching key, normalizing steer wrappers."""
-    if _is_steer_message_for_order(message):
-        content = message.get("content")
-        if isinstance(content, str):
-            text = content
-        elif (
-            isinstance(content, list)
-            and len(content) == 1
-            and isinstance(content[0], dict)
-            and isinstance(content[0].get("text"), str)
-        ):
-            text = content[0]["text"]
-        else:
-            text = None
-        if isinstance(text, str):
-            # Reuse the protocol unwrappers so raw state.db rows and clean
-            # sidecar rows describe the same steer for sequence matching.
-            from api.streaming import _strip_workspace_prefix, _unwrap_single_oob_frame
+def _steer_order_identity(message: dict, session_id):
+    """Return the session-scoped steer key using explicit session context."""
+    if session_id is None or isinstance(session_id, bool) or not str(session_id).strip():
+        return None
+    row_session_id = message.get("session_id") or message.get("_session_id")
+    if row_session_id is not None:
+        session_id = row_session_id
+    steer_id = message.get("steer_id")
+    if steer_id is None or isinstance(steer_id, bool) or not str(steer_id).strip():
+        return None
+    return f"{str(session_id).strip()}:{str(steer_id).strip()}"
 
-            text = _strip_workspace_prefix(text, include_legacy=True)
-            unwrapped = _unwrap_single_oob_frame(text)
-            if unwrapped is not None:
-                text = unwrapped
-            text = _strip_workspace_prefix(text, include_legacy=True)
-            return ("steer", " ".join(text.split()))
+
+def _message_order_key(message: dict, session_id=None):
+    """Return an identity key for sequence matching, never steer text."""
+    if _is_steer_message_for_order(message):
+        identity = _steer_order_identity(message, session_id)
+        if identity is not None:
+            return ("steer", identity)
+        # An unidentified historical row has no safe cross-projection identity.
+        # Object identity is deliberately narrower than label matching; replay
+        # copies with different objects remain ambiguous and are not merged.
+        return ("unidentified_steer_object", id(message))
     return _session_message_visible_key(message, normalize_workspace_prefix=True)
 
 
-def _steer_replay_key(message: dict):
-    """Identify only the same typed steer replay, not a new identical send.
-
-    A settlement replay can lose the durable row metadata while retaining the
-    steer ID and exact timestamp.  Requiring all three fields plus normalized
-    steer text avoids guessing when repeated rows are ambiguous.
-    """
+def _steer_replay_key(message: dict, session_id=None):
+    """Identify replay copies solely by ``sessionId:steerId``."""
     if not _is_steer_message_for_order(message):
         return None
-    steer_id = message.get("steer_id")
-    if isinstance(steer_id, bool) or not isinstance(steer_id, (str, int)):
-        return None
-    if not str(steer_id).strip():
-        return None
-    timestamp = _message_exact_timestamp(message)
-    if timestamp is None:
-        return None
-    return (str(steer_id), timestamp, _message_order_key(message))
+    identity = _steer_order_identity(message, session_id)
+    return ("steer", identity) if identity is not None else None
 
 
-def _deduplicate_steer_replay_messages(messages: list):
+_STEER_OOB_OPEN_RE = re.compile(
+    r"\[OUT-OF-BAND\s+USER\s+MESSAGE(?:\s*(?:—|-)\s*.*?)?\]",
+    re.IGNORECASE,
+)
+_STEER_OOB_CLOSE_RE = re.compile(r"\[/OUT-OF-BAND\s+USER\s+MESSAGE\]", re.IGNORECASE)
+
+
+def _steer_replay_content(message: dict):
+    """Return comparable content, unwrapping only one validated transport frame.
+
+    This is not a general text-normalization or identity fallback. It exists so
+    a plain sidecar row and its exact OOB-wrapped replay can be recognized;
+    conflicting content with the same composite steer ID remains distinct.
+    """
+    content = _message_content_text(message)
+    if not isinstance(content, str):
+        return None
+    stripped = content.strip()
+    opens = list(_STEER_OOB_OPEN_RE.finditer(stripped))
+    closes = list(_STEER_OOB_CLOSE_RE.finditer(stripped))
+    if len(opens) != 1 or len(closes) != 1:
+        return content
+    opening, closing = opens[0], closes[0]
+    if opening.start() != 0 or closing.end() != len(stripped) or opening.end() > closing.start():
+        return content
+    inner = stripped[opening.end():closing.start()]
+    if _STEER_OOB_OPEN_RE.search(inner) or _STEER_OOB_CLOSE_RE.search(inner):
+        return content
+    return inner.strip("\r\n").strip()
+
+
+def _deduplicate_steer_replay_messages(messages: list, session_id=None):
     """Remove exact steer replays while preserving ambiguous/different sends."""
-    seen = set()
+    seen = {}
     deduplicated = []
     removed = 0
     for message in messages or []:
-        key = _steer_replay_key(message)
-        if key is not None and key in seen:
-            removed += 1
-            continue
-        deduplicated.append(message)
+        key = _steer_replay_key(message, session_id)
         if key is not None:
-            seen.add(key)
+            content = _steer_replay_content(message)
+            variants = seen.setdefault(key, [])
+            if content is not None and content in variants:
+                removed += 1
+                continue
+            if content is not None:
+                variants.append(content)
+        deduplicated.append(message)
     return deduplicated, removed
 
 
-def _message_indices_for_durable_order(messages: list, target: dict) -> list[int]:
+def _message_indices_for_durable_order(messages: list, target: dict, session_id=None) -> list[int]:
     """Return exact counterpart indices without using timestamp ordering."""
     is_steer = _is_steer_message_for_order(target)
-    target_key = _message_order_key(target)
+    target_key = _message_order_key(target, session_id)
     candidates = [
         index
         for index, message in enumerate(messages)
-        if _message_order_key(message) == target_key
+        if _message_order_key(message, session_id) == target_key
         and _message_private_identity_compatible(message, target)
     ]
     if not candidates:
@@ -16350,36 +16413,10 @@ def _message_indices_for_durable_order(messages: list, target: dict) -> list[int
             return []
         candidates = exact
     if is_steer:
-        target_steer_id = target.get("steer_id")
-        if target_steer_id is not None:
-            candidates = [
-                index
-                for index in candidates
-                if messages[index].get("steer_id") in (None, target_steer_id)
-            ]
-        if not candidates:
-            return []
-        if len(candidates) == 1:
-            return candidates
-        steer_ids = {
-            messages[index].get("steer_id")
-            for index in candidates
-            if messages[index].get("steer_id") is not None
-        }
-        # A multi-row move is safe only when every candidate has the same
-        # non-null steer ID. The durable target may lack an ID when the
-        # sidecar carries it; unidentified duplicates remain ambiguous.
-        if len(steer_ids) != 1:
-            return []
-        shared_steer_id = next(iter(steer_ids))
-        if any(
-            messages[index].get("steer_id") != shared_steer_id
-            for index in candidates
-        ):
-            return []
-        if target_steer_id is not None and shared_steer_id != target_steer_id:
-            return []
-        return candidates
+        # Candidates were selected by the composite key above.  Never let a
+        # missing steer ID stand in for a identified row, and never move an
+        # unidentified row using its text or object position.
+        return candidates if target_key[0] == "steer" else []
     if len(candidates) == 1:
         return candidates
     if target_timestamp is not None:
@@ -16393,7 +16430,7 @@ def _message_indices_for_durable_order(messages: list, target: dict) -> list[int
     return []
 
 
-def _repair_steer_durable_order(messages: list, state_messages: list) -> None:
+def _repair_steer_durable_order(messages: list, state_messages: list, session_id=None) -> None:
     """Keep steers before their following durable row despite clock skew.
 
     The sidecar can already contain a streamed assistant response while the
@@ -16413,8 +16450,8 @@ def _repair_steer_durable_order(messages: list, state_messages: list) -> None:
         next_message = state_messages[state_index + 1]
         if next_message.get("role") == "tool" or next_message.get("tool_calls"):
             continue
-        steer_indices = _message_indices_for_durable_order(messages, steer)
-        next_indices = _message_indices_for_durable_order(messages, next_message)
+        steer_indices = _message_indices_for_durable_order(messages, steer, session_id)
+        next_indices = _message_indices_for_durable_order(messages, next_message, session_id)
         if not steer_indices or len(next_indices) != 1:
             continue
         next_index = next_indices[0]
@@ -16540,6 +16577,7 @@ def merge_session_messages_append_only(
     sidecar_messages: list,
     state_messages: list,
     *,
+    session_id=None,
     truncation_watermark=None,
     truncation_boundary=None,
     incoming_provenance: Literal["unverified", "state_db"] = "unverified",
@@ -16559,6 +16597,7 @@ def merge_session_messages_append_only(
         merged_messages = _merge_session_messages_append_only_impl(
             sidecar_messages,
             state_messages,
+            session_id=session_id,
             truncation_watermark=truncation_watermark,
             truncation_boundary=truncation_boundary,
             incoming_provenance=incoming_provenance,
@@ -16566,7 +16605,7 @@ def merge_session_messages_append_only(
             cancelled_journal_source_messages=cancelled_journal_source_messages,
             cancelled_journal_prefix_start_verified=cancelled_journal_prefix_start_verified,
         )
-        deduplicated_messages, _ = _deduplicate_steer_replay_messages(merged_messages)
+        deduplicated_messages, _ = _deduplicate_steer_replay_messages(merged_messages, session_id)
         return deduplicated_messages
     finally:
         _STRUCTURED_IDENTITY_MEMO.reset(token)
@@ -16659,6 +16698,7 @@ def _merge_session_messages_append_only_impl(
     sidecar_messages: list,
     state_messages: list,
     *,
+    session_id=None,
     truncation_watermark=None,
     truncation_boundary=None,
     incoming_provenance=None,
@@ -17574,7 +17614,7 @@ def _merge_session_messages_append_only_impl(
             ):
                 row["_stopped_db_successor"] = True
     if incoming_provenance == "state_db":
-        _repair_steer_durable_order(merged_messages, state_messages)
+        _repair_steer_durable_order(merged_messages, state_messages, session_id)
     return merged_messages
 
 
@@ -17707,6 +17747,7 @@ def reconciled_state_db_messages_for_session(
     reconciled_messages = merge_session_messages_append_only(
         local_messages,
         state_messages,
+        session_id=getattr(session, "session_id", None),
         truncation_watermark=getattr(session, "truncation_watermark", None),
         truncation_boundary=getattr(session, "truncation_boundary", None),
         incoming_provenance="state_db",

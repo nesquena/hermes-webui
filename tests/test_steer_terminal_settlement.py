@@ -27,7 +27,7 @@ def test_terminal_exit_fences_before_event_and_keeps_guidance(worker_scene, monk
 
     def running():
         scene.agent.session_id = 'compressed-child'
-        scene.agent.steer('retained guidance')
+        scene.agent.steer('retained guidance', steer_id='steer-retained', session_id='original')
         if outcome == 'exception':
             raise RuntimeError('terminal worker failure')
         if outcome == 'returned-error':
@@ -56,8 +56,7 @@ def test_cancel_emits_pending_leftover_before_cancel(worker_scene):
     reached, release = threading.Event(), threading.Event()
 
     def running():
-        scene.agent.session_id = 'compressed-child'
-        scene.agent.steer('retained guidance')
+        scene.agent.steer('retained guidance', steer_id='steer-retained', session_id='original')
         reached.set()
         assert release.wait(5), 'cancel barrier timed out'
 
@@ -88,9 +87,8 @@ def test_cancel_restores_multiple_pending_steers_individually(worker_scene):
     reached, release = threading.Event(), threading.Event()
 
     def running():
-        scene.agent.session_id = 'compressed-child'
-        scene.agent.steer('first steer')
-        scene.agent.steer('second steer')
+        scene.agent.steer('first steer', steer_id='steer-first', session_id='original')
+        scene.agent.steer('second steer', steer_id='steer-second', session_id='original')
         reached.set()
         assert release.wait(5), 'cancel barrier timed out'
 
@@ -115,8 +113,10 @@ def test_cancel_restores_multiple_pending_steers_individually(worker_scene):
     assert max(leftover_indices) < min(cancel_indices), events
 
 
-def test_cancel_relay_preserves_ticketed_gateway_steer():
+def test_cancel_relay_preserves_ticketed_gateway_steer(monkeypatch):
     """The cancel relay must not consume a gateway-owned buffered transfer."""
+    monkeypatch.setattr(streaming, "get_session", lambda sid: types.SimpleNamespace(active_stream_id=None))
+    monkeypatch.setattr(streaming, "session_writeback_owner", lambda sid: "run")
     ticketed = types.SimpleNamespace(ticket="gateway-claim", text="gateway steer")
     agent = types.SimpleNamespace(
         _pending_steer_parts=[ticketed],
@@ -136,36 +136,40 @@ def test_cancel_relay_preserves_ticketed_gateway_steer():
     events = []
     q = types.SimpleNamespace(put_nowait=lambda item: events.append(item))
 
-    streaming._emit_cancel_pending_steer_leftovers(agent, q, "session")
+    streaming._emit_cancel_pending_steer_leftovers(agent, q, "session", "run")
 
     assert agent.pending == ["gateway steer"]
     assert agent._pending_steer_parts == [ticketed]
     assert events == []
 
 
-def test_cancel_relay_restores_unpromoted_steers_separately():
+def test_cancel_relay_restores_unpromoted_steers_separately(monkeypatch):
     """Accepted steers left by an earlier drain must survive Stop too."""
+    monkeypatch.setattr(streaming, "get_session", lambda sid: types.SimpleNamespace(active_stream_id=None))
+    monkeypatch.setattr(streaming, "session_writeback_owner", lambda sid: "run")
     agent = types.SimpleNamespace(
         _pending_steer_parts=[],
         pending=[],
-        _webui_steer_unpromoted=["first steer", "second steer"],
+        _webui_steer_unpromoted=[("first steer", "steer-first"), ("second steer", "steer-second")],
         _drain_leftover_steer=lambda: None,
         _drain_pending_steer=lambda: None,
     )
     events = []
     q = types.SimpleNamespace(put_nowait=lambda item: events.append(item))
 
-    streaming._emit_cancel_pending_steer_leftovers(agent, q, "session")
+    streaming._emit_cancel_pending_steer_leftovers(agent, q, "session", "run")
 
     assert [item[1]["text"] for item in events] == ["first steer", "second steer"]
     assert agent._webui_steer_unpromoted == []
 
 
-def test_cancel_relay_preserves_multiple_pending_steer_parts():
+def test_cancel_relay_preserves_multiple_pending_steer_parts(monkeypatch):
     """Cancel returns each original steer separately, without newline splitting."""
+    monkeypatch.setattr(streaming, "get_session", lambda sid: types.SimpleNamespace(active_stream_id=None))
+    monkeypatch.setattr(streaming, "session_writeback_owner", lambda sid: "run")
     parts = [
-        types.SimpleNamespace(ticket=None, text="first steer"),
-        types.SimpleNamespace(ticket=None, text="second steer\nwith a newline"),
+        types.SimpleNamespace(ticket=None, text="first steer", steer_id="steer-first", session_id="session"),
+        types.SimpleNamespace(ticket=None, text="second steer\nwith a newline", steer_id="steer-second", session_id="session"),
     ]
     agent = types.SimpleNamespace(
         _pending_steer_parts=list(parts),
@@ -175,28 +179,28 @@ def test_cancel_relay_preserves_multiple_pending_steer_parts():
     def drain_leftover():
         agent._pending_steer_parts.clear()
         agent.pending.clear()
-        return "\n".join(part.text for part in parts)
+        agent._steer_last_drain = ("\n".join(part.text for part in parts), parts)
+        return agent._steer_last_drain[0]
 
     agent._drain_leftover_steer = drain_leftover
     agent._drain_pending_steer = lambda: None
     events = []
     q = types.SimpleNamespace(put_nowait=lambda item: events.append(item))
 
-    streaming._emit_cancel_pending_steer_leftovers(agent, q, "session")
+    streaming._emit_cancel_pending_steer_leftovers(agent, q, "session", "run")
 
     assert [item[1]["text"] for item in events] == [
         "first steer", "second steer\nwith a newline"
     ]
 
 
-def test_delete_only_removes_most_recent_matching_steer():
-    """Deleting one steer must not erase identical steers from earlier
-    turns — text alone cannot distinguish them."""
+def test_delete_uses_the_complete_steer_identity():
+    """Deleting one steer must not erase identical steers from earlier turns."""
     import pathlib
     src = (pathlib.Path(__file__).resolve().parent.parent / "api" / "routes.py").read_text(encoding="utf-8")
-    assert "_last_match_idx" in src, "delete-steer must remove only the most recent matching row"
-    streaming = (pathlib.Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
-    assert "_deleted_last_idx" in streaming, "merge must drop only the most recent occurrence per deleted identity"
+    assert "dual_key = f\"{session_id}:{steer_id}\"" in src, \
+        "delete-steer must use session_id:steer_id, not text"
+    assert "_row_steer_key" in src, "row matching must remain identity-based"
 
 
 def test_cancel_guard_emits_late_pending_leftover(worker_scene):
@@ -206,7 +210,7 @@ def test_cancel_guard_emits_late_pending_leftover(worker_scene):
 
     def running():
         scene.agent.session_id = 'compressed-child'
-        scene.agent.steer('late guidance')
+        scene.agent.steer('late guidance', steer_id='steer-late', session_id='original')
         # The cancel helper snapshots this no-drain instance. The worker's
         # local agent still has the pending steer and settles it after Stop.
         config.AGENT_INSTANCES['run'] = types.SimpleNamespace(
@@ -240,12 +244,16 @@ def test_completion_hands_back_pending_steers_one_at_a_time(worker_scene):
 
     def running():
         scene.agent.session_id = 'compressed-child'
-        scene.agent.steer('first steer')
-        scene.agent.steer('second steer')
+        scene.agent.steer('first steer', steer_id='steer-first', session_id='original')
+        scene.agent.steer('second steer', steer_id='steer-second', session_id='original')
 
         def drain_leftover():
             with scene.agent.pending_lock:
-                return scene.agent.pending.pop(0) if scene.agent.pending else None
+                if not scene.agent.pending:
+                    return None
+                part = scene.agent.pending.pop(0)
+                scene.agent._steer_last_drain = (part.text, [part])
+                return part.text
 
         scene.agent._drain_leftover_steer = drain_leftover
 
@@ -255,7 +263,7 @@ def test_completion_hands_back_pending_steers_one_at_a_time(worker_scene):
     delivered = [data['text'] for event, data in events if event == 'steer_delivered']
     leftovers = [data['text'] for event, data in events if event == 'pending_steer_leftover']
     assert delivered == [], f'delivered={delivered}'
-    assert leftovers == ['first steer', 'second steer'], f'leftovers={leftovers}'
+    assert leftovers == ['first steer', 'second steer'], f'events={list(scene.events.queue)}'
     assert scene.agent.pending == []
 
 
@@ -268,9 +276,12 @@ def test_finalizer_joined_leftover_preserves_original_steer_parts(worker_scene):
         agent._pending_steer_parts = []
         agent._pending_steer = None
 
-        def steer(text):
+        def steer(text, *, ticket=None, voice=None, steer_id=None, session_id=None):
             agent._pending_steer_parts.append(
-                types.SimpleNamespace(ticket=None, text=text)
+                types.SimpleNamespace(
+                    ticket=ticket, text=text, voice=voice,
+                    steer_id=steer_id, session_id=session_id,
+                )
             )
             agent.pending.append(text)
             return True
@@ -280,17 +291,19 @@ def test_finalizer_joined_leftover_preserves_original_steer_parts(worker_scene):
             remaining = [part for part in parts if part.ticket is not None]
             agent._pending_steer_parts = remaining
             agent.pending = [part.text for part in remaining]
-            return "\n".join(
-                part.text for part in parts if part.ticket is None
-            ) or None
+            drained = [part for part in parts if part.ticket is None]
+            agent._steer_last_drain = (
+                "\n".join(part.text for part in drained) or None, drained
+            )
+            return agent._steer_last_drain[0]
 
         agent.steer = steer
         agent._drain_leftover_steer = drain_leftover
 
     def running():
         scene.agent.session_id = "compressed-child"
-        scene.agent.steer("first steer")
-        scene.agent.steer("second steer")
+        scene.agent.steer("first steer", steer_id="steer-first", session_id="original")
+        scene.agent.steer("second steer", steer_id="steer-second", session_id="original")
         text = scene.agent._drain_leftover_steer()
         scene.result = {
             "messages": [
@@ -326,9 +339,11 @@ def test_terminal_settlement_preserves_ticketed_gateway_steer(worker_scene):
             remaining = [part for part in parts if part.ticket is not None]
             agent._pending_steer_parts = remaining
             agent.pending = [part.text for part in remaining]
-            return "\n".join(
-                part.text for part in parts if part.ticket is None
-            ) or None
+            drained = [part for part in parts if part.ticket is None]
+            agent._steer_last_drain = (
+                "\n".join(part.text for part in drained) or None, drained
+            )
+            return agent._steer_last_drain[0]
 
         agent._drain_leftover_steer = drain_leftover
 
@@ -365,6 +380,9 @@ def test_finalizing_response_preserves_browser_live_stream_without_popup():
     predicate = source[source.index('function _steerFallbackIsDeadRun('):source.index('function _steerOwnerStreamIsCurrent(')]
     script = r'''
 const assert=require('node:assert/strict');
+const window={_steerPending:[]};
+function _newSteerId(){return 'steer-test';}
+function _showSteerIndicator(){return {id:'steer-test'};}
 const _steerUncertainBySid=new Map(),_steerDraftRevision=()=>0;
 const _steerUncertainDrop=(sid,e)=>{const set=_steerUncertainBySid.get(sid);return !!set&&set.delete(e);};
 const S={session:{session_id:'s',active_stream_id:'run'},activeStreamId:'run',busy:true,pendingFiles:[]};

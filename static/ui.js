@@ -25252,25 +25252,20 @@ function renderMessages(options){
       // This catches OOB-delivered steers that are persisted as plain user rows.
       if(typeof window._steerPendingList==='function'){
         const pending=window._steerPendingList();
-        // Text-part content: extract parts like _steerIsRendered, or
-        // String() turns objects into "[object Object]" and the pending
-        // check misses the composer entry (steer in three places).
+        // Extract text-part content for rendering without turning objects into
+        // "[object Object]". Pending-row identity is checked separately below
+        // with sessionId:steerId, never with this display text.
         const _rawC = (m.display_content!==undefined ? m.display_content : m.content);
         const contentText=(Array.isArray(_rawC)?_rawC.map(p=>typeof p==='string'?p:(p&&p.text)||'').join(''):String(_rawC||'')).trim();
-        const contentHead=contentText.slice(0,60).toLowerCase();
-        // P1 fix (#4): match the specific delivered steer row, not every user
-        // message sharing the first 60 characters. An earlier ordinary prompt
-        // ("continue") must stay visible while a steer with the same text is
-        // pending. Composer steers persist as display_kind='steer' (or carry the
-        // OOB/marker frame in content); ordinary prompts carry neither.
+        // Match the specific delivered steer row by its complete composite
+        // identity. An earlier ordinary prompt with the same display text must
+        // stay visible while a different steer is pending.
         const _pendingSession=(typeof S!=='undefined'&&S&&S.session)?S.session.session_id:'';
         const _pendingMatch=pending.some(s=>{
-          if(s.permanent)return false;
-          if(s.sessionId&&_pendingSession&&s.sessionId!==_pendingSession)return false;
-          // Identified rows and entries must match the same attempt. Text is
-          // only a fallback for legacy entries/rows without both IDs.
-          if(m.steer_id&&s.id)return String(s.id)===String(m.steer_id);
-          return String(s.text||'').trim().toLowerCase().slice(0,60)===contentHead;
+          if(s.permanent||s.sessionId!==_pendingSession)return false;
+          const pendingKey=_steerCompositeKey(s.sessionId,s.id);
+          const rowKey=_steerCompositeKey(m.session_id||m._session_id,m.steer_id);
+          return !!(pendingKey&&rowKey&&pendingKey===rowKey);
         });
         let isPending=_isSteerRow(m)&&_pendingMatch;
         // Joe steer bug #2: while the live turn owns the stream, the steer's box
@@ -25280,11 +25275,7 @@ function renderMessages(options){
         // the saved row is painted before the live turn for one frame and the
         // inline box is later restored, producing the visible jump.
         if(!isPending&&_isSteerRow(m)){
-          const _normalized=contentText.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
-          const _streamId=((typeof S!=='undefined'&&S.activeStreamId)||(
-            _preservedLiveTurn&&sid&&INFLIGHT[sid]?INFLIGHT[sid].streamId:''
-          )||'');
-          const _key=_streamId+'|'+(m.steer_id?'id:'+String(m.steer_id).replace(/[^a-z0-9]/gi,''):_normalized);
+          const _key=_steerCompositeKey(m.session_id||m._session_id,m.steer_id);
           const _liveTurns=[document.getElementById('liveAssistantTurn'),_preservedLiveTurn].filter(Boolean);
           const _hasInlineBox=_liveTurns.some(_lt=>{
             const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
