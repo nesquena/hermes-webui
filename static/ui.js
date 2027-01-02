@@ -11152,11 +11152,15 @@ function renderMd(raw){
     // Stash backtick code spans first so bold/italic never esc() their content
     const _code_stash=[];
     t=t.replace(/`([^`\n]+)`/g,(_,x)=>{_code_stash.push(`<code>${esc(x)}</code>`);return `\x00C${_code_stash.length-1}\x00`;});
-    t=t.replace(/\*\*\*(.+?)\*\*\*/g,(_,x)=>`<strong><em>${esc(x)}</em></strong>`);
-    t=t.replace(/\*\*(.+?)\*\*/g,(_,x)=>`<strong>${esc(x)}</strong>`);
-    t=t.replace(/\*([^\s*](?:[^*\n]*?[^\s*])?)\*/g,(_,x)=>`<em>${esc(x)}</em>`);
+    // Protect generated tags, not their contents, from later esc() passes (#9699).
+    const _em_stash=[];
+    const _em_tag=(tag)=>{_em_stash.push(tag);return `\x00S${_em_stash.length-1}\x00`;};
+    t=t.replace(/\*\*\*(.+?)\*\*\*/g,(_,x)=>`${_em_tag('<strong>')}${_em_tag('<em>')}${esc(x)}${_em_tag('</em>')}${_em_tag('</strong>')}`);
+    t=t.replace(/\*\*(.+?)\*\*/g,(_,x)=>`${_em_tag('<strong>')}${esc(x)}${_em_tag('</strong>')}`);
+    t=t.replace(/\*([^\s*](?:[^*\n]*?[^\s*])?)\*/g,(_,x)=>`${_em_tag('<em>')}${esc(x)}${_em_tag('</em>')}`);
     // Strikethrough: ~~text~~ → <del>text</del>
     t=t.replace(/~~(.+?)~~/g,(_,x)=>`<del>${esc(x)}</del>`);
+    t=t.replace(/\x00S(\d+)\x00/g,(_,i)=>_em_stash[+i]);
     // #487: Image pass — runs while code stash is active so ![x](url) inside
     // backticks stays protected as a \x00C token and is never rendered as <img>.
     // Must run before _code_stash restore and before _link_stash so the image
@@ -11231,10 +11235,14 @@ function renderMd(raw){
   // regexes don't esc() their content (e.g. **`code`** → <strong><code>code</code></strong>)
   const _ob_stash=[];
   s=s.replace(/(<code\b[^>]*>[\s\S]*?<\/code>)/g,m=>{_ob_stash.push(m);return `\x00O${_ob_stash.length-1}\x00`;});
-  s=s.replace(/\*\*\*(.+?)\*\*\*/g,(_,t)=>`<strong><em>${esc(t)}</em></strong>`);
-  s=s.replace(/\*\*(.+?)\*\*/g,(_,t)=>`<strong>${esc(t)}</strong>`);
-  s=s.replace(/\*([^\s*](?:[^*\n]*?[^\s*])?)\*/g,(_,t)=>`<em>${esc(t)}</em>`);
+  // Protect generated tags, not their contents, from later esc() passes (#9699).
+  const _em_stash=[];
+  const _em_tag=(tag)=>{_em_stash.push(tag);return `\x00S${_em_stash.length-1}\x00`;};
+  s=s.replace(/\*\*\*(.+?)\*\*\*/g,(_,t)=>`${_em_tag('<strong>')}${_em_tag('<em>')}${esc(t)}${_em_tag('</em>')}${_em_tag('</strong>')}`);
+  s=s.replace(/\*\*(.+?)\*\*/g,(_,t)=>`${_em_tag('<strong>')}${esc(t)}${_em_tag('</strong>')}`);
+  s=s.replace(/\*([^\s*](?:[^*\n]*?[^\s*])?)\*/g,(_,t)=>`${_em_tag('<em>')}${esc(t)}${_em_tag('</em>')}`);
   s=s.replace(/~~(.+?)~~/g,(_,t)=>`<del>${esc(t)}</del>`);
+  s=s.replace(/\x00S(\d+)\x00/g,(_,i)=>_em_stash[+i]);
   s=s.replace(/\x00O(\d+)\x00/g,(_,i)=>_ob_stash[+i]);
   s=s.replace(/^###### (.+)$/gm,(_,t)=>`<h6>${inlineMd(t)}</h6>`).replace(/^##### (.+)$/gm,(_,t)=>`<h5>${inlineMd(t)}</h5>`).replace(/^#### (.+)$/gm,(_,t)=>`<h4>${inlineMd(t)}</h4>`).replace(/^### (.+)$/gm,(_,t)=>`<h3>${inlineMd(t)}</h3>`).replace(/^## (.+)$/gm,(_,t)=>`<h2>${inlineMd(t)}</h2>`).replace(/^# (.+)$/gm,(_,t)=>`<h1>${inlineMd(t)}</h1>`);
   s=s.replace(/^---+$/gm,'<hr>');
