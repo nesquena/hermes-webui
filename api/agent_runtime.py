@@ -54,12 +54,6 @@ def _git_failure_detail(result: subprocess.CompletedProcess) -> str:
     return detail
 
 
-_RESTART_REQUIRED_MESSAGE = (
-    "Hermes Agent was updated while Hermes WebUI was running. "
-    "WebUI cannot verify that the Agent update completed safely. "
-    "Check the Agent update outcome and environment first. "
-    "Restart Hermes WebUI manually before retrying this action."
-)
 _AGENT_UPDATE_MARKER = ".hermes-update-in-progress"
 _AGENT_RECOVERY_MARKERS = (".update-incomplete", ".lazy-refresh-incomplete")
 _AGENT_UPDATE_MAX_AGE_SECONDS = 20 * 60
@@ -496,6 +490,21 @@ def _capture_loaded_agent_revision() -> None:
     _AGENT_REVISION = current_revision
 
 
+def _format_stale_message(old_revision: str | None, fresh_revision: str | None) -> str:
+    """Format the client-facing stale-runtime message from the two compared revisions."""
+    old_short = old_revision[:8] if old_revision else "?"
+    if fresh_revision:
+        detail = f"(loaded {old_short}, on-disk {fresh_revision[:8]})"
+    else:
+        detail = f"(loaded {old_short}, on-disk revision unreadable)"
+    return (
+        f"Hermes Agent was updated while Hermes WebUI was running {detail}. "
+        "WebUI cannot verify that the Agent update completed safely. "
+        "Check the Agent update outcome and environment first. "
+        "Restart Hermes WebUI manually before retrying this action."
+    )
+
+
 def ensure_agent_runtime_current() -> None:
     """Reject a known Git checkout change instead of mixing Python modules."""
     if _AGENT_REVISION is None:
@@ -535,7 +544,7 @@ def ensure_agent_runtime_current() -> None:
     # handoff excluding mutations across replacement. Marker polling and a
     # final revision read supply neither contract. Keep this path manual.
     raise AgentRuntimeChangedError(
-        _RESTART_REQUIRED_MESSAGE,
+        _format_stale_message(_AGENT_REVISION, fresh_revision),
         agent_update_state=_agent_update_transaction_state(),
     )
 
