@@ -59,6 +59,15 @@ absent for light. System mode tracks the OS preference at runtime.
 | **Nous** | Steel-blue accent with dashed technical surfaces. |
 | **Geist Contrast** (`geist-contrast`) | Geist-inspired monochrome surfaces with a restrained dark-mode `#FFF175` accent. |
 | **Zeus** | OLED-near-black dark surfaces that keep the default gold accent. Dark-focused; falls back to the default light palette in light mode. |
+| **Graphite** | Neutral workbench grays. |
+| **GitHub** | Graphite surfaces with blue and green accents. |
+| **Codex** | Muted green accent on terminal-style surfaces. |
+| **Terracotta** | Warm clay accent on cream or near-black IDE surfaces. |
+| **Hepburn** | Magenta-rose palette. |
+| **Neon** | Purple and cyan cyberpunk palette. Dark-first. |
+| **Neon Soft** (`neon-soft`) | Neon's palette on lighter dark-mode surfaces. |
+| **Neon Paint** (`neon-paint`) | Hot pink, electric cyan and warm amber on deep purple-gray. |
+| **Verdigris** | Emerald and bronze dashboard palette. Dark-only. |
 
 Each skin defines paired light + dark variants so it reads cleanly on either
 theme. The skin is applied as `data-skin="<name>"` on `<html>` (the default
@@ -93,9 +102,9 @@ light and dark variants:
 
 Two ways to ship it:
 
-1. **In the repo (built-in):** add the block to `static/style.css`, register it
-   in the Settings skin picker (`static/index.html`) and in the `/theme` command
-   list (`static/commands.js`), then open a PR.
+1. **In the repo (built-in):** add the block to `static/style.css` and register
+   the skin name in the four lists described in
+   [Contributing a Skin](#contributing-a-skin), then open a PR.
 
 2. **Self-hosted (no fork):** use the WebUI extensions surface — see
    `docs/EXTENSIONS.md`. Drop your CSS in `HERMES_WEBUI_EXTENSION_DIR` and
@@ -116,9 +125,11 @@ Two ways to ship it:
   appears behind small labels and chips; weak contrast there reads as blur.
 - **The logo gradient uses `--accent` automatically**, so it adapts to your
   skin without any extra work.
-- **No server changes needed.** The `skin` setting in `settings.json` accepts
-  any string, so your custom skin name persists without code changes once you
-  load the CSS.
+- **The server only keeps skin names it knows.** `settings.json` stores a skin
+  only if its name is in `_SETTINGS_SKIN_VALUES` (`api/config.py`). Any other
+  name is replaced by the theme's fallback skin when settings are saved or
+  loaded: `default`, or the mapped skin when a legacy theme name is migrated
+  (for example `solarized` becomes `dark` with `poseidon`).
 
 ---
 
@@ -195,15 +206,25 @@ expresses the intent.
 
 ## Contributing a Skin
 
-Skins are the easiest extension point — pure CSS, no Python, no JS logic. To
-contribute one upstream:
+Skins are the easiest extension point: a CSS block plus one line in each of
+four lists. To contribute one upstream:
 
 1. Add your `:root[data-skin="name"]` and `:root.dark[data-skin="name"]`
    blocks to `static/style.css`.
-2. Register it in the Settings skin picker in `static/index.html` and in the
-   skin list used by `cmdTheme()` in `static/commands.js`.
+2. Register the skin name in all four lists, which must stay identical:
+   - `_SKINS` in `static/boot.js`, which feeds the Settings skin picker and the
+     `/theme` command;
+   - the pre-paint `skins={...}` map in the inline script of
+     `static/index.html`;
+   - the same map in `static/share.html`;
+   - `_SETTINGS_SKIN_VALUES` in `api/config.py`, the server's allowlist. A
+     name missing here looks saved in the browser, then comes back from the
+     server as the theme's fallback skin (normally `default`).
+
+   `tests/test_issue9694_skin_allowlist_parity.py` fails when the lists drift
+   apart.
 3. Test on desktop and mobile across both Light and Dark themes.
-4. Open a PR — skins are pure CSS additions with no backend changes needed.
+4. Open a PR.
 
 For a custom *theme* (overriding the base palette), prefer opening an issue
 first to discuss scope, since it touches many selectors.
