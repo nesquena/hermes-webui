@@ -8,8 +8,74 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from api import config, streaming
+from api import config, metering, streaming
 from tests.test_steer_worker_boundaries import worker_scene as worker_scene
+
+
+@pytest.mark.parametrize("failure_path", ["returned", "exception"])
+def test_self_heal_generation_span_excludes_writeback_lock_wait(worker_scene, monkeypatch, failure_path):
+    scene = worker_scene
+    clock = [1000.0]
+    wait_for_writeback = [False]
+    waits, spans = [], []
+    monkeypatch.setattr(metering, "time", type("Clock", (), {
+        "monotonic": staticmethod(lambda: clock[0]),
+        "time": staticmethod(lambda: clock[0]),
+    }))
+
+    class ObservedMeter(metering.GlobalMeter):
+        def end_session(self, stream_id, final_output_tokens, input_tokens=0):
+            spans.append(self.generation_span(stream_id))
+            return super().end_session(stream_id, final_output_tokens, input_tokens)
+
+    meter = ObservedMeter()
+    monkeypatch.setattr(streaming, "meter", lambda: meter)
+
+    class DelayedLock:
+        lock = threading.RLock()
+
+        def acquire(self):
+            if wait_for_writeback[0]:
+                waits.append(clock[0])
+                clock[0] += 5.0
+                wait_for_writeback[0] = False
+            return self.lock.acquire()
+
+        def release(self):
+            self.lock.release()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *_):
+            self.release()
+
+    lock = DelayedLock()
+    monkeypatch.setattr(streaming, "_get_session_agent_lock", lambda _: lock)
+    monkeypatch.setattr(streaming, "_attempt_credential_self_heal", lambda *args, **kwargs: {
+        "provider": "openai", "api_key": "synthetic-metering-fixture",
+        "base_url": "http://127.0.0.1:1/v1",
+    })
+
+    def run():
+        if scene.calls.count("run") == 1:
+            if failure_path == "exception":
+                raise RuntimeError("401 unauthorized")
+            scene.result = {"error": "401 unauthorized", "messages": []}
+            return
+        scene.result = None
+        meter.record_token("run", 1)
+        clock[0] += 1.0
+        meter.record_token("run", 2)
+        clock[0] += 1.0  # model still generating after the last visible delta
+        wait_for_writeback[0] = True
+
+    scene.on_run = run
+    scene.run()
+    assert scene.calls.count("run") == 2
+    assert waits == [1002.0], "the worker did not reach the post-retry lock"
+    assert spans == [2.0], "only model time, including the last-delta tail, belongs in TPS"
 
 
 @pytest.mark.parametrize("failure_path", ["exception", "returned"])
