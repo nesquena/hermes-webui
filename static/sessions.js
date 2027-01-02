@@ -2514,6 +2514,11 @@ async function newSession(flash, options={}){
     if(consumedExplicitModelOverride&&typeof _clearEmptyComposerModelOverride==='function'){
       _clearEmptyComposerModelOverride();
     }
+    // #8665: New Chat carries the composer text into the new session. If a
+    // sent prompt was recalled with ArrowUp, carry the unsent draft instead.
+    // Named context blocks are cleared by the New Chat contract (#2543), so
+    // they are not restored into the new chat.
+    if(typeof _restorePromptHistoryDraft==='function') _restorePromptHistoryDraft($('msg'), {dropSelections:true});
     S.session=data.session;if(typeof _adoptRegenerationRevision==='function') _adoptRegenerationRevision(data.session);S.messages=data.session.messages||[];
     // #8356: New Chat takes the pane without going through loadSession(), so
     // an in-flight loadSession() for the previous session still owns the load
@@ -2883,6 +2888,10 @@ async function loadSession(sid){
   // catalog repaint leaves another provider's identically-valued option
   // selected (the restore syncs the topbar before the catalog refresh).
   if(currentSid&&typeof _clearExplicitPickerPick==='function') _clearExplicitPickerPick(currentSid);
+  // #8665: leaving a chat while a sent prompt is recalled with ArrowUp puts the
+  // unsent draft back first, so the draft save and the continuation-token check
+  // below see what the user typed, not the recalled prompt.
+  if(currentSid&&currentSid!==sid&&typeof _restorePromptHistoryDraft==='function') _restorePromptHistoryDraft($('msg'));
   // #7865: also drop the marker for the session being LOADED, not just the one
   // being left. The marker lives in sessionStorage, so it survives a page
   // reload: on a fresh boot S.session is null, so currentSid above is null and
