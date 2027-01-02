@@ -419,7 +419,7 @@ function makeEl() {
 }
 
 // Options mirror static/index.html's composerReasoningDropdown exactly.
-const options = ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map(makeOption);
+const options = ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'persistent'].map(makeOption);
 const optionEls = options;
 
 const els = {
@@ -465,7 +465,7 @@ _applyReasoningChip(input.effort, input.meta);
 const visible = optionEls
   .filter(o => o.style.display !== 'none')
   .map(o => o.dataset.effort === '' ? 'Default' : o.dataset.effort);
-process.stdout.write(JSON.stringify({visible: visible}));
+process.stdout.write(JSON.stringify({visible: visible, label: els.composerReasoningLabel.textContent}));
 """
 
 
@@ -541,3 +541,21 @@ class TestTwoStateToggleControl:
                 f"step {i}: both Default and None must remain visible throughout "
                 f"the round trip; got {v}"
             )
+
+
+def test_persistent_row_follows_supported_efforts(driver_options_path):
+    import json as _json
+
+    offered = subprocess.run(
+        [NODE, driver_options_path, str(UI_JS_PATH), _json.dumps(
+            {"effort": "persistent", "meta": {"supported_efforts": ["max", "persistent"]}})],
+        capture_output=True, text=True, timeout=30, check=True,
+    )
+    out = _json.loads(offered.stdout)
+    assert "persistent" in out["visible"]
+    assert out["label"] == "Persistent"
+    assert "persistent" not in _visible_options(
+        driver_options_path, "max", {"supported_efforts": ["max"]}
+    )
+    html = (REPO_ROOT / "static" / "index.html").read_text(encoding="utf-8")
+    assert 'data-effort="persistent">Persistent</div>' in html

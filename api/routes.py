@@ -21057,7 +21057,7 @@ def handle_post(handler, parsed) -> bool:
         # set via WebUI is still honoured in the terminal REPL and vice versa.
         # Body is one of:
         #   {"display": "show"|"hide"|"on"|"off"}   → display.show_reasoning
-        #   {"effort":  "none"|"minimal"|"low"|"medium"|"high"|"xhigh"}
+        #   {"effort":  "none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|"persistent"}
         #                                            → agent.reasoning_effort
         try:
             display = body.get("display")
@@ -21091,6 +21091,25 @@ def handle_post(handler, parsed) -> bool:
                         # Read-only, messaging and subagent chats cannot own an
                         # effort; keep master's profile-default-only save.
                         reasoning_session = None
+                # A typed Persistent the route can't run is refused, not clamped.
+                if normalized_effort == "persistent":
+                    if reasoning_session is not None:
+                        # The chat's configured route decides, not the request's URL.
+                        base_url = None
+                        if not model_id:
+                            # Check, and report below, the chat's own route.
+                            model_id = getattr(reasoning_session, "model", None)
+                            provider_id = getattr(reasoning_session, "model_provider", None)
+                    if get_reasoning_status(
+                        model_id=model_id,
+                        provider_id=provider_id,
+                        base_url=base_url,
+                        effort_override=normalized_effort,
+                    )["reasoning_effort"] != "persistent":
+                        raise ValueError(
+                            "Persistent reasoning needs GPT-6.3 Astra on an OpenAI or "
+                            "ChatGPT/Codex route and a Hermes Agent that supports it."
+                        )
                 if reasoning_session is None:
                     return j(
                         handler,
