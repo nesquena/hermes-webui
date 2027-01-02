@@ -6,6 +6,19 @@ Structured transitions use the Agent's own verbs; the claim-aware direct
 write `_set_status_direct()` (`api/kanban_bridge.py:281`) still covers `triage`,
 `todo` and some moves to `ready`. Scheduled (#7900) is covered in detail below.
 
+## Task detail ownership
+
+Changing boards, including a background refresh that resolves a different board,
+closes the old task detail. A late task/log response or completed action cannot
+reopen it over a newer selection. This prevents an old drawer's controls from
+acting on an unrelated task with the same ID in another board.
+
+An already-open task editor keeps the board it opened from, even if the board
+behind the modal changes. Its save targets that original board, and a late save
+cannot close or clear a newer editor. Task operations explicitly pin the default
+board as well as named boards. A save's board refresh cannot replace a task
+selection or dismissal made while that save was pending.
+
 ## Columns
 
 `BOARD_COLUMNS` (`api/kanban_bridge.py:32`) fixes the board order:

@@ -4,6 +4,8 @@ let _kanbanBoard = null;
 let _kanbanLatestEventId = 0;
 let _kanbanPollTimer = null;
 let _kanbanCurrentTaskId = null;
+let _kanbanTaskView = null;
+let _kanbanTaskModalContext = null;
 let _kanbanLanesByProfile = true;
 // Multi-board state. _kanbanCurrentBoard is the slug of the active board
 // the UI is currently viewing. null means "use whatever the server reports
@@ -3350,16 +3352,34 @@ function _scheduleKanbanRefresh(events){
 // based on the active board. Empty when the user is on the default board
 // AND nobody has explicitly switched (so we don't pin to "default" and
 // override a hypothetical server-side switch).
-function _kanbanBoardQuery(extra){
+// A captured board argument pins an individual task/editor operation, including default.
+function _kanbanBoardQuery(extra, board){
   const params = new URLSearchParams();
   if (extra) {
     for (const [k, v] of Object.entries(extra)) {
       if (v !== null && v !== undefined && v !== '') params.set(k, String(v));
     }
   }
-  if (_kanbanCurrentBoard) params.set('board', _kanbanCurrentBoard);
+  const selected = board === undefined ? _kanbanCurrentBoard : (board || 'default');
+  if (selected) params.set('board', selected);
   const s = params.toString();
   return s ? '?' + s : '';
+}
+
+function _kanbanSelectBoard(board){
+  // A drawer belongs to the board that supplied it, even when task IDs overlap.
+  if ((board || 'default') !== (_kanbanCurrentBoard || 'default')) closeKanbanTaskDetail();
+  _kanbanCurrentBoard = board;
+}
+
+function _kanbanCaptureTaskAction(){
+  return {board: _kanbanCurrentBoard || 'default', view: _kanbanTaskView, taskId: _kanbanCurrentTaskId};
+}
+
+function _kanbanTaskActionCurrent(action){
+  // Neither a new board nor a later detail load may be replaced by this response.
+  return action.board === (_kanbanCurrentBoard || 'default') && action.view === _kanbanTaskView
+    && (!action.view || action.view.taskId === action.taskId);
 }
 
 async function nudgeKanbanDispatcher(){
@@ -3472,22 +3492,28 @@ async function bulkUpdateKanban(){
 }
 
 async function blockKanbanTask(taskId){
+  const action = _kanbanCaptureTaskAction();
   try {
-    await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + '/block' + _kanbanBoardQuery(), {method: 'POST', body: JSON.stringify({reason: 'blocked from WebUI'})});
+    await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + '/block' + _kanbanBoardQuery(null, action.board), {method: 'POST', body: JSON.stringify({reason: 'blocked from WebUI'})});
+    if (!_kanbanTaskActionCurrent(action)) return;
     await loadKanbanTask(taskId);
     await loadKanban(true);
   } catch(e) { showToast(t('kanban_unavailable') + ': ' + (e.message || e), 'error'); }
 }
 
 async function unblockKanbanTask(taskId){
+  const action = _kanbanCaptureTaskAction();
   try {
-    await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + '/unblock' + _kanbanBoardQuery(), {method: 'POST', body: JSON.stringify({})});
+    await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + '/unblock' + _kanbanBoardQuery(null, action.board), {method: 'POST', body: JSON.stringify({})});
+    if (!_kanbanTaskActionCurrent(action)) return;
     await loadKanbanTask(taskId);
     await loadKanban(true);
   } catch(e) { showToast(t('kanban_unavailable') + ': ' + (e.message || e), 'error'); }
 }
 
 function closeKanbanTaskDetail(){
+  // A dismissal has an identity too, even if no task was visible beforehand.
+  _kanbanTaskView = {taskId: null};
   _kanbanCurrentTaskId = null;
   const preview = $('kanbanTaskPreview');
   if (preview) {
@@ -3768,6 +3794,7 @@ function openKanbanCreate(){
   if (typeof switchPanel === 'function' && _currentPanel !== 'kanban') switchPanel('kanban');
   const modal = document.getElementById('kanbanTaskModal');
   if (!modal) return;
+  _kanbanTaskModalContext = {board: _kanbanCurrentBoard || 'default'};
   _kanbanTaskModalMode = 'create';
   _kanbanTaskModalEditingId = null;
   _kanbanTaskModalInitialDisplayedStatus = null;  // create mode: always send status
@@ -3812,15 +3839,18 @@ async function openKanbanEdit(taskId){
   if (typeof switchPanel === 'function' && _currentPanel !== 'kanban') switchPanel('kanban');
   const modal = document.getElementById('kanbanTaskModal');
   if (!modal) return;
+  const context = {board: _kanbanCurrentBoard || 'default'};
+  _kanbanTaskModalContext = context;
   let task = null;
   try {
-    const data = await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + _kanbanBoardQuery());
+    const data = await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + _kanbanBoardQuery(null, context.board));
     task = data && data.task;
   } catch(e) {
     showToast((t('kanban_unavailable') || 'Kanban unavailable') + ': ' + (e.message || e), 'error');
     return;
   }
   if (!task) return;
+  if (_kanbanTaskModalContext !== context) return;
   _kanbanTaskModalMode = 'edit';
   _kanbanTaskModalEditingId = task.id;
   // Track the displayed status so submitKanbanTaskModal can detect whether
@@ -3842,6 +3872,7 @@ async function openKanbanEdit(taskId){
   // Populate the assignee select AFTER reset so the option exists when we
   // call sel.value = currentAssignee.
   await _kanbanPopulateAssigneeSelect(task.assignee || '');
+  if (_kanbanTaskModalContext !== context) return;
   _kanbanSetTaskModalStatusHint(originalStatus, initialDisplayedStatus);
   _kanbanSetTaskModalLabels('edit');
   _kanbanPopulateTenantDatalist();
@@ -3994,6 +4025,7 @@ function _trapModalFocus(modalEl){
 }
 
 function closeKanbanTaskModal(){
+  _kanbanTaskModalContext = null;
   const modal = document.getElementById('kanbanTaskModal');
   if (modal) modal.hidden = true;
   _kanbanTaskModalMode = 'create';
@@ -4035,6 +4067,10 @@ function _kanbanOnWorkspaceKindChange(){
 }
 
 async function submitKanbanTaskModal(){
+  const context = _kanbanTaskModalContext;
+  const detailView = _kanbanTaskView;
+  const ownerBoard = context ? context.board : (_kanbanCurrentBoard || 'default');
+  const editingId = _kanbanTaskModalEditingId;
   const titleEl = document.getElementById('kanbanTaskModalTitleInput');
   const bodyEl = document.getElementById('kanbanTaskModalBody');
   const statusEl = document.getElementById('kanbanTaskModalStatus');
@@ -4136,26 +4172,30 @@ async function submitKanbanTaskModal(){
   if (errEl) { errEl.textContent = ''; delete errEl.dataset.warningShown; }
   try {
     let saved;
-    if (isEdit && _kanbanTaskModalEditingId) {
+    if (isEdit && editingId) {
       saved = await api(
-        '/api/kanban/tasks/' + encodeURIComponent(_kanbanTaskModalEditingId) + _kanbanBoardQuery(),
+        '/api/kanban/tasks/' + encodeURIComponent(editingId) + _kanbanBoardQuery(null, ownerBoard),
         {method: 'PATCH', body: JSON.stringify(payload)},
       );
     } else {
-      saved = await api('/api/kanban/tasks' + _kanbanBoardQuery(), {
+      saved = await api('/api/kanban/tasks' + _kanbanBoardQuery(null, ownerBoard), {
         method: 'POST',
         body: JSON.stringify(payload),
       });
     }
+    if (_kanbanTaskModalContext !== context) return;
     closeKanbanTaskModal();
     await loadKanban(true);
+    if ((_kanbanCurrentBoard || 'default') !== ownerBoard || _kanbanTaskView !== detailView
+        || _kanbanTaskModalContext !== null) return;
     const savedId = saved && saved.task && saved.task.id;
     if (savedId) {
       await loadKanbanTask(savedId);
-    } else if (isEdit && _kanbanTaskModalEditingId) {
-      await loadKanbanTask(_kanbanTaskModalEditingId);
+    } else if (isEdit && editingId) {
+      await loadKanbanTask(editingId);
     }
   } catch(e) {
+    if (_kanbanTaskModalContext !== context) return;
     if (errEl) errEl.textContent = (e.message || String(e));
     if (submitBtn) submitBtn.disabled = false;
   }
@@ -4163,13 +4203,15 @@ async function submitKanbanTaskModal(){
 
 async function updateKanbanTask(taskId, patch, opts){
   if (!taskId || !patch) return;
+  const action = _kanbanCaptureTaskAction();
   try {
     const openDetail = !opts || opts.openDetail !== false;
-    const updated = await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + _kanbanBoardQuery(), {
+    const updated = await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + _kanbanBoardQuery(null, action.board), {
       method: 'PATCH',
       body: JSON.stringify(patch),
     });
     await loadKanban(true);
+    if (!_kanbanTaskActionCurrent(action)) return;
     if (openDetail) await loadKanbanTask((updated && updated.task && updated.task.id) || taskId);
   } catch(e) { showToast(t('kanban_unavailable') + ': ' + (e.message || e), 'error'); }
 }
@@ -4178,11 +4220,13 @@ async function addKanbanComment(taskId){
   const input = document.getElementById('kanbanCommentInput');
   const body = input ? input.value.trim() : '';
   if (!taskId || !body) return;
+  const action = _kanbanCaptureTaskAction();
   try {
-    await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + '/comments' + _kanbanBoardQuery(), {
+    await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + '/comments' + _kanbanBoardQuery(null, action.board), {
       method: 'POST',
       body: JSON.stringify({body}),
     });
+    if (!_kanbanTaskActionCurrent(action)) return;
     if (input) input.value = '';
     await loadKanbanTask(taskId);
   } catch(e) { showToast(t('kanban_unavailable') + ': ' + (e.message || e), 'error'); }
@@ -4192,6 +4236,7 @@ async function addKanbanDependency(taskId){
   const input = document.getElementById('kanbanDependencyInput');
   const linkTo = input ? input.value.trim() : '';
   if (!taskId || !linkTo) return;
+  const action = _kanbanCaptureTaskAction();
   if (linkTo === taskId) {
     showToast(t('kanban_dependency_self') || 'A task cannot depend on itself', 'error');
     return;
@@ -4202,10 +4247,11 @@ async function addKanbanDependency(taskId){
     // models a (parent_id, child_id) row as parent=prerequisite/child=dependent
     // (api/kanban_bridge.py), so linkTo is the parent and the current task is
     // the child. (#3797)
-    await api('/api/kanban/links' + _kanbanBoardQuery(), {
+    await api('/api/kanban/links' + _kanbanBoardQuery(null, action.board), {
       method: 'POST',
       body: JSON.stringify({parent_id: linkTo, child_id: taskId}),
     });
+    if (!_kanbanTaskActionCurrent(action)) return;
     if (input) input.value = '';
     await loadKanbanTask(taskId);
   } catch(e) { showToast(t('kanban_unavailable') + ': ' + (e.message || e), 'error'); }
@@ -4213,12 +4259,13 @@ async function addKanbanDependency(taskId){
 
 async function removeKanbanDependency(parentId, childId){
   if (!parentId || !childId) return;
+  const action = _kanbanCaptureTaskAction();
   try {
-    await api('/api/kanban/links/delete' + _kanbanBoardQuery(), {
+    await api('/api/kanban/links/delete' + _kanbanBoardQuery(null, action.board), {
       method: 'POST',
       body: JSON.stringify({parent_id: parentId, child_id: childId}),
     });
-    await loadKanbanTask(_kanbanCurrentTaskId);
+    if (_kanbanTaskActionCurrent(action)) await loadKanbanTask(_kanbanCurrentTaskId);
   } catch(e) { showToast(t('kanban_unavailable') + ': ' + (e.message || e), 'error'); }
 }
 
@@ -4271,9 +4318,14 @@ function _kanbanRenderTaskDetail(data){
 
 async function loadKanbanTask(taskId){
   if (!taskId) return;
+  const view = {taskId, board: _kanbanCurrentBoard || 'default'};
+  _kanbanTaskView = view;
+  const current = () => _kanbanTaskView === view && view.board === (_kanbanCurrentBoard || 'default');
   try {
-    const data = await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + _kanbanBoardQuery());
-    try { data.log = await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + '/log' + _kanbanBoardQuery({tail: 65536})); } catch(e) { data.log = {}; }
+    const data = await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + _kanbanBoardQuery(null, view.board));
+    if (!current()) return;
+    try { data.log = await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + '/log' + _kanbanBoardQuery({tail: 65536}, view.board)); } catch(e) { data.log = {}; }
+    if (!current()) return;
     _kanbanCurrentTaskId = taskId;
     const task = data.task || {};
     const title = _kanbanTaskTitle(task);
@@ -4289,7 +4341,7 @@ async function loadKanbanTask(taskId){
     }
     _closeMobileSidebarAfterPanelSelection();
     showToast(`${t('kanban_task')}: ${title}`);
-  } catch(e) { showToast(t('kanban_unavailable') + ': ' + (e.message || e), 'error'); }
+  } catch(e) { if (current()) showToast(t('kanban_unavailable') + ': ' + (e.message || e), 'error'); }
 }
 
 // Phase 2: Single-source-of-truth render.
@@ -4415,7 +4467,7 @@ async function loadKanbanBoards(){
   } else if (saved) {
     _kanbanSetSavedBoard('default');
   }
-  _kanbanCurrentBoard = (active === 'default') ? null : active;
+  _kanbanSelectBoard((active === 'default') ? null : active);
   // Keep the switcher visible because it is also the default-board settings path.
   switcher.hidden = false;
   // Update the toggle label/icon
@@ -4524,7 +4576,7 @@ async function switchKanbanBoard(slug){
     if (menu) menu.hidden = true;
     return;
   }
-  _kanbanCurrentBoard = newBoard;
+  _kanbanSelectBoard(newBoard);
   _kanbanSetSavedBoard(slug);
   _kanbanLatestEventId = 0;  // reset cursor — new board has its own event sequence
   _kanbanBoardMenuOpen = false;
@@ -4676,7 +4728,7 @@ async function submitKanbanBoardModal(){
       closeKanbanBoardModal();
       // Switch to the new board and reload
       const newSlug = (res && res.board && res.board.slug) || slugInput;
-      _kanbanCurrentBoard = (newSlug === 'default') ? null : newSlug;
+      _kanbanSelectBoard((newSlug === 'default') ? null : newSlug);
       _kanbanSetSavedBoard(newSlug);
       _kanbanLatestEventId = 0;
       _kanbanStopPolling();
@@ -4731,7 +4783,7 @@ async function archiveKanbanBoard(){
   try {
     await api('/api/kanban/boards/' + encodeURIComponent(current), {method: 'DELETE'});
     // Server falls back to default — match that locally.
-    _kanbanCurrentBoard = null;
+    _kanbanSelectBoard(null);
     _kanbanSetSavedBoard('default');
     _kanbanLatestEventId = 0;
     await loadKanban(true);
