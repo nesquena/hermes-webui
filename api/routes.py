@@ -17618,6 +17618,7 @@ def _render_index_shell_base() -> str:
     request and are applied by the caller against this base string.
     """
     from api.updates import WEBUI_VERSION
+    from api.streaming import _webui_suggestions_enabled
 
     index_path = api_config.get_index_html_path()
     st = index_path.stat()
@@ -17629,10 +17630,12 @@ def _render_index_shell_base() -> str:
     from urllib.parse import quote
 
     version_token = quote(WEBUI_VERSION, safe="")
+    suggestions_enabled = "true" if _webui_suggestions_enabled() else "false"
     base = (
         index_path.read_text(encoding="utf-8")
         .replace("__WEBUI_VERSION__", version_token)
         .replace("__MAX_UPLOAD_BYTES__", str(MAX_UPLOAD_BYTES))
+        .replace("__SUGGESTIONS_ENABLED__", suggestions_enabled)
     )
     with _INDEX_SHELL_CACHE_LOCK:
         _INDEX_SHELL_CACHE["base"] = (sig, base)
@@ -33338,6 +33341,7 @@ def _handle_chat_sync(handler, body):
             )
             from api.streaming import (
                 _WEBUI_PROGRESS_PROMPT,
+                _WEBUI_SUGGESTIONS_PROMPT,
                 _add_supported_run_conversation_kwarg,
                 _active_turn_boundary,
                 _assign_stable_message_ids,
@@ -33353,8 +33357,20 @@ def _handle_chat_sync(handler, body):
                 _agent_replay_settle_projection,
                 _compact_session_image_parts_for_persistence,
                 _context_messages_for_new_turn,
+                _webui_suggestions_enabled,
                 _workspace_context_prefix,
             )
+            # This route never calls _webui_ephemeral_system_prompt() (it builds
+            # its own persisted system message below), so the suggestions
+            # paragraph has to ride the agent's ephemeral slot here too -
+            # otherwise non-streaming /api/chat turns never get the block.
+            if _webui_suggestions_enabled():
+                _existing_ephemeral = getattr(agent, "ephemeral_system_prompt", None)
+                agent.ephemeral_system_prompt = (
+                    f"{_existing_ephemeral}\n\n{_WEBUI_SUGGESTIONS_PROMPT}"
+                    if _existing_ephemeral
+                    else _WEBUI_SUGGESTIONS_PROMPT
+                )
             workspace_ctx = _workspace_context_prefix(str(s.workspace))
             workspace_system_msg = (
                 f"Active workspace at session start: {s.workspace}\n"

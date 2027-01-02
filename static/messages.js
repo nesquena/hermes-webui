@@ -1049,6 +1049,72 @@ function _clearPendingSelections(){
 }
 if(typeof window!=='undefined') window._clearPendingSelections=_clearPendingSelections;
 
+// Die gestagten Kontextblöcke eines Entwurfs gehören wie seine Anhänge zum
+// Entwurf, nicht zu einer Vorschlags-Antwort: send() ruft
+// _flushSelectionBlocksToComposer() und hängt sie an den Vorschlagstext, statt
+// sie im Entwurf zu lassen. Der Suggestion-Klick koppelt sie deshalb vor dem
+// Senden ab und legt sie zusammen mit Text und Dateien zurück.
+function _parkPendingSelections(){
+  if(!_pendingSelections.length)return null;
+  const parked=_pendingSelections.map(s=>({id:s.id,name:s.name,text:s.text}));
+  // Den Zähler NICHT zurücksetzen: Blöcke, die der Nutzer während des Sendens
+  // hinzufügt, brauchen frische IDs, auch wenn die geparkten später zurückkommen.
+  _pendingSelections=[];
+  _renderSelectionChips();
+  return parked;
+}
+if(typeof window!=='undefined') window._parkPendingSelections=_parkPendingSelections;
+
+// Parked entries, die bereits zurückgelegt wurden. Idempotenz wird an der
+// Identität des geparkten Eintrags festgemacht, nicht am Text: ein während des
+// Sendens unabhängig angelegter Block mit gleichem Text (aber eigenem Namen)
+// darf den geparkten Block nicht verdrängen. Ein zweiter Aufruf mit demselben
+// parked-Array legt dagegen nichts doppelt an.
+const _restoredParkedEntries=new WeakSet();
+
+function _restoreParkedSelections(parked){
+  if(!Array.isArray(parked)||!parked.length)return;
+  const defaultName=_selectedTextReplyT('context_block_name_default','Context');
+  // Während des Sendens kann _selectionIdCounter zurückgesetzt worden sein
+  // (letzter temporärer Block entfernt). Ein danach neu angelegter Block kann
+  // deshalb die ID eines geparkten Blocks wiederverwenden. Frische IDs müssen
+  // sowohl die aktuell sichtbaren als auch die noch geparkten IDs meiden.
+  const parkedIds=new Set(parked.map(s=>s.id));
+  const freshId=()=>{
+    let id;
+    do{ id='ctx-'+(++_selectionIdCounter); }
+    while(parkedIds.has(id)||_pendingSelections.some(c=>c.id===id));
+    return id;
+  };
+  parked.forEach(s=>{
+    // Schon in einem früheren Aufruf zurückgelegt: nichts doppelt anlegen.
+    if(_restoredParkedEntries.has(s))return;
+    _restoredParkedEntries.add(s);
+    const existing=_pendingSelections.find(c=>c.id===s.id);
+    if(existing){
+      // Die ID gehört inzwischen einem anderen Block (Neuanlage während des
+      // Sendens), auch wenn der Text zufällig gleich ist. Ein Skip würde den
+      // geparkten Entwurfskontext verlieren; er kommt deshalb unter einer
+      // frischen ID zurück.
+      const id=freshId();
+      const m=/^ctx-(\d+)$/.exec(s.id);
+      const wasAutoName=m&&s.name===defaultName+' '+m[1];
+      _pendingSelections.push({id,name:wasAutoName?defaultName+' '+id.slice(4):s.name,text:s.text});
+      return;
+    }
+    _pendingSelections.push({id:s.id,name:s.name,text:s.text});
+    // Die zurückgeholte ID bleibt vergeben, sonst bekommt der nächste Block
+    // dieselbe und ein Entfernen löscht beide Chips.
+    const m=/^ctx-(\d+)$/.exec(s.id);
+    if(m){
+      const n=parseInt(m[1],10);
+      if(n>_selectionIdCounter)_selectionIdCounter=n;
+    }
+  });
+  _renderSelectionChips();
+}
+if(typeof window!=='undefined') window._restoreParkedSelections=_restoreParkedSelections;
+
 function _selectedContextPreview(text){
   const normalized=String(text||'').replace(/\r\n?/g,'\n').replace(/\n{3,}/g,'\n\n').trim();
   if(!normalized)return '';
