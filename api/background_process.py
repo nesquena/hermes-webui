@@ -2274,6 +2274,191 @@ def _process_one(evt: dict) -> None:
             )
 
 
+_MAX_DEFERRED_WAKEUP_ANCESTOR_HOPS = 20
+
+
+def _append_deferred_wakeup_entry_locked(
+    entries: list[dict],
+    process_id: str,
+    wakeup_prompt: str,
+    *,
+    consumed_claimed_by_dispatch: bool = False,
+) -> None:
+    """Append or dedupe one deferred wakeup entry while holding the lock."""
+    # Idempotent per (process_id, wakeup_prompt).
+    #
+    # A non-empty ``process_id`` is the authoritative, immutable identity of
+    # its background completion — assigned once by the registry and already
+    # deduped upstream by ``BG_TASK_COMPLETE_EVENTS_SEEN`` / the
+    # ``_completion_consumed`` marker — so two deferred entries for the SAME
+    # non-empty id can never represent two DIFFERENT wakeups: collapsing on
+    # the id is exact, not over-broad.
+    #
+    # An EMPTY process_id is NOT "no identity": it is what a multi-line
+    # (heredoc) command's display text parses to, and there are genuine callers
+    # that must still dedup (the launch-abort re-arm, whose best-effort id
+    # recovery yields ""). Such entries key on the prompt text instead: two
+    # DIFFERENT id-less wakeups necessarily differ in ``wakeup_prompt``, so
+    # both survive, while an exact duplicate recorded twice by a race
+    # collapses.
+    for existing in entries:
+        if existing.get("process_id") == process_id and (
+            bool(process_id)
+            or str(existing.get("wakeup_prompt") or "") == wakeup_prompt
+        ):
+            # Keep the strongest retry provenance: a later rejected dispatch
+            # re-defer for the same id upgrades a plain entry (and never
+            # downgrades it).
+            if consumed_claimed_by_dispatch and not existing.get(
+                "consumed_claimed_by_dispatch"
+            ):
+                existing["consumed_claimed_by_dispatch"] = True
+            return
+    entry = {"process_id": process_id, "wakeup_prompt": wakeup_prompt}
+    if consumed_claimed_by_dispatch:
+        entry["consumed_claimed_by_dispatch"] = True
+    entries.append(entry)
+
+
+def _sealed_compression_ancestors_for_tip(
+    session_id: str,
+    candidate_keys: list[str],
+    *,
+    max_hops: int = _MAX_DEFERRED_WAKEUP_ANCESTOR_HOPS,
+) -> list[str]:
+    """Return nearest-first sealed compression ancestors holding parked wakeups.
+
+    Only returns ancestors when *session_id* is the live, non-explicitly-closed
+    durable compression tip and every intermediate link has
+    ``end_reason == 'compression'``. Read-only: never creates or mutates SQLite.
+    """
+    if not session_id or not candidate_keys or max_hops <= 0:
+        return []
+    candidate_set = set(candidate_keys)
+    db = None
+    try:
+        from api.compression_continuation import (
+            _is_local_interactive_persisted_source,
+            open_compression_reads,
+        )
+        from api.models import get_session_profile_readonly, is_safe_session_id
+        from api.profiles import _profiles_match, get_hermes_home_for_profile
+
+        owner = get_session_profile_readonly(session_id)
+        path = get_hermes_home_for_profile(owner) / "state.db"
+        if not path.is_file():
+            return []
+        db = open_compression_reads(path)
+        tip_row = db.get_session(session_id)
+        if not tip_row or not _is_local_interactive_persisted_source(tip_row.get("source")):
+            return []
+        reason = tip_row.get("end_reason")
+        if reason not in (None, "", "idle_timeout"):
+            return []
+        if tip_row.get("ended_at") is not None and reason != "idle_timeout":
+            return []
+        tip_profile = tip_row.get("profile_name")
+        if not tip_profile or not _profiles_match(tip_profile, owner):
+            return []
+        # A historical lineage can follow a different sibling. Walk the
+        # actual parent links, then verify routing from each parked key.
+        seen = {session_id}
+        row = tip_row
+        recoverable: list[str] = []
+        for _ in range(max_hops):
+            ancestor_id = row.get("parent_session_id")
+            if not is_safe_session_id(ancestor_id) or ancestor_id in seen:
+                break
+            seen.add(ancestor_id)
+            row = db.get_session(ancestor_id)
+            if not row or row.get("end_reason") != "compression":
+                break
+            profile = row.get("profile_name")
+            if not profile or not _profiles_match(profile, owner):
+                break
+            if ancestor_id not in candidate_set or _session_has_active_turn(ancestor_id):
+                continue
+            # The queue is keyed by id alone. A sealed session may no longer
+            # have a sidecar, but a known different WebUI owner must win.
+            try:
+                queued_owner = get_session_profile_readonly(ancestor_id)
+            except KeyError:
+                queued_owner = profile
+            if _profiles_match(queued_owner, owner):
+                recoverable.append(ancestor_id)
+        # A leaf resolves to itself even when its parent prefers a sibling.
+        return [
+            sid for sid in recoverable if db.get_compression_tip(sid) == session_id
+        ]
+    except (ImportError, AttributeError, KeyError, TypeError, ValueError):
+        return []
+    except Exception:
+        logger.debug(
+            "_sealed_compression_ancestors_for_tip failed for session %s",
+            session_id,
+            exc_info=True,
+        )
+        return []
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                logger.debug("compression DB close failed", exc_info=True)
+
+
+def _recover_sealed_ancestor_wakeups(session_id: str) -> int:
+    """Move parked deferred wakeups from sealed compression ancestors onto *session_id*."""
+    from api import config as _cfg
+
+    with _cfg.DEFERRED_PROCESS_WAKEUPS_LOCK:
+        candidate_keys = [
+            key
+            for key, entries in _cfg.DEFERRED_PROCESS_WAKEUPS.items()
+            if key != session_id and entries
+        ]
+    if not candidate_keys:
+        return 0
+    # Resolve SQLite lineage outside DEFERRED_PROCESS_WAKEUPS_LOCK.
+    recoverable = _sealed_compression_ancestors_for_tip(session_id, candidate_keys)
+    if not recoverable:
+        return 0
+    moved = 0
+    migrated_ancestors: list[str] = []
+    with _cfg.DEFERRED_PROCESS_WAKEUPS_LOCK:
+        target = _cfg.DEFERRED_PROCESS_WAKEUPS.setdefault(session_id, [])
+        for ancestor_id in recoverable:
+            ancestor_entries = _cfg.DEFERRED_PROCESS_WAKEUPS.pop(ancestor_id, None) or []
+            if not ancestor_entries:
+                continue
+            migrated_ancestors.append(ancestor_id)
+            for entry in ancestor_entries:
+                prompt = str((entry or {}).get("wakeup_prompt") or "").strip()
+                if not prompt:
+                    continue
+                _append_deferred_wakeup_entry_locked(
+                    target,
+                    str((entry or {}).get("process_id") or ""),
+                    prompt,
+                    consumed_claimed_by_dispatch=bool(
+                        (entry or {}).get("consumed_claimed_by_dispatch")
+                    ),
+                )
+                moved += 1
+        if not target:
+            _cfg.DEFERRED_PROCESS_WAKEUPS.pop(session_id, None)
+    for ancestor_id in migrated_ancestors:
+        try:
+            _cfg.PENDING_BG_TASK_COMPLETIONS.discard(ancestor_id)
+        except Exception:
+            logger.debug(
+                "PENDING discard failed for sealed ancestor %s",
+                ancestor_id,
+                exc_info=True,
+            )
+    return moved
+
+
 def record_deferred_wakeup(
     session_id: str,
     process_id: str,
@@ -2309,40 +2494,12 @@ def record_deferred_wakeup(
     try:
         with _cfg.DEFERRED_PROCESS_WAKEUPS_LOCK:
             entries = _cfg.DEFERRED_PROCESS_WAKEUPS.setdefault(session_id, [])
-            # Idempotent per (process_id, wakeup_prompt).
-            #
-            # A non-empty ``process_id`` is the authoritative, immutable
-            # identity of its background completion — assigned once by the
-            # registry and already deduped upstream by
-            # ``BG_TASK_COMPLETE_EVENTS_SEEN`` / the ``_completion_consumed``
-            # marker — so two deferred entries for the SAME non-empty id can
-            # never represent two DIFFERENT wakeups: collapsing on the id is
-            # exact, not over-broad.
-            #
-            # An EMPTY process_id is NOT "no identity": it is what a
-            # multi-line (heredoc) command's display text parses to, and there
-            # are genuine callers that must still dedup (the launch-abort
-            # re-arm, whose best-effort id recovery yields ""). Such entries
-            # key on the prompt text instead: two DIFFERENT id-less wakeups
-            # necessarily differ in ``wakeup_prompt``, so both survive, while
-            # an exact duplicate recorded twice by a race collapses.
-            for existing in entries:
-                if existing.get("process_id") == process_id and (
-                    bool(process_id)
-                    or str(existing.get("wakeup_prompt") or "") == wakeup_prompt
-                ):
-                    # Keep the strongest retry provenance: a later rejected
-                    # dispatch re-defer for the same id upgrades a plain entry
-                    # (and never downgrades it).
-                    if consumed_claimed_by_dispatch and not existing.get(
-                        "consumed_claimed_by_dispatch"
-                    ):
-                        existing["consumed_claimed_by_dispatch"] = True
-                    return True
-            entry = {"process_id": process_id, "wakeup_prompt": wakeup_prompt}
-            if consumed_claimed_by_dispatch:
-                entry["consumed_claimed_by_dispatch"] = True
-            entries.append(entry)
+            _append_deferred_wakeup_entry_locked(
+                entries,
+                process_id,
+                wakeup_prompt,
+                consumed_claimed_by_dispatch=consumed_claimed_by_dispatch,
+            )
         return True
     except Exception:
         logger.debug(
@@ -2460,10 +2617,22 @@ def drain_deferred_wakeups_for_session(
         if _session_has_active_turn(session_id):
             return 0
         # Peek without claiming: avoid taking the entries then discovering
-        # there is nothing to do under contention.
+        # there is nothing to do under contention. If the tip has no entries
+        # directly, check sealed compression ancestors within a hop bound so
+        # wakeups parked under a key sealed mid-drain still surface (#9527).
         with _cfg.DEFERRED_PROCESS_WAKEUPS_LOCK:
-            if not _cfg.DEFERRED_PROCESS_WAKEUPS.get(session_id):
+            has_own = bool(_cfg.DEFERRED_PROCESS_WAKEUPS.get(session_id))
+            has_other = any(
+                key != session_id and entries
+                for key, entries in _cfg.DEFERRED_PROCESS_WAKEUPS.items()
+            )
+        if not has_own:
+            if not has_other:
                 return 0
+            _recover_sealed_ancestor_wakeups(session_id)
+            with _cfg.DEFERRED_PROCESS_WAKEUPS_LOCK:
+                if not _cfg.DEFERRED_PROCESS_WAKEUPS.get(session_id):
+                    return 0
         # Atomic claim — exactly one caller gets the entries.
         entries = claim_deferred_wakeups(session_id)
         if not entries:
