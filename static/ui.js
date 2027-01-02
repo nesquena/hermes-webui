@@ -24522,17 +24522,25 @@ function _toolPathBasename(value){
   return parts.pop()||normalized;
 }
 function _toolActionKind(tc){
-  const n=String(tc&&tc.name||'').toLowerCase().replace(/[^a-z0-9]+/g,'_');
+  // Match whole words of the tool's own name, without its MCP server, so neither a server
+  // called "openviking" nor a word like "thread" or "preview" can pick the category.
+  const raw=String(tc&&tc.name||'').trim();
+  const sep=raw.startsWith('mcp__')?'__':raw.startsWith('mcp.')?'.':'';
+  const parts=sep?raw.split(sep).filter(Boolean):[];
+  const own=parts.length>2?parts.slice(2).join('_'):raw;
+  const words=own.replace(/([a-z0-9])([A-Z])/g,'$1_$2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const n=words.join('_');
+  const has=(...keys)=>keys.some(k=>words.includes(k));
   if(!n) return 'unknown';
   if(n==='subagent_progress'||n==='delegate_task') return 'delegate';
-  if(n.includes('skill')) return 'skill';
-  if(n.includes('memory')) return 'memory';
-  if(n.includes('terminal')||n.includes('shell')||n.includes('command')||n.includes('process')||n==='execute_code') return 'shell';
-  if(n.includes('read')||n.includes('view')||n.includes('open')||n==='vision_analyze') return 'read';
-  if(n.includes('list')||n==='todo') return 'list';
-  if(n.includes('web')||n.includes('fetch')||n.includes('curl')||n.includes('extract')||n.includes('browse')||n.includes('navigate')) return 'web';
-  if(n.includes('search')||n.includes('grep')||n.includes('find')) return 'search';
-  if(n.includes('write')||n.includes('patch')||n.includes('edit')) return 'write';
+  if(has('skill','skills')) return 'skill';
+  if(has('memory','memories')) return 'memory';
+  if(has('terminal','shell','command','commands','process','processes')||n==='execute_code') return 'shell';
+  if(has('read','view','open')||n==='vision_analyze') return 'read';
+  if(has('list')||n==='todo') return 'list';
+  if(has('web','fetch','curl','extract','browse','browser','navigate')) return 'web';
+  if(has('search','grep','find')) return 'search';
+  if(has('write','patch','edit')) return 'write';
   return 'unknown';
 }
 function _toolKindIcon(kind){
