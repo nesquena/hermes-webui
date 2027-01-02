@@ -394,7 +394,9 @@ from the Gateway's execution owner. WebUI accepts that mapping only when the
 owning profile's read-only `state.db` confirms the messaging compression lineage
 and the displayed segment is its current tip. It saves the canonical owner with
 the stable input ID and uses it for submissions, controls, events and recovery;
-browser state and clarification cards retain the displayed ID. An uncertain
+browser state and clarification cards retain the displayed ID. A steer request
+may supply either that displayed ID or the canonical owner; the relay forwards
+only to the canonical owner and rejects every other alias. An uncertain
 admission never moves to another owner, even if compression advances again.
 Missing, unrelated, cross-profile or explicitly closed lineage is refused.
 

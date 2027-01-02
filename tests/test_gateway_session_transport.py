@@ -258,6 +258,34 @@ def test_steer_control_forwards_composite_identity_and_rejects_bad_pair():
     assert "steer_id" not in client.calls[-1][1]
 
 
+def test_steer_control_accepts_display_identity_for_canonical_continuation():
+    instance = sessions.SessionRelay(
+        "display-tip", "stable", "profile-home", {"session_id": "canonical-root"},
+        lambda *args: None, threading.Event(), lambda *args: None,
+    )
+    client = Client()
+    client.status = "started"
+    instance.client, instance.receipt = client, {"admission_id": "one-admission"}
+
+    # The relay has already verified display-tip -> canonical-root. The browser
+    # may supply its display ID, but the Gateway RPC must target the owner.
+    asyncio.run(instance.control(
+        "steer", text="go left", session_id="display-tip", steer_id="steer-42",
+    ))
+    assert client.calls[-1] == ("session.steer", {
+        "session_id": "canonical-root",
+        "execution_generation": 3,
+        "text": "go left",
+        "steer_id": "steer-42",
+    })
+
+    with pytest.raises(sessions.SessionTransportError):
+        asyncio.run(instance.control(
+            "steer", text="foreign", session_id="other-session", steer_id="steer-43",
+        ))
+    assert len([method for method, _ in client.calls if method == "session.steer"]) == 1
+
+
 def test_only_own_admission_is_relayed_and_replayed_deltas_are_deduplicated(monkeypatch):
     from api import gateway_chat
     monkeypatch.setattr(gateway_chat, "_append_gateway_stream_text", lambda _, old, delta: old + delta)

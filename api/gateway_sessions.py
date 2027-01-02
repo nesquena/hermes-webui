@@ -281,9 +281,13 @@ class SessionRelay:
             requested_session = params.get("session_id")
             requested_steer = params.get("steer_id")
             if requested_session is not None:
-                if (isinstance(requested_session, bool)
-                        or not str(requested_session).strip()
-                        or str(requested_session).strip() != str(self.canonical_session_id).strip()):
+                requested = str(requested_session).strip()
+                # A verified continuation may present its display ID while the
+                # Gateway RPC must target the canonical owner. Accept only those
+                # two IDs bound to this relay; never accept an arbitrary alias.
+                allowed = {str(self.session_id).strip(), str(self.canonical_session_id).strip()}
+                if (isinstance(requested_session, bool) or not requested
+                        or requested not in allowed):
                     raise SessionTransportError("Steer session does not match the Gateway owner.")
             identity = {}
             if requested_steer is not None:
