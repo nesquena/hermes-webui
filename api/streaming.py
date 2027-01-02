@@ -16429,10 +16429,52 @@ def _run_agent_streaming(
                 'prefill': _public_prefill_context_status(_prefill_context),
             })
 
-            # Per-profile toolsets — use _resolve_cli_toolsets() so MCP
-            # server toolsets are included, matching native CLI behaviour.
+            # Per-profile toolsets — use _resolve_cli_toolsets() as the base
+            # (so MCP server toolsets are included, matching native CLI
+            # behaviour), then merge the platform_toolsets.webui composite so
+            # WebUI-only tool additions take effect without maintaining a
+            # duplicate list under the cli key.
             from api.config import _resolve_cli_toolsets
-            _toolsets = _resolve_cli_toolsets(_cfg)
+            _toolsets = list(_resolve_cli_toolsets(_cfg))
+            try:
+                # Review nesquena/hermes-webui#8260 (must fix): merge
+                # platform_toolsets.webui ONLY when it is an explicitly saved,
+                # non-empty list. With the key unset (or a bare string),
+                # _get_platform_tools() falls back to the implicit platform
+                # default 'hermes-webui' — the Agent has no webui platform and
+                # validate_toolset rejects that name — so an implicit merge
+                # appended a bogus toolset to every default-config install.
+                _raw_webui = (_cfg.get("platform_toolsets") or {}).get("webui") if isinstance(_cfg, dict) else None
+                if isinstance(_raw_webui, list) and _raw_webui:
+                    # And never let the webui list revive toolsets the user's
+                    # cli composite excluded (review #8260, open follow-up):
+                    # naming the catch-all "hermes-cli" composite expands to the
+                    # full toolset universe, so cli=[file, terminal] +
+                    # webui=[hermes-cli] would silently re-enable every toolset
+                    # the cli selection left out. Drop the catch-all composites
+                    # ("hermes" is the legacy alias of "hermes-cli";
+                    # "hermes-webui" is the invalid implicit webui platform
+                    # default) and add only what the webui list explicitly
+                    # names.
+                    _webui_names = [str(ts) for ts in _raw_webui]
+                    _kept_webui = [
+                        ts for ts in _webui_names
+                        if ts not in ("hermes", "hermes-cli", "hermes-webui")
+                    ]
+                    if _kept_webui:
+                        if len(_kept_webui) != len(_webui_names):
+                            _scoped_cfg = dict(_cfg) if isinstance(_cfg, dict) else {}
+                            _scoped_platform_toolsets = dict(_scoped_cfg.get("platform_toolsets") or {})
+                            _scoped_platform_toolsets["webui"] = _kept_webui
+                            _scoped_cfg["platform_toolsets"] = _scoped_platform_toolsets
+                        else:
+                            _scoped_cfg = _cfg
+                        from hermes_cli.tools_config import _get_platform_tools
+                        _webui_toolsets = _get_platform_tools(_scoped_cfg, "webui")
+                        if _webui_toolsets:
+                            _toolsets = list(set(_toolsets) | set(_webui_toolsets))
+            except Exception as _pt_err:
+                logger.debug("failed to merge webui platform toolsets: %s", _pt_err)
 
             # Per-session toolset override (#493): if the session has
             # enabled_toolsets set, use that instead of the global config.

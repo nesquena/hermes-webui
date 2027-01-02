@@ -528,3 +528,37 @@ The check runs before any session work and before a Gateway-backed turn is
 forwarded, so a duplicate never reaches the Gateway. The key is not forwarded to
 the Gateway; WebUI already sends its own per-stream `Idempotency-Key` on the
 Gateway's `/v1/runs` admission.
+## WebUI-only toolsets
+
+Toolsets are resolved per platform. The CLI reads its list from
+`platform_toolsets.cli`; the WebUI streaming path uses the same cli composite as
+its base (so MCP server toolsets are included, matching native CLI behaviour) and
+then merges `platform_toolsets.webui` on top — but only when `webui` holds an
+explicitly saved, non-empty list:
+
+```yaml
+platform_toolsets:
+  cli:
+    - core
+    - file
+  webui:
+    - core
+    - file
+    - browser          # only offered in WebUI browser sessions
+```
+
+The merge is a union: entries under `webui` extend the cli set and never replace
+it, so a toolset enabled for the CLI stays available in WebUI. This is the way to
+add a WebUI-only tool — for example one that needs a browser surface — without
+also exposing it to terminal (CLI) sessions. With the `webui` key unset, empty,
+or not a list, no merge happens: the WebUI never injects implicit platform
+defaults (the resolver would otherwise fall back to the bogus `hermes-webui`
+name), and naming the catch-all `hermes-cli` composite under `webui` does not
+re-enable toolsets the cli selection excluded — only what the `webui` list
+explicitly names is added.
+
+A session's own `enabled_toolsets` override still takes precedence: when a
+session carries an explicit list, WebUI uses that list instead of the merged
+config value. The merge is best-effort — on a `hermes-agent` build whose tools
+config does not expose `_get_platform_tools`, the turn proceeds with the cli
+toolsets unchanged rather than failing.
