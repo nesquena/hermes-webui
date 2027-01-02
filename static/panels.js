@@ -13686,6 +13686,7 @@ let _auxProviders=[];       // cached provider list from /api/models
 let _auxTasks=[];           // sanitized auxiliary task configs from /api/model/auxiliary
 let _auxOriginalConfig=null; // snapshot of initial config for dirty detection
 let _mainAdvancedConfig=null; // current advanced config for the default chat model
+let _mainAdvancedConfigSeq=0; // bumped by every load of _mainAdvancedConfig; only the newest load may write it
 
 function _auxSelectStyle(){
  return 'width:100%;padding:6px 8px;background:var(--code-bg);color:var(--text);border:1px solid var(--border2);border-radius:6px;font-size:12px;box-sizing:border-box';
@@ -13901,6 +13902,44 @@ function _mainModelSupportsServiceTier(cfg){
  return cfg&&cfg.supports_fast_tier===true;
 }
 
+// #9581: the main advanced save posts the LIVE dropdown model. When that model is still the saved
+// one (an advanced-only edit) keep the saved provider exactly as before; when the user picked a
+// different model, send the provider of that same selection (as saveSettings does), or '' so the
+// server resolves the owner. Never pair the saved provider with a newly picked model.
+function _mainAdvancedSelectionIsSaved(modelSel,cfg){
+ if(!modelSel||!modelSel.value||modelSel.value==='__custom__') return true;
+ const value=String(modelSel.value),saved=(cfg&&cfg.provider)||'';
+ const ident=(v,p)=>typeof _modelPickerOptionIdentity==='function'?_modelPickerOptionIdentity(v,p):String(v||'').trim();
+ const picked=typeof _providerFromModelValue==='function'?_providerFromModelValue(value):'';
+ const p=picked||saved; // one provider for both sides: the identity rules differ per provider
+ return ident(value,p)===ident((cfg&&cfg.model)||'',p);
+}
+function _mainAdvancedSaveProvider(modelSel,cfg){
+ const saved=(cfg&&cfg.provider)||'';
+ if(_mainAdvancedSelectionIsSaved(modelSel,cfg)) return saved;
+ const sel=typeof _captureModelDropdownSelection==='function'?_captureModelDropdownSelection(modelSel):null;
+ return (sel&&sel.model_provider)?String(sel.model_provider):'';
+}
+// After a main Save the advanced dialog must open with the config that was just written, not the
+// one loaded with the Settings panel. Refreshes only the main block; the auxiliary rows are untouched.
+async function _refreshMainAdvancedConfig(){
+ const seq=++_mainAdvancedConfigSeq;
+ const profile=(typeof S!=='undefined'&&S&&S.activeProfile)||'default';
+ const gen=typeof _profileSwitchGeneration!=='undefined'?_profileSwitchGeneration:0;
+ try{
+  const auxData=await api('/api/model/auxiliary');
+  // A slower response must not overwrite a newer load, or land in another profile's Settings.
+  if(seq!==_mainAdvancedConfigSeq) return;
+  if(((typeof S!=='undefined'&&S&&S.activeProfile)||'default')!==profile) return;
+  if(typeof _profileSwitchGeneration!=='undefined'&&_profileSwitchGeneration!==gen) return;
+  if(auxData&&Object.prototype.hasOwnProperty.call(auxData,'main')){
+   _mainAdvancedConfig=auxData.main||{};
+   // The panel load may have skipped its own write in favour of this one: enable the button here.
+   if(typeof _bindMainAdvancedOptionsButton==='function') _bindMainAdvancedOptionsButton();
+  }
+ }catch(_){}
+}
+
 function _openAuxAdvancedOptions(taskCfg,cfg){
  const isMain=taskCfg==='__main__';
  const taskKey=isMain?'__main__':(taskCfg&&typeof taskCfg==='object'&&typeof taskCfg.task==='string'?taskCfg.task:typeof taskCfg==='string'?taskCfg:'');
@@ -13930,6 +13969,7 @@ function _openAuxAdvancedOptions(taskCfg,cfg){
    _auxAdvancedInputHtml('auxAdvancedApiKey',t('settings_aux_advanced_api_key')||'API key override','',apiKeyHint,'text','autocomplete="one-time-code" inputmode="text" readonly onfocus="this.removeAttribute(&quot;readonly&quot;)"',';-webkit-text-security:disc')+
    `<label style="display:${cfg&&cfg.api_key_set?'flex':'none'};align-items:center;gap:8px;font-size:12px;color:var(--text)"><input id="auxAdvancedApiKeyClear" type="checkbox" style="width:15px;height:15px;accent-color:var(--accent)"><span>${esc(t('settings_aux_advanced_api_key_clear')||'Clear existing API key override')}</span></label>`;
  }
+ const shownBaseUrl=_auxAdvancedValue(cfg,'base_url').trim();
  const save=$('auxAdvancedSave');
  if(save){
   save.onclick=async()=>{
@@ -13940,7 +13980,7 @@ function _openAuxAdvancedOptions(taskCfg,cfg){
     if(!extra||Array.isArray(extra)||typeof extra!=='object'){if(typeof showToast==='function') showToast(t('settings_aux_advanced_extra_body_object_required')||'Extra body must be a JSON object');return;}
    }
    const provSel=isMain?null:$('aux-prov-'+taskKey),modelSel=isMain?$('settingsModel'):$('aux-model-'+taskKey);
-   const provider=isMain?((cfg&&cfg.provider)||''):(provSel?provSel.value:((cfg&&cfg.provider)||'auto'));
+   const provider=isMain?_mainAdvancedSaveProvider(modelSel,cfg):(provSel?provSel.value:((cfg&&cfg.provider)||'auto'));
    const model=modelSel&&modelSel.value!=='__custom__'?(modelSel.value||''):((cfg&&cfg.model)||'');
    const advanced={
     base_url:$('auxAdvancedBaseUrl')?.value||'',
@@ -13955,6 +13995,15 @@ function _openAuxAdvancedOptions(taskCfg,cfg){
     advanced.timeout=$('auxAdvancedTimeout')?.value||'';
     advanced.download_timeout=$('auxAdvancedDownloadTimeout')?.value||'';
     advanced.max_concurrency=$('auxAdvancedMaxConcurrency')?.value||'';
+   }
+   // #9581: the Base URL field shows the saved provider's endpoint. When this save changes the
+   // provider, an untouched field must not pin that endpoint to the new provider: leave base_url out
+   // so the server pairs the provider with its own URL, exactly as the main Save does. An edited field
+   // is still sent; a same-provider save (advanced-only edit or another model of the same provider)
+   // keeps sending the shown URL, as before, and so does a selection that names no provider (the
+   // server may resolve it to the saved one).
+   if(isMain&&provider&&provider!==((cfg&&cfg.provider)||'')&&advanced.base_url.trim()===shownBaseUrl){
+    delete advanced.base_url;
    }
    try{
     await api('/api/model/set',{method:'POST',body:JSON.stringify({scope:isMain?'main':'auxiliary',task:isMain?'':taskKey,provider,model,advanced})});
@@ -14049,6 +14098,7 @@ async function _loadAuxiliaryModels(){
 
  try{
   // Fetch auxiliary config AND the WebUI's own /api/models for provider/model lists
+  const mainSeq=++_mainAdvancedConfigSeq;
   const [auxData,modelsData]=await Promise.all([
    api('/api/model/auxiliary').catch(()=>null),
    api('/api/models').catch(()=>null),
@@ -14057,10 +14107,12 @@ async function _loadAuxiliaryModels(){
   // /api/models returns: { groups: [{ provider: str, provider_id: str, models: [{id,label}] }] }
   const groups=(modelsData&&modelsData.groups)||[];
   _auxProviders=_auxProvidersFromModelGroups(groups);
-  if(auxData&&Object.prototype.hasOwnProperty.call(auxData,'main')){
-   _mainAdvancedConfig=auxData.main||{};
-  }else{
-   _mainAdvancedConfig=null;
+  if(mainSeq===_mainAdvancedConfigSeq){
+   if(auxData&&Object.prototype.hasOwnProperty.call(auxData,'main')){
+    _mainAdvancedConfig=auxData.main||{};
+   }else{
+    _mainAdvancedConfig=null;
+   }
   }
   _bindMainAdvancedOptionsButton();
   _auxTasks=_normalizeAuxiliaryTasks((auxData&&auxData.tasks)||[]);
@@ -14291,6 +14343,7 @@ async function saveSettings(andClose){
         // for every qualified option — clearing window._activeProvider on save
         // (#7865 re-gate).
         body.default_model_provider=modelState.model_provider||null;
+        if(typeof _refreshMainAdvancedConfig==='function') _refreshMainAdvancedConfig();
         }catch(_modelErr){
           // A 400 here (e.g. an ambiguous custom-provider slug collision: rename
           // one provider) is user-fixable, not a partial success. Surface the
@@ -14334,6 +14387,7 @@ async function saveSettings(andClose){
         // for every qualified option — clearing window._activeProvider on save
         // (#7865 re-gate).
         body.default_model_provider=modelState.model_provider||null;
+        if(typeof _refreshMainAdvancedConfig==='function') _refreshMainAdvancedConfig();
         }catch(_modelErr){
           // A 400 here (e.g. an ambiguous custom-provider slug collision: rename
           // one provider) is user-fixable, not a partial success. Surface the
