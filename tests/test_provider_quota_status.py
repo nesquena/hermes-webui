@@ -27,6 +27,8 @@ import api.config as config
 import api.profiles as profiles
 import pytest
 
+from tests.voice_mode_summary_fallback_keys import VOICE_MODE_SUMMARY_FALLBACK_KEYS
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -2549,8 +2551,10 @@ def test_settings_label_and_description_i18n_keys_exist_for_all_locales():
     assert locale_count >= 1
     assert "settings_label_fade_text_effect" in keys
     assert "settings_desc_fade_text_effect" in keys
+    fallback_keys = set(VOICE_MODE_SUMMARY_FALLBACK_KEYS)
     for key in keys:
-        assert len(re.findall(rf"^\s+{re.escape(key)}:", i18n, re.MULTILINE)) == locale_count, key
+        expected = 1 if key in fallback_keys else locale_count
+        assert len(re.findall(rf"^\s+{re.escape(key)}:", i18n, re.MULTILINE)) == expected, key
 
 
 def test_provider_quota_styles_exist():

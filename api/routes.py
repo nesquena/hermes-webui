@@ -18359,6 +18359,17 @@ def _handle_session_get(handler, parsed) -> bool:
         return j(handler, {"session": public_session_projection(sess)})
 
 
+def _settings_voice_summary_capability():
+    """Return (chat_backend, voice_summary_supported), failing closed if unknown."""
+    try:
+        from api.gateway_chat import webui_chat_backend_mode
+
+        backend = webui_chat_backend_mode(get_config())
+        return backend, backend != "gateway"
+    except Exception:
+        return "unknown", False
+
+
 def handle_get(handler, parsed) -> bool:
     """Handle all GET routes. Returns True if handled, False for 404."""
     proxy_result = _handle_extension_sidecar_proxy(handler, parsed, "GET")
@@ -18926,6 +18937,14 @@ def handle_get(handler, parsed) -> bool:
     if parsed.path == "/api/settings":
         settings = load_settings()
         settings["persisted_speech_keys"] = persisted_speech_settings_keys()
+        # Expose the selected browser chat backend so the UI can disable
+        # features the Gateway transport does not implement instead of
+        # accepting a setting that would be silently ignored. Unknown backend
+        # state is never allowed to advertise features it cannot guarantee.
+        (
+            settings["webui_chat_backend"],
+            settings["voice_mode_summary_supported"],
+        ) = _settings_voice_summary_capability()
         # Never expose the stored password hash to clients
         settings.pop("password_hash", None)
         settings.setdefault("max_tokens", None)
@@ -30592,11 +30611,13 @@ def _active_stream_blocks_chat_start(session, stream_id: str | None) -> bool:
     return _pending_turn_in_registration_window(session)
 
 
-def _local_agent_worker_kwargs(*, model_provider, goal_related: bool, moa_config) -> dict:
+def _local_agent_worker_kwargs(*, model_provider, goal_related: bool, moa_config, voice_summary=None) -> dict:
     """Build kwargs shared by both launch sites for the in-process worker."""
     kwargs = {"model_provider": model_provider, "goal_related": goal_related}
     if moa_config:
         kwargs["moa_config"] = moa_config
+    if voice_summary:
+        kwargs["voice_summary"] = voice_summary
     return kwargs
 
 
@@ -31070,6 +31091,7 @@ def _start_chat_stream_for_session(
     rearm_deferred_wakeup: bool = False,
     consumed_claimed_by_dispatch: bool = False,
     on_admitted=None,
+    voice_summary: str | None = None,
 ):
     """Persist pending state, register an SSE channel, and start an agent turn.
 
@@ -31324,6 +31346,7 @@ def _start_chat_stream_for_session(
                             model_provider=model_provider,
                             goal_related=goal_related,
                             moa_config=moa_config,
+                            voice_summary=voice_summary,
                         )
                     if backend_is_gateway:
                         from api.gateway_chat import _mark_gateway_run_starting
@@ -31577,6 +31600,7 @@ def _start_run(
     rearm_deferred_wakeup: bool = False,
     consumed_claimed_by_dispatch: bool = False,
     on_admitted=None,
+    voice_summary: str | None = None,
 ):
     """Shared start-run helper for /api/chat/start and start_session_turn.
 
@@ -31672,6 +31696,7 @@ def _start_run(
                 rearm_deferred_wakeup=rearm_deferred_wakeup,
                 consumed_claimed_by_dispatch=consumed_claimed_by_dispatch,
                 on_admitted=on_admitted,
+                voice_summary=voice_summary,
             )
 
         def _legacy_adapter_factory():
@@ -31726,6 +31751,7 @@ def _start_run(
         rearm_deferred_wakeup=rearm_deferred_wakeup,
         consumed_claimed_by_dispatch=consumed_claimed_by_dispatch,
         on_admitted=on_admitted,
+        voice_summary=voice_summary,
     )
 
 
@@ -32837,6 +32863,21 @@ def _handle_chat_start(handler, body, diag=None):
         moa_config = None
         config_snapshot = get_config_snapshot()
         gateway_chat_enabled = webui_gateway_chat_enabled(config_snapshot)
+        voice_summary = (
+            body.get("voice_summary")
+            if body.get("voice_summary") in ("short", "detailed")
+            else None
+        )
+        if voice_summary and gateway_chat_enabled:
+            return j(
+                handler,
+                {
+                    "error": "Voice mode summaries are unavailable on gateway-backed sessions",
+                    "code": "gateway_mode_unsupported",
+                    "feature": "voice_mode_summary",
+                },
+                status=409,
+            )
         if body.get("moa_config"):
             if gateway_chat_enabled:
                 return bad(handler, "MoA override is unavailable on gateway-backed sessions", 409)
@@ -32946,6 +32987,7 @@ def _handle_chat_start(handler, body, diag=None):
             "diag": diag,
             "gateway_chat_enabled": gateway_chat_enabled,
             "regeneration": regeneration,
+            "voice_summary": voice_summary,
             # #7855: the server-issued continuation ID travels with the browser's
             # queued continuation through inline edits and combines; admission
             # is by ID, never by text, so an edited/late/combined continuation

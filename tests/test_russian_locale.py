@@ -2,6 +2,7 @@ from collections import Counter
 from pathlib import Path
 import re
 from tests.scripts_fallback_keys import scripts_fallback_keys
+from tests.voice_mode_summary_fallback_keys import VOICE_MODE_SUMMARY_FALLBACK_KEYS
 
 
 REPO = Path(__file__).resolve().parent.parent
@@ -10,6 +11,7 @@ REPO = Path(__file__).resolve().parent.parent
 PROFILE_CONCEPT_FALLBACK_KEYS = {
     "workspace_artifact_source_session",
     *scripts_fallback_keys('ru'),
+    *VOICE_MODE_SUMMARY_FALLBACK_KEYS,
 }
 
 

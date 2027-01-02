@@ -20,6 +20,7 @@ from pathlib import Path
 
 from tests.test_issue2147_profile_concept_help import PROFILE_CONCEPT_KEYS
 from tests.scripts_fallback_keys import scripts_fallback_keys
+from tests.voice_mode_summary_fallback_keys import VOICE_MODE_SUMMARY_FALLBACK_KEYS
 
 REPO = Path(__file__).resolve().parent.parent
 I18N_JS = (REPO / "static" / "i18n.js").read_text(encoding="utf-8")
@@ -30,6 +31,7 @@ DE_FALLBACK_KEYS = {
     *PROFILE_CONCEPT_KEYS,
     "workspace_artifact_source_session",
     *scripts_fallback_keys("de"),
+    *VOICE_MODE_SUMMARY_FALLBACK_KEYS,
 }
 
 
