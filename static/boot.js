@@ -3705,6 +3705,40 @@ function _syncFontSizePicker(active){
   });
 }
 
+let _iconTintEditSeq=0;
+
+function _normalizeIconTint(color){
+  if(typeof color==='string'){
+    const m=/^#?([0-9A-Fa-f]{6})$/.exec(color.trim());
+    if(m) return '#'+m[1].toUpperCase();
+  }
+  return '#08EBF1';
+}
+
+function _applyIconTint(color){
+  const tint=_normalizeIconTint(color);
+  const hex=tint.slice(1);
+  if(typeof document!=='undefined'&&document&&typeof document.querySelectorAll==='function'){
+    document.querySelectorAll('link[rel="icon"][type="image/svg+xml"]').forEach(link=>{
+      link.href=`static/favicon.svg?tint=${hex}`;
+    });
+  }
+}
+
+function _pickIconTint(color){
+  _iconTintEditSeq+=1;
+  const tint=_normalizeIconTint(color);
+  if(typeof _writeSettingsStorageMirror==='function'){
+    _writeSettingsStorageMirror('hermes-icon-tint',tint);
+  }else{
+    try{ localStorage.setItem('hermes-icon-tint',tint); }catch(_){}
+  }
+  const input=typeof $==='function'?$('settingsIconTint'):null;
+  if(input) input.value=tint;
+  _applyIconTint(tint);
+  if(typeof _scheduleAppearanceAutosave==='function') _scheduleAppearanceAutosave();
+}
+
 function _buildSkinPicker(activeSkin){
   const grid=$('skinPickerGrid');
   if(!grid) return;
@@ -4244,6 +4278,11 @@ window._mirrorSpeechSettingsFromServer=_mirrorSpeechSettingsFromServer;
     const fontSize=(s.font_size||localStorage.getItem('hermes-font-size')||'default');
     localStorage.setItem('hermes-font-size',fontSize);
     _applyFontSize(fontSize);
+    const iconTint=(typeof _normalizeIconTint==='function')
+      ? _normalizeIconTint(s.icon_tint||localStorage.getItem('hermes-icon-tint')||'#08EBF1')
+      : (s.icon_tint||localStorage.getItem('hermes-icon-tint')||'#08EBF1');
+    try{ localStorage.setItem('hermes-icon-tint',iconTint); }catch(_){}
+    if(typeof _applyIconTint==='function') _applyIconTint(iconTint);
     if(typeof setLocale==='function'){
       // #7622 (round 3): the settings payload's `s.language` is
       // absent (None) for a fresh install, so an explicit non-empty
