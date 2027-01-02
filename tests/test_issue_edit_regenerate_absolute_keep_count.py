@@ -90,4 +90,4 @@ def test_submit_edit_is_guarded_against_reentry():
     # Guard at the function, not the click handler: the edit is also submittable
     # via Enter (the keydown handler clicks the button), so a handler-only guard
     # would leave that path open.
-    assert "await submitEdit(msgIdx, newText);" in UI_JS
+    assert "await submitEdit(msgIdx, newText, openedRow);" in UI_JS
