@@ -1483,6 +1483,126 @@ def _read_metadata_json_prefix(path, max_prefix_bytes=_METADATA_PREFIX_MAX_BYTES
     return f'{prefix}\n}}'
 
 
+# ── #8796: one metadata prefix read per save ────────────────────────────────
+#
+# #8399 (exp-v0.52.621) added the share-pair preservation read next to the
+# reasoning-effort one, so an ordinary save of an UNCHANGED, never-shared
+# session reads the SAME sidecar prefix three times:
+#
+#   _persisted_reasoning_effort()  ->  _read_metadata_json_prefix()
+#   _persisted_share_fields()      ->  _read_metadata_json_prefix()
+#   _prefix_message_count()        ->  _read_metadata_json_prefix()
+#
+# The forward audit counted three physical reads per save, against two on
+# exp-v0.52.620 and one on v0.52.544. With a 1.1 MB metadata field the
+# retained audit medians were 183-186 ms on the candidate versus 104-120 ms
+# on .620 and 102 ms on .544.
+#
+# All three reads sit inside ONE `Session._save_locked()` body, under the same
+# reentrant `_session_persist_lock(sid)`, BEFORE the atomic replacement lands
+# -- so they read one file version that cannot change under the lock. Sharing
+# that read is duplicate-work removal, not a cache.
+#
+# The scope is deliberately per-save and content-derived:
+#
+#   * It lives for exactly one save (a contextvar set/reset around the save
+#     body), so nothing is carried ACROSS saves -- there is no stat cache and
+#     no cross-save memo that could outlive the bytes it described.
+#   * It caches the PREFIX TEXT only. The prefix text IS the content: it is
+#     read from the file, not inferred from a stat signature, so an in-place
+#     same-length rewrite is still seen.
+#   * A prefix MISS is cached as a miss too (the reader returns None when the
+#     stop key never appears inside the budget). That is the same answer a
+#     second read of the same bytes would give.
+#   * An EXCEPTION is never cached. Each consumer keeps its own exception
+#     contract: `_persisted_reasoning_effort()` lets OSError out so save()
+#     fails closed, while `_prefix_message_count()` swallows it and falls
+#     back. Caching an exception would collapse those two contracts into one.
+#
+# The fallback paths are untouched: a prefix miss still means "parse the whole
+# sidecar", and each consumer still performs its own full parse. That keeps
+# the missing / corrupt / unreadable / oversized behaviour byte-for-byte what
+# it was before the reuse.
+
+#: Sentinel for "the prefix reader ran and answered None" (a budget miss), as
+#: distinct from "not read yet" and from an exception (which is not cached).
+_METADATA_PREFIX_MISS = object()
+
+#: The scope of ONE save. Holds the prefix text read from the sidecar this
+#: save is about to replace, so the preservation consumers can share it.
+class _MetadataPrefixScope:
+    """One save's shared metadata-prefix read (#8796).
+
+    ``path`` is the sidecar the owning save is about to replace. ``text`` is
+    the prefix the reader answered -- a ``str`` for a hit, ``_METADATA_PREFIX_MISS``
+    for a budget miss, and ``None`` for "not read yet".
+    """
+
+    __slots__ = ('path', 'text')
+
+    def __init__(self, path):
+        self.path = path
+        self.text = None
+
+    def cached_text(self, path):
+        """The prefix text for ``path``, or ``None`` when not cached."""
+        if self.text is None:
+            return None
+        if self.path is not None and path is not None:
+            try:
+                if Path(self.path) != Path(path):
+                    return None
+            except (TypeError, ValueError):
+                return None
+        return self.text
+
+    def store(self, path, text):
+        self.path = path
+        self.text = text
+
+
+#: The scope of the save currently in progress on this thread/task, if any.
+#: A contextvar (not a thread-local) so a save that fans work out to a task
+#: does not leak its scope into an unrelated one.
+_METADATA_PREFIX_SCOPE = contextvars.ContextVar('hermes_metadata_prefix_scope', default=None)
+
+
+@contextmanager
+def _metadata_prefix_scope(path):
+    """Scope one metadata-prefix read to the save that is running now."""
+    scope = _MetadataPrefixScope(path)
+    token = _METADATA_PREFIX_SCOPE.set(scope)
+    try:
+        yield scope
+    finally:
+        _METADATA_PREFIX_SCOPE.reset(token)
+
+
+def _read_metadata_json_prefix_shared(path, max_prefix_bytes=_METADATA_PREFIX_MAX_BYTES):
+    """``_read_metadata_json_prefix()`` shared within the current save.
+
+    Returns the prefix text, or ``None`` for a miss. A save that already read
+    this sidecar's prefix reuses that text instead of reading the bytes again;
+    every other call falls through to the physical reader.
+    """
+    scope = _METADATA_PREFIX_SCOPE.get()
+    if scope is not None:
+        cached = scope.cached_text(path)
+        if cached is not None:
+            if cached is _METADATA_PREFIX_MISS:
+                return None
+            return cached
+    try:
+        raw = _read_metadata_json_prefix(path, max_prefix_bytes)
+    except Exception:
+        # An exception is NOT cached: each consumer keeps its own exception
+        # contract (fail closed vs fall back).
+        raise
+    if scope is not None:
+        scope.store(path, raw if raw else _METADATA_PREFIX_MISS)
+    return raw
+
+
 def _load_session_from_path(path: Path) -> "Session | None":
     """Load a session from an explicit JSON path without consulting SESSION_DIR."""
     try:
@@ -2136,6 +2256,16 @@ class Session:
             return self._save_locked(touch_updated_at=touch_updated_at, skip_index=skip_index)
 
     def _save_locked(self, touch_updated_at: bool = True, skip_index: bool = False) -> None:
+        # #8796: scope ONE metadata-prefix read to this save, so the three
+        # preservation consumers below (reasoning effort, share pair, message
+        # count) read the same bytes once instead of once each. The scope
+        # lives exactly as long as this save -- nothing is carried across
+        # saves, and nothing is inferred from a stat signature: the cached
+        # value is the prefix TEXT, read from the file.
+        with _metadata_prefix_scope(self.path):
+            return self._save_locked_impl(touch_updated_at=touch_updated_at, skip_index=skip_index)
+
+    def _save_locked_impl(self, touch_updated_at: bool = True, skip_index: bool = False) -> None:
         if not is_safe_session_id(self.session_id):
             raise ValueError(f"Unsafe session_id {self.session_id!r}; refusing to write outside session store")
         # ── #1558 P0 guard ──────────────────────────────────────────────
@@ -6452,7 +6582,7 @@ def _prefix_message_count(path):
     budget.
     """
     try:
-        raw = _read_metadata_json_prefix(path)
+        raw = _read_metadata_json_prefix_shared(path)
     except (OSError, ValueError):
         return None
     if not raw:
@@ -6493,7 +6623,7 @@ def _persisted_reasoning_effort(path):
     """
     parsed = None
     try:
-        raw = _read_metadata_json_prefix(path)
+        raw = _read_metadata_json_prefix_shared(path)
         parsed = json.loads(raw) if raw else None
     except FileNotFoundError:
         return _REASONING_EFFORT_ABSENT
@@ -6542,7 +6672,7 @@ def _persisted_share_fields(path):
     """
     parsed = None
     try:
-        raw = _read_metadata_json_prefix(path)
+        raw = _read_metadata_json_prefix_shared(path)
         parsed = json.loads(raw) if raw else None
     except FileNotFoundError:
         return _SHARE_FIELDS_ABSENT
