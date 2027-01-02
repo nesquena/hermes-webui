@@ -33183,16 +33183,9 @@ def _handle_chat_sync(handler, body):
     # construction through the end of run_conversation (closed in ``finally``).
     _sync_turn_scope = contextlib.ExitStack()
     try:
-        # The session platform marker for this turn, held in the context for
-        # the whole turn (released with the scope in ``finally``). The
-        # ``os.environ`` copy is shared with overlapping streamed chats, and
-        # one of those ending removes it while this turn is still running.
-        try:
-            from gateway.session_context import _SESSION_PLATFORM
-
-            _sync_turn_scope.callback(_SESSION_PLATFORM.reset, _SESSION_PLATFORM.set("webui"))
-        except Exception:
-            logger.debug("sync turn _SESSION_PLATFORM bind failed", exc_info=True)
+        # The session platform marker for this turn is bound with the session
+        # identity below (``_set_turn_session_identity``), before the Agent is
+        # built, and released with the scope in ``finally``.
         AIAgent = require_ai_agent_class()
 
         with CHAT_LOCK:
@@ -33316,6 +33309,31 @@ def _handle_chat_sync(handler, body):
             _sync_turn_scope_reason = _sync_turn_scope.enter_context(
                 profile_home_turn_scope(_sync_profile_home)
             )
+            # The terminal tool reads this chat's own profile settings, not
+            # whichever chat mirrored its settings into os.environ last. Bound
+            # after the home scope, released before it (ExitStack order). The
+            # session's identity goes with it: the Agent records a chat's current
+            # folder under its session key, which os.environ gives as the chat
+            # that started last.
+            from api.streaming import (
+                _install_turn_terminal_scope,
+                _reset_turn_session_identity,
+                _reset_turn_terminal_scope,
+                _set_turn_session_identity,
+            )
+
+            _sync_turn_scope.callback(
+                _reset_turn_session_identity,
+                _set_turn_session_identity(_sync_session_id, workspace, wakeups=False),
+            )
+
+            def _bind_terminal_settings():
+                _sync_turn_scope.callback(
+                    _reset_turn_terminal_scope,
+                    *_install_turn_terminal_scope(_sync_profile_home, workspace, _sync_session_id),
+                )
+
+            _bind_terminal_settings()
             agent, _ = construct_profile_scoped_agent(
                 AIAgent,
                 dict(
@@ -33336,6 +33354,8 @@ def _handle_chat_sync(handler, body):
                 session_id=s.session_id,
                 fail_closed_reason=_sync_turn_scope_reason,
             )
+            # Again: picking its tools or building the Agent can load a plugin, and with it a secret source.
+            _bind_terminal_settings()
             from api.streaming import (
                 _WEBUI_PROGRESS_PROMPT,
                 _add_supported_run_conversation_kwarg,

@@ -18,7 +18,7 @@ This file tracks UI bugs and polish items. Fixed items are kept for reference.
 
 - **MCP tools not available in WebUI sessions** — MCP servers must be configured in the active profile's config.yaml under mcp_servers:. If MCP tools are not appearing, check that the profile is correct and the MCP server process is reachable from inside the WebUI container. (#628)
 
-- **os.environ race condition in concurrent sessions** — Concurrent agent sessions share process-level os.environ for TERMINAL_CWD, HERMES_SESSION_KEY, and HERMES_HOME. _ENV_LOCK serializes mutations but does not fully isolate env vars during agent execution. Upstream fix pending in hermes-agent. (#195)
+- **os.environ race condition in concurrent sessions** — Concurrent agent sessions share process-level os.environ for TERMINAL_CWD, HERMES_SESSION_KEY, and HERMES_HOME. _ENV_LOCK serializes mutations but does not fully isolate env vars during agent execution. Upstream fix pending in hermes-agent. The terminal backend, its settings and its folder no longer depend on it, for the terminal tools and `execute_code` alike: each chat turn binds its own, when the installed Agent supports that. The sandbox directory, idle cleanup and the background wait limit are still shared. (#195)
 
 ---
 

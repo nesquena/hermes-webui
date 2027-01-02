@@ -1491,6 +1491,11 @@ def get_profile_runtime_env(home: Path) -> dict[str, str]:
     """
     home = Path(home).expanduser()
     dotenv = _read_profile_dotenv(home)
+    return {**_profile_config_terminal_env(home, dotenv), **dotenv}
+
+
+def _profile_config_terminal_env(home: Path, dotenv: dict[str, str]) -> dict[str, str]:
+    """``TERMINAL_*`` values from the profile's config.yaml alone."""
     env: dict[str, str] = {}
 
     # config.yaml keeps raw ``${VAR}`` references (#8032): resolve terminal
@@ -1509,9 +1514,157 @@ def get_profile_runtime_env(home: Path) -> dict[str, str]:
             value = terminal_cfg.get(key)
             if value is not None and not _has_env_ref(value):
                 env[env_key] = _stringify_env_value(value)
-
-    env.update(dotenv)
     return env
+
+
+_server_env: dict[str, str] | None = None
+_server_env_lock = threading.Lock()
+
+
+def _remember_server_env() -> dict[str, str]:
+    """The server's own environment, copied before the first chat puts its profile's values in ``os.environ``."""
+    global _server_env
+    with _server_env_lock:
+        if _server_env is None:
+            _server_env = dict(os.environ)
+        return _server_env
+
+
+def update_server_env(env_path: Path, key: str, value: str | None) -> None:
+    """Apply a key saved in, or removed from, the ``.env`` at *env_path* to the remembered copy.
+
+    Only for the profile the server runs as. Another profile's keys are its own. Call it before
+    ``os.environ`` changes, so that a copy first taken here doesn't have the key either.
+    """
+    server = _remember_server_env()
+    server_home = Path(_resolve_profile_home_for_name(_active_profile)).expanduser()
+    if Path(env_path).expanduser().parent.resolve() != server_home.resolve():
+        return
+    if value is None:
+        server.pop(key, None)
+    else:
+        server[key] = value
+
+
+def _secret_source_values(home: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """What the profile's secret sources supplied: values that fill gaps, then those set over its ``.env``.
+
+    Only what the Agent has loaded. A fetch here would keep the Agent's own first load from putting the values
+    in ``os.environ``, and a slow or failing source would hold up more chats.
+    """
+    from hermes_cli import env_loader
+
+    record = getattr(env_loader, 'get_secret_source_record', None)
+    if record:
+        values, over = record(home)
+    else:  # an older Agent can't say which ones go over the .env
+        values = over = env_loader.get_secret_source_values(home)
+    return {k: v for k, v in values.items() if k not in over}, {k: v for k, v in values.items() if k in over}
+
+
+# What the administrator's files last said, by file name.
+_admin_settings: dict[str, dict] = {}
+
+
+def _admin_file(name: str, read) -> dict:
+    """What *read* gets from the administrator's file. While the file can't be read, what it got last time.
+
+    The Agent ignores such a file. A chat must not leave the administrator's sandbox because of a typo there.
+    """
+    try:
+        _admin_settings[name] = read()
+    except Exception as exc:  # no message: it can quote the file
+        logger.warning("Can't read the administrator's %s (%s); its last settings stay", name, type(exc).__name__)
+    return _admin_settings.get(name, {})
+
+
+def turn_terminal_env(home: Path, chat_env: dict[str, str] | None = None) -> dict[str, str]:
+    """The ``TERMINAL_*`` values a chat of the profile at *home* gets when it runs alone.
+
+    The server's own values, then the profile's files as they are now, then what the administrator
+    sets. The Agent's own functions read the files. While a config.yaml or an administrator's file can't be
+    read, its last good settings stay.
+
+    ``TERMINAL_CWD`` is only in there when it goes over the chat's own folder. *chat_env* is what the turn
+    itself puts in ``os.environ``, such as that folder: a ``${VAR}`` can name it.
+    """
+    server_env = _remember_server_env()
+    from hermes_cli.config import _deep_merge, _expand_env_vars, apply_terminal_config_to_env
+    from hermes_cli.config_effective import load_user_config_raw_last_good
+    from hermes_cli.config_env_refs import refs_read_from
+    from hermes_cli.env_loader import resolve_home_dotenv_layers
+    from hermes_cli.managed_scope import get_managed_dir, load_managed_config
+
+    def settings(config: dict) -> dict[str, str]:
+        values = dict(apply_terminal_config_to_env(env={}, config=config, override=True))
+        values.pop('TERMINAL_DOCKER_IMAGE_PINNED', None)  # always in there; set below
+        return values
+
+    home = Path(home).expanduser()
+    server_home = Path(_resolve_profile_home_for_name(_active_profile)).expanduser()
+    is_server = home.resolve() == server_home.resolve()
+    fills, over = _secret_source_values(server_home)
+    server = {**server_env, **{k: v for k, v in fills.items() if not server_env.get(k)}}
+    # What a reference can name. A key saved since the start doesn't replace one that a source sets.
+    lookup = {**server, **over, **(chat_env or {})}
+
+    # A reference in the profile's files may name a line further down in its .env.
+    # The chat's own folder is already set by then, so such a line doesn't replace it.
+    below = {k: v for k, v in _read_profile_dotenv(home).items() if '${' not in v and k not in (chat_env or {})}
+    dotenv, _ = resolve_home_dotenv_layers(
+        home, include_managed=False, lookup_env={**lookup, **below, 'HERMES_HOME': str(home)})
+    fills, over = ({}, over) if is_server else _secret_source_values(home)
+    env = {**dotenv, **over}
+    # A reference in the administrator's files never takes a value from the profile.
+    def admin_dotenv() -> dict[str, str]:
+        folder = get_managed_dir()
+        try:
+            if folder is not None:
+                (folder / '.env').read_bytes()  # the Agent takes one it can't read for an empty one
+        except FileNotFoundError:
+            pass
+        return resolve_home_dotenv_layers(server_home, lookup_env=lookup)[1]
+
+    managed = _admin_file('.env', admin_dotenv)
+    admin_config = _admin_file('config.yaml', lambda: load_managed_config(strict=True))
+    own_refs = {**fills, **env, **managed, 'HERMES_HOME': str(home)}
+    config = load_user_config_raw_last_good(home / 'config.yaml', want_deepcopy=True)
+    with refs_read_from({**lookup, **own_refs}):
+        profile = _expand_env_vars(config)
+    terminal = config.get('terminal')
+    if isinstance(terminal, dict) and not is_server:
+        # A list or mapping, such as docker_env, never takes a value from outside the profile: a reference
+        # only the server could fill stays as written.
+        with refs_read_from(own_refs):
+            profile['terminal'].update(
+                {k: _expand_env_vars(v) for k, v in terminal.items() if isinstance(v, (dict, list))})
+    config = settings(profile)
+    with refs_read_from({**lookup, **managed}):
+        admin_config = _expand_env_vars(admin_config)
+        section = admin_config.get('terminal')
+        if isinstance(section, dict) and section.get('env_type') is not None:
+            section.setdefault('backend', section['env_type'])  # the older key; a profile's backend would win
+        pinned = settings(admin_config)
+        # Merged with the profile's, so that a mapping such as docker_env keeps the profile's entries.
+        merged = settings(_deep_merge(profile, admin_config))
+        pinned = {k: v for k, v in merged.items() if k in pinned}
+    if is_server:
+        config = merged  # a null from the administrator removes a setting only the Agent passes on
+
+    # In the profile the server runs as, config.yaml goes over the .env; in any other, under it.
+    own = {**env, **config} if is_server else {**fills, **config, **env}
+    # First the config.yaml settings that only WebUI passes on, such as local_persistent.
+    chosen = {**_profile_config_terminal_env(home, dotenv), **own, **managed, **pinned}
+    if 'TERMINAL_DOCKER_IMAGE' in chosen:
+        chosen['TERMINAL_DOCKER_IMAGE_PINNED'] = '1'  # not a default: the Agent moves its container to it
+    values = {k: v for k, v in {**server, **chosen}.items() if k.startswith('TERMINAL_')}
+    # A sandbox or another machine needn't have the chat's folder. There the folder set in these stays, as when
+    # the Agent reloads them during a turn. A named profile's config.yaml isn't one of them.
+    values.pop('TERMINAL_CWD', None)
+    folder = {**env, **(config if is_server else {}), **managed, **pinned}.get('TERMINAL_CWD')
+    if folder is not None and values.get('TERMINAL_ENV', 'local') not in ('', 'local'):
+        values['TERMINAL_CWD'] = folder
+    return values
 
 
 def _read_profile_dotenv(home: Path) -> dict[str, str]:
@@ -2147,6 +2300,7 @@ def profile_env_for_background_worker(
                 skill_home_snapshot = snapshot_skill_home_modules()
                 patch_skill_home_modules(profile_home_path)
 
+            _remember_server_env()
             old_runtime_env = _apply_profile_env_to_process(
                 os.environ,
                 safe_runtime_env,
@@ -2511,9 +2665,12 @@ def _reload_dotenv(home: Path):
     """
     global _loaded_profile_env_keys
 
+    # The remembered copy changes the same way. A new copy could hold a running chat's values.
+    targets = [os.environ] if _server_env is None else [os.environ, _server_env]
     # Remove keys loaded from the previous profile first.
     for key in list(_loaded_profile_env_keys):
-        os.environ.pop(key, None)
+        for env in targets:
+            env.pop(key, None)
     _loaded_profile_env_keys = set()
 
     env_path = home / '.env'
@@ -2538,7 +2695,8 @@ def _reload_dotenv(home: Path):
                             k, env_path,
                         )
                         continue
-                    os.environ[k] = v
+                    for env in targets:
+                        env[k] = v
                     loaded_keys.add(k)
         _loaded_profile_env_keys = loaded_keys
     except Exception:

@@ -469,7 +469,8 @@ def test_every_raw_config_load_in_api_is_a_writer_loader_or_the_helper():
 def test_routed_value_readers_go_through_the_helper():
     """The readers fixed in round 5 must keep calling the helper."""
     expected = {
-        ("profiles.py", "get_profile_runtime_env"): "load_profile_config",
+        ("profiles.py", "get_profile_runtime_env"): "_profile_config_terminal_env",
+        ("profiles.py", "_profile_config_terminal_env"): "load_profile_config",
         ("profiles.py", "switch_profile"): "load_profile_config",
         ("profiles.py", "_compute_profile_skills_stats"): "load_profile_config",
         ("streaming.py", "_apply_profile_home_context_to_streaming_model"): "load_profile_config",

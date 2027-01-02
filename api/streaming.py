@@ -529,6 +529,49 @@ def _cancel_event_payload(
 # (api/profiles.py:715).
 _ENV_LOCK = threading.Lock()
 
+
+def _install_turn_terminal_scope(profile_home, workspace, session_id, *, keep_cwd=False):
+    """Bind this chat turn's terminal settings to the current context.
+
+    The terminal tool and ``execute_code`` read ``TERMINAL_*`` through the Agent's terminal policy.
+    With no policy bound they read ``os.environ``, which holds the settings of whichever chat started
+    last. The Agent's tool threads inherit the context.
+
+    Commands start in *workspace*. With *keep_cwd*, a ``TERMINAL_CWD`` from the settings goes over it.
+
+    Returns ``(module, token)`` for :func:`_reset_turn_terminal_scope`, or ``(None, None)`` when there
+    is nothing to bind: an Agent without these functions, or settings that could not be read. The turn
+    then uses the environment, as before.
+    """
+    if not profile_home:
+        return None, None
+    try:
+        from terminal_backends import terminal_scope as mod
+        from api.profiles import turn_terminal_env
+
+        session = dict.fromkeys(('HERMES_SESSION_KEY', 'HERMES_SESSION_ID', 'HERMES_SESSION_CHAT_ID'), str(session_id))
+        chat_env = {'TERMINAL_CWD': str(workspace), 'HERMES_SESSION_PLATFORM': 'webui', **session}
+        values = turn_terminal_env(Path(profile_home), chat_env)
+        if not keep_cwd or 'TERMINAL_CWD' not in values:
+            values['TERMINAL_CWD'] = str(workspace)
+        return mod, mod.set_terminal_scope(values, profile_home=profile_home)
+    except ImportError:
+        logger.debug("The Agent has no per-turn terminal policy; using the environment", exc_info=True)
+    except Exception:
+        logger.warning("Could not bind the terminal policy for %s; using the environment", profile_home, exc_info=True)
+    return None, None
+
+
+def _reset_turn_terminal_scope(mod, token) -> None:
+    """Undo :func:`_install_turn_terminal_scope`."""
+    if mod is None or token is None:
+        return
+    try:
+        mod.reset_terminal_scope(token)
+    except Exception:
+        logger.debug("Failed to reset the turn's terminal policy", exc_info=True)
+
+
 _STREAM_WRITEBACK_DIAG_DEFAULT_THRESHOLD_MS = 250.0
 
 _STREAMING_CRON_PROFILE_HOME: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -4152,7 +4195,7 @@ def _reset_streaming_hermes_home_override(override_mod, override_token, override
 # the _run_agent_streaming thread (concurrent tool batches use
 # contextvars.copy_context() so children inherit this binding); binding the
 # context-local here makes the capture task/thread-local and race-immune.
-def _set_turn_session_identity(session_id: str, workspace: str = ""):
+def _set_turn_session_identity(session_id: str, workspace: str = "", *, wakeups: bool = True):
     """Bind THIS turn's session identity to the current (task/thread-local)
     context and return an opaque token for _reset_turn_session_identity.
 
@@ -4186,6 +4229,11 @@ def _set_turn_session_identity(session_id: str, workspace: str = ""):
         ends first removes the marker while the other is still running. The
         context-local keeps it for this turn alone, until this turn ends.
 
+    *wakeups* False leaves ``_SESSION_UI_SESSION_ID`` unbound. The synchronous
+    route needs that: a finished background task would otherwise start a streamed
+    turn in the session, and a synchronous turn does not count as active, so the
+    two would save over each other.
+
     It deliberately does NOT call ``gateway.session_context.set_session_vars``:
     that blanket setter also zeroes the chat_id/user contextvars (and the
     platform, which is bound to ``'webui'`` here instead) to an explicit
@@ -4209,11 +4257,12 @@ def _set_turn_session_identity(session_id: str, workspace: str = ""):
         tokens["session_key"] = _SK.set(sid)
     except Exception:
         logger.debug("per-turn _SESSION_KEY bind failed", exc_info=True)
-    try:
-        from gateway.session_context import _SESSION_UI_SESSION_ID as _UI_SID
-        tokens["ui_session_id"] = _UI_SID.set(sid)
-    except Exception:
-        logger.debug("per-turn _SESSION_UI_SESSION_ID bind failed", exc_info=True)
+    if wakeups:
+        try:
+            from gateway.session_context import _SESSION_UI_SESSION_ID as _UI_SID
+            tokens["ui_session_id"] = _UI_SID.set(sid)
+        except Exception:
+            logger.debug("per-turn _SESSION_UI_SESSION_ID bind failed", exc_info=True)
     try:
         from gateway.session_context import _SESSION_PLATFORM as _SP
         tokens["platform"] = _SP.set("webui")
@@ -15196,6 +15245,8 @@ def _run_agent_streaming(
     _streaming_cron_profile_home_token = None
     _turn_pending_source = 'webui'
     _streaming_hermes_home_override_ctx = (None, None, False)
+    # (module, token) of this turn's terminal policy; reset in the outer finally.
+    _turn_terminal_scope = (None, None)
     # #8517 all-r2 finding 2: memory runs only on a turn that verifiably holds its
     # session's profile home; set right after the turn-level override below.
     _turn_memory_reason = 'the turn-level profile home was not established'
@@ -15493,6 +15544,11 @@ def _run_agent_streaming(
                 _SKILL_HOME_MODULE_PATCH_LOCK.acquire()
                 _acquired_streaming_skill_home_patch_lock = True
 
+        # Before the env mutation below, so that these are the server's own values.
+        from api.profiles import _remember_server_env
+
+        _remember_server_env()
+
         # Still set process-level env as fallback for tools that bypass thread-local
         # Acquire lock only for the env mutation, then release before the agent runs.
         # The finally block re-acquires to restore — keeping critical sections short
@@ -15550,6 +15606,13 @@ def _run_agent_streaming(
             discover_mcp_tools()
         except Exception:
             pass  # MCP not available or not configured — non-fatal
+
+        # The terminal tool reads this turn's own settings, not whichever chat
+        # mirrored its settings into os.environ last. Installed after the home
+        # override above; reset before it in the outer finally. After the MCP
+        # discovery, where the Agent loads the secret sources of the profile the
+        # server runs as, so that a source added while it runs is in there.
+        _turn_terminal_scope = _install_turn_terminal_scope(_profile_home, s.workspace, session_id, keep_cwd=True)
 
         # Register a gateway-style notify callback so the approval system can
         # push the `approval` SSE event the moment a dangerous command is
@@ -19686,6 +19749,8 @@ def _run_agent_streaming(
         if _acquired_streaming_skill_home_patch_lock:
             _SKILL_HOME_MODULE_PATCH_LOCK.release()
             _acquired_streaming_skill_home_patch_lock = False
+        _reset_turn_terminal_scope(*_turn_terminal_scope)
+        _turn_terminal_scope = (None, None)
         _reset_streaming_hermes_home_override(*_streaming_hermes_home_override_ctx)
         # xsession wakeup misroute root fix (Option 1): restore the per-turn
         # session-identity context-locals (reset-token semantics). MUST run on

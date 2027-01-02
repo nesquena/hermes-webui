@@ -98,6 +98,10 @@ def _mock_hermes_modules(monkeypatch):
     saved = {name: sys.modules.get(name, missing) for name in injected}
     sys.modules.update(injected)
     yield
+    # A title thread still importing the real modules would leave one half-loaded for the next tests.
+    for thread in threading.enumerate():
+        if "_run_background_title_update" in thread.name:
+            thread.join(timeout=10)
     for name, previous in saved.items():
         if previous is missing:
             sys.modules.pop(name, None)

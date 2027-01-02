@@ -9,9 +9,11 @@ reader (``get_session_env``) checks before the environment.
 
 The tests drive the real streaming worker (``_run_agent_streaming``) and the
 real synchronous route (``_handle_chat_sync``) with an Agent double, and read
-the marker through the Agent's own reader from inside the later turn. Each
-overlap test also checks that the shared environment copy really is gone at
-that moment, so it is the context binding alone that keeps the marker.
+the marker through the Agent's own reader from inside the later turn. Where
+the shared environment copy is gone at that moment, the overlap tests check
+that too, so it is the context binding alone that keeps the marker. When the
+later turn ends first, the shared copy survives and the test checks that the
+context binding agrees with it.
 """
 
 from __future__ import annotations
