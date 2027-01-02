@@ -119,7 +119,7 @@ The setup step groups providers by how much information they usually need.
 | Group | Examples | What you usually enter |
 |---|---|---|
 | Easy start | OpenRouter, Anthropic, OpenAI | API key and model. |
-| Open / self-hosted | Ollama, LM Studio, custom OpenAI-compatible, AIML API | Base URL, model, optional API key. |
+| Open / self-hosted | Ollama, LM Studio, custom OpenAI-compatible, AIML API, Flatkey | Base URL, model, optional API key. |
 | Specialized | Gemini, DeepSeek, Xiaomi MiMo, Z.AI / GLM, NVIDIA NIM, Mistral, xAI | Provider API key and default model. |
 
 For API-key providers, the wizard writes the key to the active Hermes `.env`
@@ -143,6 +143,13 @@ at `AIMLAPI_API_KEY` if you want the custom provider to read its key from the
 environment. Create or manage keys at `https://aimlapi.com/app/keys`. Model
 discovery comes from the live `/v1/models` response for that endpoint, not from
 a static WebUI-maintained model list.
+
+Flatkey is set up the same way and is not a built-in Hermes provider id either.
+Enter Base URL `https://router.flatkey.ai/v1` and an API key from
+`https://console.flatkey.ai/keys`; keys start with `sk-`. Enter the key before
+you use **Test connection**, because the endpoint answers `/v1/models` with
+HTTP 401 without one. The list can also hold picture and video models, so choose
+a chat model such as `deepseek-v4-1-flash-1214`.
 
 Advanced provider flows such as Nous Portal and GitHub Copilot are still
 terminal-first. OpenAI Codex and Anthropic Claude Code OAuth can be started in
