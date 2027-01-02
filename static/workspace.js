@@ -651,6 +651,28 @@ async function _refreshSessionSkillUsageForOwner(sessionId){
   }catch(_){ }
 }
 
+const _artifactsFullHistoryAttempted = new WeakMap();
+
+async function _ensureSessionArtifactsHistory(owner){
+  const sid = owner && owner.session_id;
+  if(!owner || !sid) return false;
+  if(_artifactsFullHistoryAttempted.get(owner) === sid) return false;
+  if(typeof _sessionLeftScreen === 'function' && _sessionLeftScreen(owner)) return false;
+  if(typeof _isSessionCurrentPane === 'function' && !_isSessionCurrentPane(sid)) return false;
+  _artifactsFullHistoryAttempted.set(owner, sid);
+  try{
+    const loaded = await _ensureAllMessagesLoaded();
+    if(!loaded) return false;
+  }catch(_){
+    return false;
+  }
+  if(S.session !== owner || !S.session || S.session.session_id !== sid) return false;
+  if(typeof _sessionLeftScreen === 'function' && _sessionLeftScreen(owner)) return false;
+  if(typeof _isSessionCurrentPane === 'function' && !_isSessionCurrentPane(sid)) return false;
+  renderSessionArtifacts();
+  return true;
+}
+
 function renderSessionArtifacts(){
   const root = $('workspaceArtifacts');
   const count = $('workspaceArtifactsCount');
@@ -666,6 +688,14 @@ function renderSessionArtifacts(){
   if(!S.session){
     root.innerHTML = '<div class="workspace-artifact-empty">Open a conversation to see files changed in this session.</div>';
     return;
+  }
+  if(
+    typeof _messagesTruncated !== 'undefined' && _messagesTruncated &&
+    !S.busy && !S.activeStreamId &&
+    typeof _ensureAllMessagesLoaded === 'function' &&
+    typeof _ensureSessionArtifactsHistory === 'function'
+  ){
+    _ensureSessionArtifactsHistory(S.session);
   }
   if(!items.length&&!skills.length){
     root.innerHTML = '<div class="workspace-artifact-empty">No artifacts detected yet. Files created or edited during this session will appear here.</div>';
