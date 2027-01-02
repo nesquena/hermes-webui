@@ -685,6 +685,10 @@ let _sessionCompletionUnreadClearedMemory = {};
 let _sessionObservedStreaming = null;
 const _sessionStreamingById = new Map();
 const _sessionListSnapshotById = new Map();
+// sid -> {last_message_at, transcript_generation} of the transcript the last
+// visit loaded, so a later list row describing that same transcript can be
+// acknowledged in list units (#9692).
+const _sessionVisitAckById = new Map();
 const _sessionListSourceById = new Map();
 let _sessionListPointerActive = false;
 let _sessionRowPointerReleasePending = false;
@@ -994,7 +998,7 @@ function _saveSessionViewedCounts() {
   }
 }
 
-function _setSessionViewedCount(sid, messageCount = 0, transcriptGeneration = null) {
+function _setSessionViewedCount(sid, messageCount = 0, transcriptGeneration = null, keepCompletionUnread = false) {
   if (!sid) return;
   const counts = _getSessionViewedCounts();
   const next = Number.isFinite(messageCount) ? Number(messageCount) : 0;
@@ -1008,6 +1012,7 @@ function _setSessionViewedCount(sid, messageCount = 0, transcriptGeneration = nu
     counts[sid] = previous;
   }
   _saveSessionViewedCounts();
+  if (keepCompletionUnread) return;
   // A generation change or count advance acknowledges completion state even if
   // another client prepared an older marker before this save.
   const advanced = !previous
@@ -1563,6 +1568,38 @@ function _syncSessionListSnapshotOnVisit(sid, messageCount, lastMessageAt) {
 // by ad-hoc DOM surgery (Greptile concern (b) on #4946).
 function _acknowledgeSessionVisit(sid, messageCount = 0, lastMessageAt = 0, backgroundRepaint = false) {
   if (!sid) return;
+  // /api/sessions counts raw state.db rows (tool and hidden rows included),
+  // /api/session counts the display transcript, and the unread checks compare
+  // the visit with the list count. When the listed row is in the same
+  // transcript generation and has no activity newer than the transcript the
+  // user just saw, its count describes that same transcript, so acknowledge
+  // it too. Otherwise the row reads unread again after the visit (#9692).
+  // A row without a generation is generation 0, not the open session's.
+  const listed = (typeof _allSessions !== 'undefined' && Array.isArray(_allSessions))
+    ? _allSessions.find((s) => s && s.session_id === sid) : null;
+  const listedCount = Number(listed && listed.message_count);
+  const listedLast = Number(listed && listed.last_message_at) || 0;
+  if (
+    listed && Number.isFinite(listedCount) && listedCount > (Number(messageCount) || 0)
+    && listedLast > 0 && listedLast <= (Number(lastMessageAt) || 0)
+    && _sessionTranscriptGenerationForUnread(sid, listed.transcript_generation || 0)
+      === _sessionTranscriptGenerationForUnread(sid)
+  ) {
+    messageCount = listedCount;
+  }
+  // The cached row can also lag behind the transcript (a reply completed after
+  // the last list poll), so remember what the visit saw for the next poll.
+  if (typeof _sessionVisitAckById !== 'undefined' && _sessionVisitAckById) {
+    const visitedAt = Number(lastMessageAt) || 0;
+    if (visitedAt > 0) {
+      _sessionVisitAckById.set(sid, {
+        last_message_at: visitedAt,
+        transcript_generation: _sessionTranscriptGenerationForUnread(sid),
+      });
+    } else {
+      _sessionVisitAckById.delete(sid);
+    }
+  }
   _setSessionViewedCount(sid, messageCount);
   _syncSessionListSnapshotOnVisit(sid, messageCount, lastMessageAt);
   if(backgroundRepaint&&typeof _repaintSidebarForBackgroundChurn==='function'){
@@ -2129,10 +2166,32 @@ function _markPollingCompletionUnreadTransitions(sessions) {
     // the sidebar must defer its completion/unread transition while the job is
     // still running, or a mid-run message makes the row look completed.
     const cronRunning = Boolean(s.cron_running);
+    // #9692: a row with no activity newer than the transcript the last visit
+    // loaded (same generation) only restates that transcript in list units, so
+    // acknowledge its count instead of treating it as a new completion. The row
+    // may arrive late, so it says nothing about a completion marker set since.
+    const visitAck = typeof _sessionVisitAckById !== 'undefined' && _sessionVisitAckById
+      ? _sessionVisitAckById.get(sid) : null;
+    const coveredByVisit = Boolean(
+      visitAck && !isStreaming && !cronRunning
+      && lastMessageAt > 0 && lastMessageAt <= visitAck.last_message_at
+      && _sessionTranscriptGenerationForUnread(sid, s.transcript_generation || 0)
+        === visitAck.transcript_generation
+    );
+    if (coveredByVisit) {
+      // The same row comes back on every poll, so save its count once per visit.
+      if (visitAck.saved_count !== messageCount) {
+        visitAck.saved_count = messageCount;
+        _setSessionViewedCount(sid, messageCount, visitAck.transcript_generation, true);
+      }
+    } else if (visitAck && !isStreaming) {
+      _sessionVisitAckById.delete(sid);
+    }
     const completedObservedStream = !cronRunning && canMarkCompletedStream && wasStreaming === true && !isStreaming;
     const completedWithNewMessages = !cronRunning && Boolean(
       (previousSnapshot || observedStreaming)
       && !isStreaming
+      && !coveredByVisit
       && (
         messageCount > Number((previousSnapshot || observedStreaming).message_count || 0)
         || lastMessageAt > Number((previousSnapshot || observedStreaming).last_message_at || 0)
@@ -2188,6 +2247,7 @@ function _markPollingCompletionUnreadTransitions(sessions) {
     if (currentSidebarSource && (!knownSource || knownSource !== currentSidebarSource)) continue;
     _sessionStreamingById.delete(sid);
     _sessionListSnapshotById.delete(sid);
+    if (typeof _sessionVisitAckById !== 'undefined' && _sessionVisitAckById) _sessionVisitAckById.delete(sid);
     sourceById.delete(sid);
   }
 }
