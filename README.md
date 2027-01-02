@@ -391,6 +391,7 @@ before the session's named-profile Gateway ownership is known.
 ### Panels
 - **Chat** -- session list, search, pin, archive, projects, new conversation
 - **Tasks** -- view, create, edit, run, pause/resume, delete cron jobs; run history; completion alerts; a **Scripts** subtab for a read-only browse of the profile's `~/.hermes/scripts/` directory (see [docs/scripts-panel.md](docs/scripts-panel.md))
+  - **Duplicate** creates a paused copy of a script-only job with the same script and working directory. Review the schedule and select **Resume** when you want the copy to run.
 - **Skills** -- list all skills by category, search, preview, create/edit/delete; linked files viewer
 - **Memory** -- view and edit MEMORY.md and USER.md inline
 - **Profiles** -- create, switch, delete agent profiles; clone config

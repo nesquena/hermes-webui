@@ -2430,6 +2430,12 @@ async function saveCronForm(){
     if(_cronIsDuplicate) body.enabled=false;
     if(name)body.name=name;
     if(_cronSelectedSkills.length)body.skills=_cronSelectedSkills;
+    if(_cronIsDuplicate&&isNoAgent){
+      // Duplicating a script job: the copy runs the same script, not a prompt.
+      body.no_agent=true;
+      body.script=_cronPreFormDetail.script||'';
+      if(_cronPreFormDetail.workdir) body.workdir=_cronPreFormDetail.workdir;
+    }
     if (modelEl && modelLoaded) {
       if (selectedModel) {
         const modelState = (typeof _modelStateForSelect === 'function')
