@@ -7771,6 +7771,7 @@ function _sessionListRenderSignature(){
       !!_showAllProfiles,
       _otherProfileCount,_archivedWebuiCount,_archivedCliCount,
       _serverWebuiSessionCount,_serverCliSessionCount,
+      window._showSubagentSessions!==false,
     ]);
   }catch(_){ return null; }
 }
@@ -9666,6 +9667,7 @@ function _sessionStateTooltip({isStreaming=false,hasUnread=false}={}){
 }
 
 function _attachChildSessionsToSidebarRows(collapsedRows, rawSessions, rawReferenceSessions, payloadRowsById){
+  const hideDelegatedSubagents=typeof window!=='undefined'&&window._showSubagentSessions===false;
   const referenceSessions=Array.isArray(rawReferenceSessions)?rawReferenceSessions:(rawSessions||[]);
   let searchActive=false;
   try{
@@ -9880,7 +9882,7 @@ function _attachChildSessionsToSidebarRows(collapsedRows, rawSessions, rawRefere
         childCopy._parent_segment_id=parentSegment.session_id;
         childCopy._parent_segment_title=_sessionDisplayTitle(parentSegment)||child.parent_title||'Untitled';
       }
-      if(childRenderable&&!isHiddenLineageReferenceChild){
+      if(childRenderable&&!isHiddenLineageReferenceChild&&!(hideDelegatedSubagents&&_isDelegatedSubagentRow(child))){
         if(!Array.isArray(parentRow._child_sessions)) parentRow._child_sessions=[];
         parentRow._child_sessions.push(childCopy);
         parentRow._child_session_count=parentRow._child_sessions.length;
@@ -9888,6 +9890,7 @@ function _attachChildSessionsToSidebarRows(collapsedRows, rawSessions, rawRefere
       bubbleSidebarState(parentRow, childCopy);
       visibleBySegmentSid.set(childCopy.session_id,{row: parentRow, seg: childCopy});
     } else if(childRenderable) {
+      if(hideDelegatedSubagents&&_isDelegatedSubagentRow(child)) continue;
       // #5305: a delegated subagent child whose WebUI parent is NOT a visible
       // row in this render (filtered out by the active project / profile / source
       // scope, or otherwise absent) must NOT be promoted to a contextless
