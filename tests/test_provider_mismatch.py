@@ -1090,6 +1090,7 @@ def test_issue1734_chat_start_persists_repaired_codex_provider(monkeypatch):
 
     session = DummySession()
     monkeypatch.setattr(routes, "get_session", lambda sid: session)
+    monkeypatch.setitem(routes.SESSIONS, session.session_id, session)
     # This regression targets provider repair, not stale-workspace recovery.
     # Keep the dummy session's intentionally sidecar-free workspace out of the
     # independent recovery persistence contract.

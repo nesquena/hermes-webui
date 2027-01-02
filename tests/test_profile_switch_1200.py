@@ -776,6 +776,7 @@ def test_chat_start_does_not_retag_non_empty_session(monkeypatch, tmp_path):
 
     fake = FakeSession()
     monkeypatch.setattr(routes, "get_session", lambda sid: fake)
+    monkeypatch.setitem(routes.SESSIONS, fake.session_id, fake)
     monkeypatch.setattr(routes, "resolve_trusted_workspace", lambda path: tmp_path)
     monkeypatch.setattr(
         routes,
