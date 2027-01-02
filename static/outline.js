@@ -96,6 +96,19 @@ async function _jumpToMessage(rawIdx) {
   if (!sid) return;
   // The user's own outline navigation supersedes a search-hit jump still in flight.
   window._sessionSearchJumpGen = (Number(window._sessionSearchJumpGen) || 0) + 1;
+  // Preserve the reader's "New message" cue across the entire outline jump:
+  // rendering older history (both inside jumpToTurnQuestion and in the full-render
+  // fallback) must neither manufacture a cue nor lose one that was already visible.
+  const cueBefore = typeof _newMessageCueVisible !== 'undefined' && !!_newMessageCueVisible;
+  const restoreCue = function() {
+    if (_currentSid() !== sid || S.busy || S.activeStreamId) return;
+    if (cueBefore) {
+      if (typeof _showNewMessageScrollCue === 'function') _showNewMessageScrollCue();
+    } else if (typeof _newMessageCueVisible !== 'undefined' && _newMessageCueVisible
+        && typeof _clearNewMessageScrollCue === 'function') {
+      _clearNewMessageScrollCue();
+    }
+  };
 
   const rowId = 'msg-user-' + rawIdx;
   const targetRow = function() {
@@ -105,9 +118,9 @@ async function _jumpToMessage(rawIdx) {
     return row && Number(row.dataset.sessionMsgIdx) === _messageSessionIndexForRawIdx(rawIdx) ? row : null;
   };
   const scrollToRow = function() {
-    if (_currentSid() !== sid) return;
+    if (_currentSid() !== sid) return false;
     const row = targetRow();
-    if (!row) return;
+    if (!row) return false;
     // Use the same smooth-scroll ownership as response jumps. Cancel delayed
     // bottom writes before scrolling, including the already-rendered-row path.
     const container = document.getElementById('messages');
@@ -117,10 +130,48 @@ async function _jumpToMessage(rawIdx) {
       ? _messageJumpScrollBehavior(container, row) : 'smooth';
     row.scrollIntoView({ block: 'center', behavior: behavior });
     _flashRow(row);
+    return true;
+  };
+  // Same fallback pattern as _jumpToFullSessionMessage(): with transcript
+  // virtualization on, renderMessages({ preserveScroll: true }) mounts only the
+  // rendered window, so a target outside it stays out of the DOM and
+  // scrollToRow() would silently leave the viewport at the tail. Delegate to the
+  // transcript's virtualization-aware jump (assistantIdx -1: this is a user
+  // row), let its mounting frames run, and only if the target is still hidden
+  // force one full render and repeat the jump once.
+  const targetVisible = function() {
+    const row = targetRow();
+    // getClientRects distinguishes a mounted row from one that is display:none.
+    return !!row && (!row.getClientRects || row.getClientRects().length > 0);
+  };
+  const jumpOutsideVirtualWindow = async function() {
+    try {
+      if (_currentSid() !== sid || typeof jumpToTurnQuestion !== 'function') return;
+      _cancelBottomSettle();
+      _beginMessageJumpScroll(document.getElementById('messages'));
+      await jumpToTurnQuestion(rawIdx, -1);
+      if (_currentSid() !== sid || S.busy || S.activeStreamId) return;
+      for (let i = 0; i < 3; i++) await new Promise(function(resolve) { requestAnimationFrame(resolve); });
+      if (_currentSid() !== sid || S.busy || S.activeStreamId || targetVisible()) return;
+      _cancelBottomSettle();
+      _beginMessageJumpScroll(document.getElementById('messages'));
+      _expandOutlineRenderWindow();
+      _renderTranscriptForJump();
+      await new Promise(function(resolve) { requestAnimationFrame(resolve); });
+      if (_currentSid() !== sid) return;
+      // The full render may have dropped scroll ownership: take it back before
+      // repeating the jump, exactly as the pre-render path does.
+      _cancelBottomSettle();
+      _beginMessageJumpScroll(document.getElementById('messages'));
+      await jumpToTurnQuestion(rawIdx, -1);
+    } finally {
+      restoreCue();
+    }
   };
   if (targetRow()) {
     _cancelBottomSettle();
     scrollToRow();
+    restoreCue();
     return;
   }
 
@@ -132,15 +183,26 @@ async function _jumpToMessage(rawIdx) {
     if (typeof _ensureAllMessagesLoaded !== 'function') return;
     await _ensureAllMessagesLoaded();
     if (_currentSid() !== sid || S.busy || S.activeStreamId) return;
-    if (typeof _messagesTruncated !== 'undefined' && _messagesTruncated) return;
+    if (typeof _messagesTruncated !== 'undefined' && _messagesTruncated) {
+      restoreCue();
+      return;
+    }
     _cancelBottomSettle();
     _beginMessageJumpScroll(document.getElementById('messages'));
     _expandOutlineRenderWindow();
     if (typeof renderMessages === 'function') renderMessages({ preserveScroll: true });
     // Re-arm ownership after a potentially long synchronous render, before
     // starting the native animation. No arbitrary delay or bottom-follow race.
-    requestAnimationFrame(scrollToRow);
-  } catch (_) {}
+    requestAnimationFrame(function() {
+      if (scrollToRow()) {
+        restoreCue();
+        return;
+      }
+      jumpOutsideVirtualWindow().catch(function() {});
+    });
+  } catch (_) {
+    restoreCue();
+  }
 }
 
 // Content-search jump (#4159, hardened in #5106). `fullIdx` is the server's
