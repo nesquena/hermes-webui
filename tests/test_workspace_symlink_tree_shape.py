@@ -13,7 +13,7 @@ WS_JS = (REPO_ROOT / "static" / "workspace.js").read_text(encoding="utf-8")
 
 
 def _render_block() -> str:
-    start = UI_JS.find("function _renderTreeItems(container, entries, depth)")
+    start = UI_JS.find("function _renderTreeItems(container, entries, depth")
     assert start >= 0, "_renderTreeItems not found in static/ui.js"
     # Capture to end of function (next top-level async/function declaration)
     end = UI_JS.find("\nasync function deleteWorkspaceDir", start)
@@ -56,7 +56,7 @@ class TestExpandToggle:
 
     def test_recursive_render_uses_isDirLike(self):
         block = _render_block()
-        assert "if(isDirLike&&S._expandedDirs.has(item.path)){" in block, \
+        assert "if(isDirLike&&(S._expandedDirs.has(item.path)" in block, \
             "recursive child render must branch on isDirLike"
 
 

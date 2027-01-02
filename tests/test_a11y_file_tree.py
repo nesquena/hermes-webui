@@ -65,7 +65,7 @@ def test_render_wires_the_tree_after_every_rebuild():
     body = _function_body(UI_JS, "renderFileTree")
     wipe = body.index("\n  box.innerHTML='';")
     assert body.index("a11yTreeRememberFocus(box") < wipe
-    render = body.index("_renderTreeItems(box, visibleEntries, 0);")
+    render = body.index("_renderTreeItems(box, filteredEntries, 0")
     assert render < body.index("a11yTree(box") < body.index("a11yTreeRestoreFocus(box, prevTreeFocus")
 
 
