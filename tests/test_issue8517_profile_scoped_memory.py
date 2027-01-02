@@ -145,8 +145,12 @@ def _ensure_claim_seam(monkeypatch) -> None:
         import agent.memory_manager as real_mm  # noqa: PLC0415
     except Exception:
         real_mm = None
-    if real_mm is not None and callable(getattr(real_mm, "claim_instance", None)):
-        return
+    if real_mm is not None:
+        import api.memory_profile_scope as scope  # noqa: PLC0415
+
+        # #9778: in the package layout the seam is in the submodule that defines MemoryManager.
+        if callable(getattr(scope._claim_call_site(real_mm), "claim_instance", None)):
+            return
 
     def claim_instance(provider, home):
         return True

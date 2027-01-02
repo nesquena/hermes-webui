@@ -300,10 +300,11 @@ def holder_registry(monkeypatch):
     """Every test starts from the Agent's own ``claim_instance`` and from empty
     WebUI registries (the #8517 P4 ownership table and the #8613 holder table);
     both are restored afterwards."""
-    original = mm_mod.claim_instance
+    site = scope._claim_call_site(mm_mod)  # the module the Agent's MemoryManager reads it from (#9778)
+    original = site.claim_instance
     while getattr(original, "__wrapped__", None) is not None:
         original = original.__wrapped__
-    monkeypatch.setattr(mm_mod, "claim_instance", original)
+    monkeypatch.setattr(site, "claim_instance", original)
     monkeypatch.setattr(scope, "_logged_once", set())
     if hasattr(scope, "_instance_owners"):
         monkeypatch.setattr(scope, "_instance_owners", {})
