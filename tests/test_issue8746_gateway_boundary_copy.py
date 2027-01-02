@@ -453,7 +453,7 @@ def test_all_fifteen_locales_keys_and_signatures():
     )
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert len(data["codes"]) == 15
+    assert len(data["codes"]) == 16
 
     for code, keys in data["locales"].items():
         # 1. message_agent(2, 3) contains 2 and 3, and both WebUI and Gateway
