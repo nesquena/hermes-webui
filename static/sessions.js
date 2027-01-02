@@ -479,7 +479,10 @@ function _rememberComposerDraftPayloadState(sid, text, files) {
 // Immediate save used before session switches.
 function _saveComposerDraftNow(sid, text, files, goalContinuationId) {
   if (!sid) return Promise.resolve();
-  clearTimeout(_draftSaveTimer);
+  // Cancel only this session's pending keystroke autosave: this save supersedes
+  // it. A save for another chat (e.g. a failed send's draft) must not drop the
+  // last keystrokes of the chat on screen (#9301).
+  if (_draftSaveTimerSid === sid) clearTimeout(_draftSaveTimer);
   const normalizedText = String(text || '');
   const liveFiles = Array.isArray(files) ? files.filter(Boolean).slice() : [];
   const normalizedFiles = _composerDraftFilesForPersist(files);

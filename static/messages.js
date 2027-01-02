@@ -2440,7 +2440,12 @@ async function send(){
       stopApprovalPolling();
       stopClarifyPolling();
       // Keep the user's attempted turn by queueing it for after the current run.
-      const _retryModelState=_chatPayloadModelState();
+      // #9301: after a switch, use the model and provider this start posted for
+      // activeSid; reading them now would take the chat on screen, and the busy
+      // chat would later run with that model. While activeSid is still the loaded
+      // chat (also when the next one is only loading), a model picked during the
+      // start still applies, because the drain sets the chat's model.
+      const _retryModelState=((!S.session||S.session.session_id!==activeSid)&&modelStateForPostStart)||_chatPayloadModelState();
       // #7855: a rejected continuation must keep its admission token. Dropping
       // it here turned the retry into an ordinary turn and silently ended the
       // goal loop. Re-read the token from THIS invocation (the rejected POST
