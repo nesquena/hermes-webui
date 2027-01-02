@@ -7,17 +7,15 @@ one operation before scroll restoration and post-processing.
 """
 from __future__ import annotations
 
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from tests._jsfn import function_body
+from tests._jsfn import function_body, node_config
 
 ROOT = Path(__file__).resolve().parents[1]
-NODE = shutil.which("node") or str(Path.home() / ".local/bin/node")
-NODE_AVAILABLE = Path(NODE).exists()
+NODE, NODE_AVAILABLE = node_config()
 pytestmark = pytest.mark.skipif(not NODE_AVAILABLE, reason="Node.js is required for the DOM swap harness")
 
 

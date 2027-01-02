@@ -18,14 +18,18 @@ import json
 import subprocess
 from pathlib import Path
 
-from tests._jsfn import function_body
+import pytest
+
+from tests._jsfn import function_body, node_config
 
 REPO = Path(__file__).resolve().parents[1]
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
+NODE, NODE_AVAILABLE = node_config()
+pytestmark = pytest.mark.skipif(not NODE_AVAILABLE, reason="node not available")
 
 
 def _run_node(source: str) -> dict:
-    proc = subprocess.run(["node", "-e", source], capture_output=True, text=True)
+    proc = subprocess.run([NODE, "-e", source], capture_output=True, text=True)
     if proc.returncode != 0:
         raise AssertionError(f"node harness failed:\n{proc.stderr}")
     return json.loads(proc.stdout.strip())

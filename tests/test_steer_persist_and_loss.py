@@ -25,9 +25,24 @@ STEER LOSS
            undelivered steers survive until handled or deleted.
 """
 
+import json
+import subprocess
 import threading
+from pathlib import Path
 
-from api.streaming import _merge_display_messages_after_agent_result, _handoff_pending_steers
+import pytest
+
+from api.process_event_utils import build_active_turn_token
+from api.streaming import (
+    _handoff_pending_steers,
+    _merge_display_messages_after_agent_result,
+    _recover_cancel_pending_user_turn,
+)
+from tests._jsfn import function_body, node_config
+
+
+ROOT = Path(__file__).resolve().parent.parent
+NODE, NODE_AVAILABLE = node_config()
 
 
 class _FakePart:
@@ -164,147 +179,43 @@ def test_production_merge_dedupes_steer_and_keeps_order():
         {"role": "assistant", "content": "answer one", "timestamp": 2},
         steer,
     ]
-    result = [
-        {"role": "user", "content": "prompt one", "timestamp": 1},
-        {"role": "assistant", "content": "answer one", "timestamp": 2},
+    # A non-replayed assistant delta keeps the duplicate steer in the real
+    # append loop; a bare replayed prefix is stripped before dedup runs.
+    result = previous + [
+        {"role": "assistant", "content": "new answer", "timestamp": 4},
         dict(steer),
-        {"role": "user", "content": "prompt two", "timestamp": 4},
     ]
     merged = _merge_display_messages_after_agent_result(
-        previous, previous, result, "prompt two", session_id="sess-1"
+        previous, previous, result, "next prompt", session_id="sess-1"
     )
     steers = [m for m in merged if m.get("display_kind") == "steer"]
     assert len(steers) == 1
     assert steers[0]["steer_id"] == "steer-1"
     contents = [m.get("content") for m in merged]
-    assert contents.index("steer one") < contents.index("prompt two")
+    assert contents.index("steer one") < contents.index("new answer")
 
 
 # ── Writer 1: cancel-side already-persisted check ────────────────────────────
 
-def _build_active_turn_token(stream_id, started):
-    return f"{stream_id}:{started}"
-
-
-def _cancel_recovery_fixed(msgs, pending_user, pending_started, stream_id):
-    """Mirror of the FIXED _cancel_stream_impl recovery (api/streaming.py ~20404).
-
-    Returns (turn_start_idx, reappended). reappended=True means a fresh user row
-    was synthesized and appended (the double-persist outcome).
-    """
-    token = _build_active_turn_token(stream_id, pending_started)
-    last_user = None
-    last_user_idx = None
-    # FIXED: prefer the current turn's OWN user row (matched by turn token) over
-    # merely the latest user row.
-    if token:
-        for idx in range(len(msgs) - 1, -1, -1):
-            m = msgs[idx]
-            if (
-                isinstance(m, dict)
-                and m.get('role') == 'user'
-                and m.get('_active_turn_token') == token
-            ):
-                last_user = m
-                last_user_idx = idx
-                break
-    if last_user is None:
-        for idx in range(len(msgs) - 1, -1, -1):
-            m = msgs[idx]
-            if isinstance(m, dict) and m.get('role') == 'user':
-                last_user = m
-                last_user_idx = idx
-                break
-    already_persisted = False
-    if last_user is not None:
-        last_content = last_user.get('content')
-        last_ts = last_user.get('timestamp') or 0
-        if isinstance(last_content, str) and last_ts >= pending_started:
-            if pending_user == last_content or pending_user in last_content:
-                row_token = last_user.get('_active_turn_token')
-                if token and row_token and row_token != token:
-                    already_persisted = False
-                else:
-                    already_persisted = True
-    if already_persisted:
-        return last_user_idx, False
-    msgs.append({
-        'role': 'user',
-        'content': pending_user,
-        'timestamp': pending_started,
-        '_active_turn_token': token,
-    })
-    return len(msgs) - 1, True
-
-
-def _cancel_recovery_buggy(msgs, pending_user, pending_started, stream_id):
-    """Mirror of the PRE-FIX behavior: look only at the LATEST role==user row."""
-    token = _build_active_turn_token(stream_id, pending_started)
-    last_user = None
-    last_user_idx = None
-    for idx in range(len(msgs) - 1, -1, -1):
-        m = msgs[idx]
-        if isinstance(m, dict) and m.get('role') == 'user':
-            last_user = m
-            last_user_idx = idx
-            break
-    already_persisted = False
-    if last_user is not None:
-        last_content = last_user.get('content')
-        last_ts = last_user.get('timestamp') or 0
-        if isinstance(last_content, str) and last_ts >= pending_started:
-            if pending_user == last_content or pending_user in last_content:
-                already_persisted = True
-    if already_persisted:
-        return last_user_idx, False
-    msgs.append({
-        'role': 'user',
-        'content': pending_user,
-        'timestamp': pending_started,
-        '_active_turn_token': token,
-    })
-    return len(msgs) - 1, True
-
-
-def test_cancel_side_double_persist_when_steer_shadows_prompt():
-    """Stop must not re-append the prompt when a mid-turn steer shadows it.
-
-    Real scenario from session 9661b053f890: idx960 is the prompt "I don't think
-    I did anything." carrying turn token 0e0843:1797669505.2426479. A steer
-    ("I think I was just watching it scroll…") entered mid-turn is the NEWEST
-    role==user row. The pre-fix check saw the steer, its text did not match the
-    pending prompt, and the prompt was re-appended (idx960 block repeated as
-    idx965-969).
-    """
+def test_real_cancel_recovery_prefers_turn_token_row():
     started = 1797669505.2426479
-    token = _build_active_turn_token("0e0843", started)
+    token = build_active_turn_token("0e0843", started)
     prompt = "I don't think I did anything."
-    steer = "I think I was just watching it scroll looking for a jump. I didn't see a jump."
+    msgs = [
+        {"role": "assistant", "content": "earlier reply"},
+        {"role": "user", "content": prompt, "timestamp": started,
+         "_active_turn_token": token},
+        {"role": "assistant", "content": "response to prompt"},
+        {"role": "user", "content": "mid-turn steer", "timestamp": started + 1,
+         "_active_turn_token": None},
+    ]
 
-    def make_msgs():
-        return [
-            {'role': 'assistant', 'content': 'earlier reply'},
-            {'role': 'user', 'content': prompt, 'timestamp': started,
-             '_active_turn_token': token},
-            {'role': 'assistant', 'content': 'response to prompt'},
-            {'role': 'user', 'content': steer, 'timestamp': started + 243.0,
-             '_active_turn_token': None},
-        ]
+    idx = _recover_cancel_pending_user_turn(
+        msgs, prompt, started, turn_token=token,
+    )
 
-    # BUGGY: latest user row is the steer; its text != prompt -> re-append.
-    buggy = make_msgs()
-    _, buggy_reappended = _cancel_recovery_buggy(buggy, prompt, started, "0e0843")
-    assert buggy_reappended is True  # the bug: prompt re-appended
-    buggy_prompt_count = sum(1 for m in buggy if m.get('content') == prompt)
-    assert buggy_prompt_count == 2  # duplicate
-
-    # FIXED: turn-token row (idx960) found first; text matches -> no re-append.
-    fixed = make_msgs()
-    idx, fixed_reappended = _cancel_recovery_fixed(fixed, prompt, started, "0e0843")
-    assert fixed_reappended is False
-    assert idx == 1  # the existing prompt row (idx960 equivalent)
-    fixed_prompt_count = sum(1 for m in fixed if m.get('content') == prompt)
-    assert fixed_prompt_count == 1  # exactly one
+    assert idx == 1
+    assert sum(m.get("content") == prompt for m in msgs) == 1
 
 
 def test_cancel_side_falls_back_to_latest_user_row_without_token():
@@ -319,8 +230,10 @@ def test_cancel_side_falls_back_to_latest_user_row_without_token():
         {'role': 'assistant', 'content': 'ok'},
         {'role': 'user', 'content': prompt, 'timestamp': started + 5.0},
     ]
-    idx, reappended = _cancel_recovery_fixed(msgs, prompt, started, "streamX")
-    assert reappended is False
+    token = build_active_turn_token("streamX", started)
+    idx = _recover_cancel_pending_user_turn(
+        msgs, prompt, started, turn_token=token,
+    )
     assert idx == 1
     assert sum(1 for m in msgs if m.get('content') == prompt) == 1
 
@@ -333,183 +246,153 @@ def test_cancel_side_re_appends_when_prompt_genuinely_missing():
         {'role': 'assistant', 'content': 'ok'},
         {'role': 'user', 'content': 'an earlier unrelated turn', 'timestamp': started - 50.0},
     ]
-    idx, reappended = _cancel_recovery_fixed(msgs, prompt, started, "streamY")
-    assert reappended is True
+    token = build_active_turn_token("streamY", started)
+    idx = _recover_cancel_pending_user_turn(
+        msgs, prompt, started, turn_token=token,
+    )
+    assert idx == len(msgs) - 1
     assert msgs[-1]['content'] == prompt
     assert sum(1 for m in msgs if m.get('content') == prompt) == 1
 
 
 # ── Writer 2: settlement-merge steer dedup gate ──────────────────────────────
 
-def _message_identity(msg):
-    """Mirror of api/streaming.py _message_identity for user rows."""
-    if not isinstance(msg, dict):
-        return None
-    role = msg.get('role')
-    text = str(msg.get('content', '')).strip()
-    return (role, text)
-
-
-def _merge_append_with_gate(merged, seen, candidates):
-    """Mirror of the FIXED merge append loop (api/streaming.py ~12495-12523)."""
-    for msg in candidates:
-        key = _message_identity(msg)
-        # adjacent assistant replay dedup
-        if (
-            key is not None
-            and isinstance(msg, dict)
-            and msg.get('role') == 'assistant'
-            and merged
-            and _message_identity(merged[-1]) == key
-        ):
-            continue
-        # steer dedup gate (the fix)
-        if (
-            isinstance(msg, dict)
-            and msg.get('role') == 'user'
-            and key is not None
-            and key in seen
-            and (
-                msg.get('display_kind') == 'steer'
-                or '[OUT-OF-BAND USER MESSAGE' in str(msg.get('content', ''))
-            )
-        ):
-            continue
-        merged.append(msg)
-        if key is not None:
-            seen.add(key)
-    return merged
-
-
 def test_merge_side_does_not_reappend_existing_steer():
-    """A steer already in the display must not be re-appended by the settlement merge.
-
-    Real scenario: idx963 steer "I think I was just watching it scroll…" was
-    persisted, then the merge (racing the Stop/cancel path) re-appended it as
-    idx968 with identical content and timestamp.
-    """
-    steer = {
-        'role': 'user',
-        'content': '[OUT-OF-BAND USER MESSAGE] I think I was just watching it scroll looking for a jump. I didn\'t see a jump. [/OUT-OF-BAND USER MESSAGE]',
-        'display_kind': 'steer',
-        'timestamp': 1797669748.0240877,
-    }
-    previous_display = [
-        {'role': 'user', 'content': 'I don\'t think I did anything.', 'timestamp': 1797669505.24},
+    steer = _steer_row("existing steer", 3, "steer-existing")
+    previous = [
+        {"role": "user", "content": "earlier prompt", "timestamp": 1},
         steer,
     ]
-    seen = {_message_identity(m) for m in previous_display}
-    merged = previous_display[:]
-    # The merge delta includes the same steer again.
-    candidates = [steer]
-    _merge_append_with_gate(merged, seen, candidates)
-    steer_count = sum(1 for m in merged if m.get('display_kind') == 'steer')
-    assert steer_count == 1  # not duplicated
+    # A non-replayed assistant delta keeps the duplicate steer in the real
+    # append loop; a bare replayed prefix is stripped before dedup runs.
+    result = previous + [
+        {"role": "assistant", "content": "new answer", "timestamp": 4},
+        dict(steer),
+    ]
+
+    merged = _merge_display_messages_after_agent_result(
+        previous, previous, result, "next prompt", session_id="sess-1",
+    )
+
+    assert sum(m.get("display_kind") == "steer" for m in merged) == 1
 
 
 def test_merge_side_still_appends_first_time_steer():
-    """A steer NOT already in the display is appended normally (no over-dedup)."""
-    new_steer = {
-        'role': 'user',
-        'content': '[OUT-OF-BAND USER MESSAGE] a fresh steer [/OUT-OF-BAND USER MESSAGE]',
-        'display_kind': 'steer',
-        'timestamp': 2000.0,
-    }
-    previous_display = [
-        {'role': 'user', 'content': 'earlier prompt', 'timestamp': 1000.0},
+    previous = [{"role": "user", "content": "earlier prompt", "timestamp": 1}]
+    new_steer = _steer_row("fresh steer", 2, "steer-fresh")
+    result = previous + [
+        new_steer,
+        {"role": "user", "content": "next prompt", "timestamp": 3},
     ]
-    seen = {_message_identity(m) for m in previous_display}
-    merged = previous_display[:]
-    _merge_append_with_gate(merged, seen, [new_steer])
-    assert any(m.get('display_kind') == 'steer' for m in merged)
-    assert sum(1 for m in merged if m.get('display_kind') == 'steer') == 1
+
+    merged = _merge_display_messages_after_agent_result(
+        previous, previous, result, "next prompt", session_id="sess-1",
+    )
+
+    assert sum(m.get("display_kind") == "steer" for m in merged) == 1
 
 
 def test_merge_side_regular_user_rows_not_suppressed():
-    """The gate only skips steers; identical regular user text still appends."""
-    dup_user = {'role': 'user', 'content': 'same text', 'timestamp': 3000.0}
-    previous_display = [{'role': 'user', 'content': 'same text', 'timestamp': 1000.0}]
-    seen = {_message_identity(m) for m in previous_display}
-    merged = previous_display[:]
-    _merge_append_with_gate(merged, seen, [dup_user])
-    # Regular (non-steer) duplicate user rows are NOT gated — they append.
-    assert sum(1 for m in merged if m.get('content') == 'same text') == 2
+    previous = [{"role": "user", "content": "same text", "timestamp": 1}]
+    result = [
+        {"role": "user", "content": "next prompt", "timestamp": 2},
+        {"role": "user", "content": "same text", "timestamp": 3},
+    ]
+
+    merged = _merge_display_messages_after_agent_result(
+        previous, previous, result, "next prompt", session_id="sess-1",
+    )
+
+    assert sum(m.get("content") == "same text" for m in merged) == 2
 
 
 # ── Loss Path A: pending-steer render filter ─────────────────────────────────
 
+def _run_js(script):
+    result = subprocess.run(
+        [NODE, "-e", script], capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not available")
 def test_render_filter_keeps_steer_across_stream_change():
-    """After Stop the stream changes; an undelivered steer must still render.
-
-    Pre-fix filter hid a steer whose streamId did not match the current stream.
-    After Stop S.activeStreamId churns, so the steer (owned by the dead stream)
-    vanished from the composer even though it was never delivered.
-    """
-    def render_filter_fixed(pending, cur_session, cur_stream):
-        return [
-            s for s in pending
-            if not s.get('permanent')
-            and (not s.get('sessionId') or s.get('sessionId') == cur_session)
-        ]
-
-    pending = [
-        {'id': 's1', 'text': 'steer one', 'sessionId': 'chatA', 'streamId': 'stream-OLD', 'permanent': False},
-    ]
-    # Current stream is a NEW stream after Stop.
-    rendered = render_filter_fixed(pending, 'chatA', 'stream-NEW')
-    assert len(rendered) == 1  # steer survives the stream change
-
-    # Cross-session leak is still blocked.
-    rendered_other = render_filter_fixed(pending, 'chatB', 'stream-NEW')
-    assert len(rendered_other) == 0
-
-    # Promoted (permanent) steers are not re-rendered in the pending area.
-    promoted = [{'id': 's2', 'text': 'steer two', 'sessionId': 'chatA', 'streamId': 'stream-OLD', 'permanent': True}]
-    assert render_filter_fixed(pending + promoted, 'chatA', 'stream-NEW') == pending
-
-
-def test_render_filter_buggy_hid_steer_on_stream_change():
-    """Documents the pre-fix behavior: the steer was hidden once the stream churned."""
-    def render_filter_buggy(pending, cur_session, cur_stream):
-        out = []
-        for s in pending:
-            if s.get('permanent'):
-                continue
-            if not s.get('sessionId'):
-                out.append(s)
-                continue
-            if s.get('sessionId') != cur_session:
-                continue
-            if s.get('streamId') and cur_stream and s.get('streamId') != cur_stream:
-                continue
-            out.append(s)
-        return out
-
-    pending = [
-        {'id': 's1', 'text': 'steer one', 'sessionId': 'chatA', 'streamId': 'stream-OLD', 'permanent': False},
-    ]
-    assert render_filter_buggy(pending, 'chatA', 'stream-NEW') == []  # lost
-    assert render_filter_buggy(pending, 'chatA', 'stream-OLD') == pending  # only survived if stream unchanged
+    commands = (ROOT / "static" / "commands.js").read_text(encoding="utf-8")
+    functions = "\n".join(
+        function_body(commands, name)
+        for name in (
+            "_currentSessionId",
+            "_steerCompositeKey",
+            "_steerPendingList",
+            "_renderPendingSteerArea",
+        )
+    )
+    script = r"""
+let area;
+let box;
+function makeElement() {
+  return {
+    children: [], dataset: {},
+    appendChild(child) { this.children.push(child); },
+    setAttribute() {}, addEventListener() {}, remove() {}, insertBefore() {},
+  };
+}
+function resetDom() { area = makeElement(); box = makeElement(); }
+global.window = { _steerPending: [], _steerDrainPromotedIds: new Set(), _steerBadgeState: null };
+global.S = { session: { session_id: 'chatA' }, activeStreamId: 'stream-NEW' };
+global.document = {
+  getElementById(id) {
+    if (id === 'steerPendingArea') return area;
+    if (id === 'composerBox') return box;
+    return null;
+  },
+  createElement() { return makeElement(); },
+};
+""" + functions + r"""
+function renderRows(pending, sid, stream) {
+  window._steerPending = pending;
+  window._steerDrainPromotedIds = new Set();
+  window._steerBadgeState = null;
+  S.session.session_id = sid;
+  S.activeStreamId = stream;
+  resetDom();
+  _renderPendingSteerArea();
+  return area.children.map(row => row.children[2] ? row.children[2].textContent : null);
+}
+const current = {id:'s1', text:'steer one', sessionId:'chatA', streamId:'stream-OLD', permanent:false};
+const promoted = {id:'s2', text:'steer two', sessionId:'chatA', streamId:'stream-OLD', permanent:true};
+process.stdout.write(JSON.stringify({
+  acrossStream: renderRows([current], 'chatA', 'stream-NEW'),
+  otherSession: renderRows([current], 'chatB', 'stream-NEW'),
+  promotedOnly: renderRows([promoted], 'chatA', 'stream-NEW'),
+}));
+"""
+    assert _run_js(script) == {
+        "acrossStream": ["steer one"],
+        "otherSession": [],
+        "promotedOnly": [],
+    }
 
 
 # ── Loss Path B: idle-turn wipe ──────────────────────────────────────────────
 
+@pytest.mark.skipif(not NODE_AVAILABLE, reason="node not available")
 def test_idle_turn_wipe_preserves_all_steers_across_sessions():
-    """A new idle turn preserves ALL pending steers, including other sessions'.
-
-    Pre-fix `window._steerPending=[]` wiped every pending steer on any new idle
-    turn, discarding undelivered steers from the just-stopped turn AND steers
-    owned by other sessions. Both must survive until handled or deleted; a steer
-    owned by another session re-renders when the user switches back to that chat.
-    """
-    def idle_wipe_fixed(steer_pending, cur_session):
-        return list(steer_pending)  # preserve every steer regardless of session
-
-    steer_pending = [
-        {'id': 'a', 'text': 'mine', 'sessionId': 'chatA'},
-        {'id': 'b', 'text': 'other chat', 'sessionId': 'chatB'},
-        {'id': 'c', 'text': 'legacy no owner'},
+    messages = (ROOT / "static" / "messages.js").read_text(encoding="utf-8")
+    anchor = messages.index("// A NEW user turn")
+    start = messages.index("  if(typeof window!=='undefined'){", anchor)
+    end = messages.index("  if(S.session&&(S.session.read_only", start)
+    production_block = messages[start:end]
+    pending = [
+        {"id": "a", "text": "mine", "sessionId": "chatA"},
+        {"id": "b", "text": "other chat", "sessionId": "chatB"},
+        {"id": "c", "text": "legacy no owner"},
     ]
-    kept = idle_wipe_fixed(steer_pending, 'chatA')
-    kept_ids = {s['id'] for s in kept}
-    assert kept_ids == {'a', 'b', 'c'}  # all survive, including chatB
+    script = (
+        "global.window = { _steerPending: " + json.dumps(pending) + " };\n"
+        + production_block
+        + "\nprocess.stdout.write(JSON.stringify(window._steerPending.map(s => s.id)));"
+    )
+
+    assert _run_js(script) == ["a", "b", "c"]

@@ -20987,6 +20987,73 @@ def _emit_cancel_pending_steer_leftovers(agent, q, session_id, stream_id):
             pass
 
 
+def _recover_cancel_pending_user_turn(
+    messages: list,
+    pending_user: str,
+    pending_started: float,
+    *,
+    pending_source=None,
+    pending_attachments=None,
+    turn_token=None,
+) -> int:
+    """Recover the pending user row during cancel without duplicating it.
+
+    The current turn's token-owned row is preferred over a newer steer row.
+    If no matching row is persisted, append the pending prompt with its own
+    recovery timestamp and turn identity.  The caller owns the surrounding
+    cancel/session cleanup; this helper only mutates the supplied message list.
+    """
+    last_user = None
+    last_user_idx = None
+    if turn_token:
+        for idx in range(len(messages) - 1, -1, -1):
+            message = messages[idx]
+            if (
+                isinstance(message, dict)
+                and message.get("role") == "user"
+                and message.get("_active_turn_token") == turn_token
+            ):
+                last_user = message
+                last_user_idx = idx
+                break
+    if last_user is None:
+        for idx in range(len(messages) - 1, -1, -1):
+            message = messages[idx]
+            if isinstance(message, dict) and message.get("role") == "user":
+                last_user = message
+                last_user_idx = idx
+                break
+
+    already_persisted = False
+    if last_user is not None:
+        last_content = last_user.get("content")
+        last_ts = last_user.get("timestamp") or 0
+        if isinstance(last_content, str) and last_ts >= pending_started:
+            if pending_user == last_content or pending_user in last_content:
+                row_token = last_user.get("_active_turn_token")
+                if turn_token and row_token and row_token != turn_token:
+                    already_persisted = False
+                else:
+                    already_persisted = True
+    if already_persisted:
+        return last_user_idx
+
+    user_turn = {
+        "role": "user",
+        "content": pending_user,
+        "timestamp": _recovered_pending_timestamp(pending_started),
+    }
+    stamp_message_source(
+        user_turn,
+        pending_source,
+        active_turn_token=turn_token,
+    )
+    if pending_attachments:
+        user_turn["attachments"] = pending_attachments
+    messages.append(user_turn)
+    return len(messages) - 1
+
+
 def _cancel_stream_impl(
     stream_id: str,
     reason: str | None = None,
@@ -21324,77 +21391,14 @@ def _cancel_stream_impl(
                     _cancel_turn_token = build_active_turn_token(stream_id, _pending_started)
                     _msgs_for_recovery = _cs.messages if isinstance(_cs.messages, list) else None
                     if _pending_user and _msgs_for_recovery is not None:
-                        _last_user = None
-                        _last_user_idx = None
-                        # Prefer the current turn's OWN user row (matched by turn
-                        # token) over merely the latest user row. A mid-turn steer is
-                        # also a role==user row; when it is the latest one it shadows
-                        # the turn's real prompt, so Stop fails to see the prompt as
-                        # already-persisted and re-appends it (double-persist).
-                        if _cancel_turn_token:
-                            for _idx in range(len(_msgs_for_recovery) - 1, -1, -1):
-                                _m = _msgs_for_recovery[_idx]
-                                if (
-                                    isinstance(_m, dict)
-                                    and _m.get('role') == 'user'
-                                    and _m.get('_active_turn_token') == _cancel_turn_token
-                                ):
-                                    _last_user = _m
-                                    _last_user_idx = _idx
-                                    break
-                        if _last_user is None:
-                            for _idx in range(len(_msgs_for_recovery) - 1, -1, -1):
-                                _m = _msgs_for_recovery[_idx]
-                                if isinstance(_m, dict) and _m.get('role') == 'user':
-                                    _last_user = _m
-                                    _last_user_idx = _idx
-                                    break
-                        _already_persisted = False
-                        if _last_user is not None:
-                            _last_content = _last_user.get('content')
-                            _last_ts = _last_user.get('timestamp') or 0
-                            # Only treat as already-persisted if the latest user turn
-                            # was created AT OR AFTER the current turn's pending_started_at.
-                            # An earlier turn whose content happens to be a substring
-                            # (e.g. prior reply was "ok", user now types "ok please continue")
-                            # must NOT short-circuit synthesis — that would re-introduce
-                            # the data-loss bug this guard is supposed to prevent.
-                            if isinstance(_last_content, str) and _last_ts >= _pending_started:
-                                # Tolerate the workspace prefix the streaming thread prepends.
-                                if _pending_user == _last_content or _pending_user in _last_content:
-                                    _row_token = _last_user.get('_active_turn_token')
-                                    if (
-                                        _cancel_turn_token
-                                        and _row_token
-                                        and _row_token != _cancel_turn_token
-                                    ):
-                                        # Content + recency is not turn ownership (re-gate
-                                        # 2026-10-06 item 3): a second interrupt of the same
-                                        # prompt inside one second must synthesize its OWN
-                                        # row (with its own token), not bind this turn's
-                                        # cancel identity to the previous interrupt's row.
-                                        # Token-less rows keep the established check.
-                                        _already_persisted = False
-                                    else:
-                                        _already_persisted = True
-                        if _already_persisted:
-                            _cancel_turn_start = _last_user_idx
-                        else:
-                            _recovered_ts = _recovered_pending_timestamp(_pending_started)
-                            _user_turn: dict = {
-                                'role': 'user',
-                                'content': _pending_user,
-                                'timestamp': _recovered_ts,
-                            }
-                            stamp_message_source(
-                                _user_turn,
-                                _pending_source,
-                                active_turn_token=_cancel_turn_token,
-                            )
-                            if _pending_atts:
-                                _user_turn['attachments'] = _pending_atts
-                            _msgs_for_recovery.append(_user_turn)
-                            _cancel_turn_start = len(_msgs_for_recovery) - 1
+                        _cancel_turn_start = _recover_cancel_pending_user_turn(
+                            _msgs_for_recovery,
+                            _pending_user,
+                            _pending_started,
+                            pending_source=_pending_source,
+                            pending_attachments=_pending_atts,
+                            turn_token=_cancel_turn_token,
+                        )
 
                         if isinstance(_cancel_turn_start, int):
                             # Bind the durable cancel hook to the same exact turn
