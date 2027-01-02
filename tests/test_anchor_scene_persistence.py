@@ -2410,3 +2410,63 @@ def test_runtime_journal_snapshot_has_running_anchor_row_before_first_token(monk
     assert rows
     assert rows[0]["role"] == "lifecycle"
     assert rows[0]["status"] == "running"
+
+
+def _hydrated_tool_rows(scene):
+    return [r for r in scene.get("activity_rows") or [] if isinstance(r, dict) and r.get("role") == "tool"]
+
+
+def test_hydrated_scene_tool_row_builder_carries_display_command():
+    from api import routes
+
+    row = routes._anchor_scene_tool_row(
+        {"name": "terminal", "args": {}, "tid": "t1", "display_command": "npm ci + 1 command"}, 0, 1, "s"
+    )
+    assert row["tool"]["display_command"] == "npm ci + 1 command"
+    assert row["payload"]["display_command"] == "npm ci + 1 command"
+
+
+def test_reload_with_saved_tool_calls_and_scene_keeps_display_command():
+    """Saved session.tool_calls carry display_command; the saved scene row for the same tool does not."""
+    from api import routes
+
+    messages = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "done"}]
+    tool_calls = [{
+        "name": "terminal", "args": {}, "tid": "t1", "snippet": "ok",
+        "assistant_msg_idx": 1, "done": True, "display_command": "npm ci + 1 command",
+    }]
+    scene = {
+        "final_answer": "done",
+        "activity_rows": [{
+            "role": "tool", "row_id": "hydrated:s:tool:t1", "tool_call_id": "t1",
+            "tool": {"id": "t1", "name": "terminal", "args": {}, "snippet": "ok", "done": True},
+            "payload": {"tid": "t1", "id": "t1", "name": "terminal"},
+        }],
+    }
+    out = routes._complete_hydrated_anchor_scene(messages, scene, 1, tool_calls=tool_calls, stream_id="s")
+    rows = _hydrated_tool_rows(out)
+    assert len(rows) == 1
+    assert rows[0]["tool"]["display_command"] == "npm ci + 1 command"
+    assert rows[0]["payload"]["display_command"] == "npm ci + 1 command"
+
+
+def test_reload_duplicate_merge_fills_display_command_from_saved_scene_row():
+    """Duplicate merge: the saved scene row has the preview, the saved tool_call does not."""
+    from api import routes
+
+    messages = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "done"}]
+    tool_calls = [{"name": "terminal", "args": {}, "tid": "t1", "snippet": "ok", "assistant_msg_idx": 1, "done": True}]
+    scene = {
+        "final_answer": "done",
+        "activity_rows": [{
+            "role": "tool", "row_id": "hydrated:s:tool:t1", "tool_call_id": "t1",
+            "tool": {"id": "t1", "name": "terminal", "args": {}, "snippet": "ok", "done": True,
+                     "display_command": "git status"},
+            "payload": {"tid": "t1", "id": "t1", "name": "terminal", "display_command": "git status"},
+        }],
+    }
+    out = routes._complete_hydrated_anchor_scene(messages, scene, 1, tool_calls=tool_calls, stream_id="s")
+    rows = _hydrated_tool_rows(out)
+    assert len(rows) == 1
+    assert rows[0]["tool"]["display_command"] == "git status"
+    assert rows[0]["payload"]["display_command"] == "git status"
