@@ -831,6 +831,144 @@ def _redact_private_key_blocks(text: str) -> str:
     return _PRIVATE_KEY_BLOCK_RE.sub(_private_key_block_replacement, text)
 
 
+# A credential-NAMED assignment can still carry a plain diagnostic value: a
+# timeout, a port, a token budget, or an on/off switch. Such a value is not a
+# secret, and a log line that loses it stops being diagnostic (#8984 review).
+# The Agent's policy and the local fallback can both mask the value on the
+# assignment NAME alone, so the log entry point restores these values after
+# the shared redactor has run. Restoration is decided by the key WORD
+# semantics: a key that is itself a credential name (``PASSWORD``,
+# ``OPENAI_API_KEY``, ``SERVICE_PASSWORD``) stays masked even when the value
+# is short or numeric (#8984 review round 6), while a setting key
+# (``TOKEN_LIMIT``, ``AUTH_METHOD``, ``SECRET_NAME``) or an ordinary word
+# that merely contains a credential word (``TOKENIZER``, ``AUTHOR``,
+# ``num_tokens``) keeps its value. The API-response path (``_redact_text``)
+# keeps its existing contract; only ``redact_log_text`` restores.
+_ENV_ASSIGNMENT_RE = _re.compile(
+    r"([A-Z0-9_]{0,50}(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)[A-Z0-9_]{0,50})"
+    r"\s*=\s*(['\"]?)(\S+)\2",
+    _re.IGNORECASE,
+)
+
+# Key-word classification is shared with ``api.log_redaction`` so the restore
+# path and the boundary mask always classify a key by the same rules.
+from api.log_redaction import (
+    _credential_key_kind,
+    _is_diagnostic_assignment,
+)
+
+_MASKED_ASSIGNMENT_VALUE_RE = _re.compile(
+    r"(?:\*{3,}|[A-Za-z0-9][A-Za-z0-9_.:/+@-]{0,32}\.\.\.[A-Za-z0-9_.:/+@-]{1,16})"
+)
+
+def _restore_non_secret_env_assignments(original: str, redacted: str) -> str:
+    """Restore credential-NAMED assignments whose value is not a secret.
+
+    Walks the assignments in the redacted text, pairing each with the same
+    key occurrence in the original. A plain value under a setting key
+    (``AUTH_ENABLED=false``, ``API_KEY_TTL=3600``) replaces the redactor
+    mask, while ``OPENAI_API_KEY=***`` and any value under an actual
+    credential name (``PASSWORD``, ``TOKEN``, ``SECRET``) stays masked even
+    when short or numeric. Values the redactor already left alone are
+    untouched.
+    """
+    if not isinstance(original, str) or not isinstance(redacted, str):
+        return redacted
+    if "=" not in original or "=" not in redacted:
+        return redacted
+
+    original_values: dict[str, list[str]] = {}
+    for match in _ENV_ASSIGNMENT_RE.finditer(original):
+        original_values.setdefault(match.group(1).upper(), []).append(match.group(3))
+    if not original_values:
+        return redacted
+
+    pieces: list[str] = []
+    last = 0
+    seen: dict[str, int] = {}
+    for match in _ENV_ASSIGNMENT_RE.finditer(redacted):
+        key = match.group(1).upper()
+        index = seen.get(key, 0)
+        seen[key] = index + 1
+        candidates = original_values.get(key)
+        if candidates is None or index >= len(candidates):
+            continue
+        original_value = candidates[index]
+        if not _is_diagnostic_assignment(match.group(1), original_value):
+            continue
+        current_value = match.group(3)
+        if current_value == original_value:
+            continue
+        if not _MASKED_ASSIGNMENT_VALUE_RE.fullmatch(current_value):
+            # The redactor changed the value into something that is neither
+            # the original nor a mask; leave its output alone.
+            continue
+        pieces.append(redacted[last:match.start(3)])
+        pieces.append(original_value)
+        last = match.end(3)
+    if not pieces:
+        return redacted
+    pieces.append(redacted[last:])
+    return "".join(pieces)
+
+
+# A colon-separated setting (``secret_name: prod-db``, a JSON/YAML-style
+# field). The Agent redactor masks such a field on the key name alone, so
+# the log entry point restores a setting value the same way it restores an
+# assignment. Only a masked value is replaced, and only under a setting key.
+_COLON_ASSIGNMENT_RE = _re.compile(
+    r"(?i)(?<![A-Za-z0-9_])([A-Za-z0-9_]{1,60})(\s*:\s*)(['\"]?)(\S+)\3"
+)
+
+
+def _restore_non_secret_colon_assignments(original: str, redacted: str) -> str:
+    """Restore colon-separated setting fields whose value is not a secret.
+
+    Mirrors :func:`_restore_non_secret_env_assignments` for the ``key: value``
+    form: a credential name (``token: <value>``, ``password: <value>``)
+    stays masked; a setting key (``secret_name: prod-db``,
+    ``token_limit: 4096``) keeps its plain value.
+    """
+    if not isinstance(original, str) or not isinstance(redacted, str):
+        return redacted
+    if ":" not in original or ":" not in redacted:
+        return redacted
+
+    original_values: dict[str, list[str]] = {}
+    for match in _COLON_ASSIGNMENT_RE.finditer(original):
+        original_values.setdefault(match.group(1).upper(), []).append(match.group(4))
+    if not original_values:
+        return redacted
+
+    pieces: list[str] = []
+    last = 0
+    seen: dict[str, int] = {}
+    for match in _COLON_ASSIGNMENT_RE.finditer(redacted):
+        key = match.group(1).upper()
+        index = seen.get(key, 0)
+        seen[key] = index + 1
+        candidates = original_values.get(key)
+        if candidates is None or index >= len(candidates):
+            continue
+        original_value = candidates[index]
+        if _credential_key_kind(match.group(1)) != "setting":
+            continue
+        if not _is_diagnostic_assignment(match.group(1), original_value):
+            continue
+        current_value = match.group(4)
+        if current_value == original_value:
+            continue
+        if not _MASKED_ASSIGNMENT_VALUE_RE.fullmatch(current_value):
+            continue
+        pieces.append(redacted[last:match.start(4)])
+        pieces.append(original_value)
+        last = match.end(4)
+    if not pieces:
+        return redacted
+    pieces.append(redacted[last:])
+    return "".join(pieces)
+
+
 def _build_redact_fn():
     """Return a redactor backed by hermes-agent plus local fallback patterns."""
     # Fallback mirrors the agent's known credential prefixes so WebUI API
@@ -1111,6 +1249,35 @@ def _redact_fn_cached(text):
     if len(text) > _REDACT_CACHE_MAX_TEXT_LEN:
         return _redact_fn_uncached(text)
     return _current_redaction_policy()[0](text)
+
+
+def redact_log_text(text: str) -> str:
+    """Redact credential shapes in text destined for a LOG STREAM.
+
+    Unlike :func:`_redact_text` this is unconditional: it ignores the
+    ``api_redact_enabled`` setting, because a log line is a persistence
+    boundary and the caller (the server-log handler) owns the guarantee.
+    It also skips the prefilter, so every record is scanned — a prefilter
+    that does not know a shape would let it through.
+
+    The mask is the Agent's policy when the Agent is importable and the
+    local fallback patterns otherwise, chained (the fallback runs over the
+    Agent's output), so the result does not depend on the Agent's version
+    or on its presence at all.
+
+    A credential-NAMED assignment whose KEY is a setting (``TOKEN_LIMIT``,
+    ``AUTH_METHOD``, ``SECRET_NAME``) keeps its plain value: the shared
+    redactor can mask it on the name alone, so the log entry point restores
+    it before the boundary's assignment guard runs. A value under an actual
+    credential name is never restored — a short or numeric password is
+    still a password. The API-response path (``_redact_text``) does not
+    restore and keeps its existing contract.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    redacted = _redact_fn_cached(text)
+    redacted = _restore_non_secret_env_assignments(text, redacted)
+    return _restore_non_secret_colon_assignments(text, redacted)
 
 
 _SENSITIVE_CASE_MARKERS = (
