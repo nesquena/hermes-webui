@@ -3199,7 +3199,7 @@ async function loadKanban(animate){
     if (filters.tenant) params.set('tenant', filters.tenant);
     if (filters.includeArchived) params.set('include_archived', '1');
     if (filters.onlyMine) params.set('only_mine', '1');
-    if (_kanbanCurrentBoard) params.set('board', _kanbanCurrentBoard);
+    if (_kanbanResolvedBoard) params.set('board', _kanbanResolvedBoard);
     const path = '/api/kanban/board' + (params.toString() ? '?' + params.toString() : '');
     const data = await api(path);
     if (data && data.changed === false && _kanbanBoard) { _kanbanRenderBoard(); return; }
@@ -3347,9 +3347,8 @@ function _scheduleKanbanRefresh(events){
 }
 
 // Build a "?board=<slug>" or "?since=N&board=<slug>" query string fragment
-// based on the active board. Empty when the user is on the default board
-// AND nobody has explicitly switched (so we don't pin to "default" and
-// override a hypothetical server-side switch).
+// from this tab's resolved board pin ('default' included once resolved).
+// Emits no board param only before the tab has resolved a board.
 function _kanbanBoardQuery(extra){
   const params = new URLSearchParams();
   if (extra) {
@@ -3357,7 +3356,7 @@ function _kanbanBoardQuery(extra){
       if (v !== null && v !== undefined && v !== '') params.set(k, String(v));
     }
   }
-  if (_kanbanCurrentBoard) params.set('board', _kanbanCurrentBoard);
+  if (_kanbanResolvedBoard) params.set('board', _kanbanResolvedBoard);
   const s = params.toString();
   return s ? '?' + s : '';
 }
@@ -3373,8 +3372,9 @@ async function nudgeKanbanDispatcher(){
   _setKanbanDispatcherButtonsDisabled(true);
   try {
     const dispatchEndpoint = '/api/kanban/dispatch';
+    const board = (typeof _kanbanResolvedBoard !== 'undefined') ? _kanbanResolvedBoard : _kanbanCurrentBoard;
     const result = await api(
-      dispatchEndpoint + '?dry_run=1&max=8' + (_kanbanCurrentBoard ? '&board=' + encodeURIComponent(_kanbanCurrentBoard) : ''),
+      dispatchEndpoint + '?dry_run=1&max=8' + (board ? '&board=' + encodeURIComponent(board) : ''),
       {method: 'POST'},
     );
     showToast(_kanbanFormatDispatchResult(result, true), 'info', 6000);
@@ -3406,8 +3406,9 @@ async function runKanbanDispatcher(){
     });
     if (!ok) return;
     const dispatchEndpoint = '/api/kanban/dispatch';
+    const board = (typeof _kanbanResolvedBoard !== 'undefined') ? _kanbanResolvedBoard : _kanbanCurrentBoard;
     const result = await api(
-      dispatchEndpoint + '?max=8' + (_kanbanCurrentBoard ? '&board=' + encodeURIComponent(_kanbanCurrentBoard) : ''),
+      dispatchEndpoint + '?max=8' + (board ? '&board=' + encodeURIComponent(board) : ''),
       {method: 'POST'},
     );
     showToast(_kanbanFormatDispatchResult(result, false), 'info', 8000);
@@ -4376,6 +4377,16 @@ function _legacyTodosFromMessages() {
 // actions to create / rename / archive.
 
 const KANBAN_BOARD_LS_KEY = 'hermes-kanban-active-board';
+// Per-tab pin of the board this tab settled on. KANBAN_BOARD_LS_KEY above is
+// localStorage, i.e. shared by every tab of the origin: whoever switches board
+// last rewrites it for everyone. That is exactly how a *new* tab should be
+// born, but it must not re-point a tab that already resolved its own board —
+// loadKanban() runs loadKanbanBoards() on every refresh (SSE push and the 30s
+// poll), so re-reading the shared hint there drags an open tab onto another
+// tab's board. The pin therefore lives in sessionStorage: per tab, and
+// surviving a reload of that tab. 'default' is stored literally so "pinned to
+// the default board" stays distinguishable from "this tab has no pin yet".
+const KANBAN_BOARD_TAB_KEY = 'hermes-kanban-tab-board';
 
 function _kanbanGetSavedBoard(){
   try { return localStorage.getItem(KANBAN_BOARD_LS_KEY) || null; } catch(_) { return null; }
@@ -4386,6 +4397,44 @@ function _kanbanSetSavedBoard(slug){
     if (slug && slug !== 'default') localStorage.setItem(KANBAN_BOARD_LS_KEY, slug);
     else localStorage.removeItem(KANBAN_BOARD_LS_KEY);
   } catch(_) {}
+}
+
+// The board this tab owns, or null when the tab has not resolved one yet.
+// Kept in memory alongside sessionStorage so a storage error cannot erase
+// or replace the tab's resolved ownership.
+let _kanbanTabBoard = null;
+// Explicit resolved board slug ('default' included) used to pin board-scoped
+// API requests once this tab has resolved a board; null before resolution.
+let _kanbanResolvedBoard = null;
+
+function _kanbanGetTabBoard(){
+  if (_kanbanTabBoard) return _kanbanTabBoard;
+  try {
+    const stored = sessionStorage.getItem(KANBAN_BOARD_TAB_KEY) || null;
+    if (stored) _kanbanTabBoard = stored;
+    return stored;
+  } catch(_) {
+    return null;
+  }
+}
+
+function _kanbanSetTabBoard(slug){
+  _kanbanTabBoard = slug || null;
+  try {
+    if (slug) sessionStorage.setItem(KANBAN_BOARD_TAB_KEY, slug);
+    else sessionStorage.removeItem(KANBAN_BOARD_TAB_KEY);
+  } catch(_) {}
+}
+
+// Local, explicit board change (user switch, board created, current board
+// archived): pin this tab AND publish the shared hint so the next new tab is
+// born on the same board.
+function _kanbanAdoptBoard(slug){
+  const normalized = (slug && slug !== 'default') ? slug : 'default';
+  _kanbanResolvedBoard = normalized;
+  _kanbanCurrentBoard = (normalized === 'default') ? null : normalized;
+  _kanbanSetTabBoard(normalized);
+  _kanbanSetSavedBoard(normalized);
 }
 
 async function loadKanbanBoards(){
@@ -4404,17 +4453,31 @@ async function loadKanbanBoards(){
   const boards = (data && data.boards) || [];
   const serverCurrent = (data && data.current) || 'default';
   _kanbanBoardsList = boards;
-  // Resolution chain for the active board:
-  //   localStorage hint → server's `current` → 'default'.
-  // The localStorage hint is honoured ONLY if it points at a board that
-  // still exists; otherwise we fall back to the server's pointer.
+  // Resolution chain for the active board, settled ONCE per tab:
+  //   this tab's own pin → shared localStorage hint → server's `current` → 'default'.
+  // The shared hint is consulted only while this tab has no pin of its own: it
+  // is written by every tab, so re-reading it on a background refresh (SSE or
+  // the 30s poll, both via loadKanban()) is what used to move an open tab onto
+  // another tab's board. A pin or hint pointing at a board that no longer
+  // exists still falls back to the server's pointer and re-publishes the hint.
+  const known = (slug) => boards.some(b => b.slug === slug);
+  const tabBoard = _kanbanGetTabBoard();
   const saved = _kanbanGetSavedBoard();
-  let active = serverCurrent;
-  if (saved && boards.some(b => b.slug === saved)) {
+  let active;
+  if (tabBoard) {
+    // This tab already owns a board — keep it unless the board went away.
+    active = known(tabBoard) ? tabBoard : serverCurrent;
+    if (active !== tabBoard) _kanbanAdoptBoard(active);
+  } else if (saved && known(saved)) {
+    // New tab: inherit the last board chosen anywhere, then pin it here.
     active = saved;
-  } else if (saved) {
-    _kanbanSetSavedBoard('default');
+    _kanbanSetTabBoard(active);
+  } else {
+    active = serverCurrent;
+    if (saved) _kanbanSetSavedBoard('default');  // stale shared hint — clear it
+    _kanbanSetTabBoard(active);
   }
+  _kanbanResolvedBoard = active;
   _kanbanCurrentBoard = (active === 'default') ? null : active;
   // Keep the switcher visible because it is also the default-board settings path.
   switcher.hidden = false;
@@ -4524,8 +4587,7 @@ async function switchKanbanBoard(slug){
     if (menu) menu.hidden = true;
     return;
   }
-  _kanbanCurrentBoard = newBoard;
-  _kanbanSetSavedBoard(slug);
+  _kanbanAdoptBoard(slug);  // pins this tab and publishes the shared hint
   _kanbanLatestEventId = 0;  // reset cursor — new board has its own event sequence
   _kanbanBoardMenuOpen = false;
   const menu = document.getElementById('kanbanBoardSwitcherMenu');
@@ -4676,8 +4738,7 @@ async function submitKanbanBoardModal(){
       closeKanbanBoardModal();
       // Switch to the new board and reload
       const newSlug = (res && res.board && res.board.slug) || slugInput;
-      _kanbanCurrentBoard = (newSlug === 'default') ? null : newSlug;
-      _kanbanSetSavedBoard(newSlug);
+      _kanbanAdoptBoard(newSlug);
       _kanbanLatestEventId = 0;
       _kanbanStopPolling();
       await loadKanban(true);
@@ -4731,8 +4792,7 @@ async function archiveKanbanBoard(){
   try {
     await api('/api/kanban/boards/' + encodeURIComponent(current), {method: 'DELETE'});
     // Server falls back to default — match that locally.
-    _kanbanCurrentBoard = null;
-    _kanbanSetSavedBoard('default');
+    _kanbanAdoptBoard('default');
     _kanbanLatestEventId = 0;
     await loadKanban(true);
     await loadKanbanBoards();
