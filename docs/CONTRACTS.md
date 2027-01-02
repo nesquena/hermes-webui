@@ -23,6 +23,11 @@ contributor guidance; it does not change runtime behavior or CI gates.
 
 ## Runtime, durability, and state contracts
 
+- [`docs/architecture/goal-continuation-durability.md`](architecture/goal-continuation-durability.md):
+  current contract for pending goal-continuation ownership, atomic registry
+  snapshots, restart recovery, worker launch proof, takeover refusal, clear/delete
+  retirement, and platform limits. Start here before changing continuation
+  admission, handoff recovery, or refusal settlement.
 - [`docs/architecture/model-picker-routing.md`](architecture/model-picker-routing.md):
   current contract for provider-scoped model identity, exact OpenRouter route
   matching, overflow promotion, routed fallback, and selected-row rendering.
