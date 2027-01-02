@@ -164,7 +164,10 @@ def test_escape_raw_helper_reanchors_through_safe_resolve():
 def test_upload_archive_cleanup_uses_anchored_helpers():
     src = UPLOAD_PY.read_text(encoding="utf-8")
 
-    assert "rmtree_anchored(workspace, dest_dir)" in src
-    assert "unlink_anchored(workspace, dest.resolve())" in src
+    # #8450: anchored helpers now anchor at the GRANTING mapped root
+    # (``root`` inside extract_archive, ``upload_root`` in the upload
+    # handler) instead of the translated sub-directory.
+    assert "rmtree_anchored(root, dest_dir)" in src
+    assert "unlink_anchored(upload_root, dest.resolve())" in src
     assert "shutil.rmtree(dest_dir" not in src
     assert "dest.unlink(" not in src
