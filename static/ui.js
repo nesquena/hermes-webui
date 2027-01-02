@@ -15813,7 +15813,11 @@ function getPendingSessionMessage(session, messagesOverride=null){
     // never stamp a real earlier row hidden (#quiet-delegation gate review
     // finding 4).
     const pendingSource=session?.pending_user_source;
-    if(pendingSource&&row&&!row._source&&_rowIdentityMatchesPending(row)) row._source=pendingSource;
+    if(pendingSource&&row&&!row._source&&_rowIdentityMatchesPending(row)){
+      row._source=pendingSource;
+      // In-place adoption changes visibility without changing the array or its length.
+      if(pendingSource==='delegation_wakeup') clearVisibleMessageRowCache();
+    }
     return null;
   };
   const currentTailUser=_pendingCurrentTailUserMessage(messages);
