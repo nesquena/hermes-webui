@@ -74,3 +74,8 @@ First-time contributor RFCs should be discussed in an issue before opening a PR.
 - [`exact-persisted-message-replay-guard.md`](exact-persisted-message-replay-guard.md)
   — proposed persistence-boundary invariant that removes only byte-equivalent
   replay rows carrying stable event identity before a session save.
+- [`occurrence-identity-design.md`](occurrence-identity-design.md) — #7653
+  implemented occurrence-identity model `(tid, occurrence ordinal,
+  assistant_msg_idx)` that keeps tool failure verdicts, live metadata, and
+  render/dedup keys scoped to one tool occurrence when a provider reuses a
+  `tid`.
