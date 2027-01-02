@@ -16891,7 +16891,15 @@ def _handle_insights_traffic(handler, parsed) -> bool:
     
     start_meta = _window_ts(query.get("start", []))
     end_meta = _window_ts(query.get("end", []))
-    
+
+    # A SUPPLIED-but-invalid endpoint fails closed to the trailing `days`
+    # window, exactly like /api/insights: `_window_ts` returns None for both an
+    # absent and an unparseable value, and treating an invalid start as omitted
+    # would fabricate a custom interval (e.g. start=2026-02-31&end=2026-11-10).
+    if ("start" in query and start_meta is None) or ("end" in query and end_meta is None):
+        start_meta = None
+        end_meta = None
+
     now = time.time()
     start_ts = None
     end_ts = None

@@ -3072,6 +3072,76 @@ def test_insights_traffic_swaps_reversed_range_like_insights(monkeypatch, tmp_pa
             time.tzset()
 
 
+def test_insights_traffic_invalid_date_falls_back_like_insights(monkeypatch, tmp_path):
+    """A SUPPLIED-but-invalid endpoint must fall back to the trailing window.
+
+    `/api/insights` clears both bounds when a supplied one is unparseable
+    (e.g. start=2026-02-31, rejected by the calendar round-trip). The traffic
+    handler treated the invalid start as OMITTED and invented a 30-day window
+    before the valid end instead of falling back to the trailing `days` window.
+
+    Greptile P2 (2027-01-02): "Invalid dates skip fallback".
+    """
+    import os
+    import pathlib
+    import socket as _socket
+    import types
+
+    import api.models as models
+    import api.routes as routes
+
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset() required for the timezone-pinned test")
+
+    _saved_tz = os.environ.get("TZ")
+    os.environ["TZ"] = "America/New_York"
+    time.tzset()
+    try:
+        def _log_line(ip, local_dt):
+            ts = time.strftime(
+                "%d/%b/%Y:%H:%M:%S %z",
+                time.localtime(time.mktime(local_dt)),
+            )
+            return f"{ip} - - [{ts}] " '"GET / HTTP/1.1" 200 1 "-" "t"\n'
+
+        log_file = tmp_path / "access.log"
+        log_file.write_text(
+            _log_line("10.0.0.1", (2026, 11, 9, 12, 0, 0, 0, 0, -1))
+            + _log_line("10.0.0.2", (2026, 11, 11, 12, 0, 0, 0, 0, -1))
+        )
+        monkeypatch.setenv("HERMES_WEBUI_ACCESS_LOG", str(log_file))
+        monkeypatch.setattr(_socket, "gethostbyaddr", lambda ip: (ip, [], [ip]))
+        monkeypatch.setattr(
+            models, "_active_state_db_path",
+            lambda: pathlib.Path("/nonexistent/state.db"),
+        )
+        clock_ts = time.mktime((2026, 11, 12, 12, 0, 0, 0, 0, -1))
+        monkeypatch.setattr(routes.time, "time", lambda _ts=clock_ts: _ts)
+
+        def _ips(query):
+            handler = _FakeHandler()
+            routes._handle_insights_traffic(
+                handler, types.SimpleNamespace(query=query))
+            assert handler.status == 200, handler.json_body()
+            return [r["ip"] for r in handler.json_body()["inbound_ips_month"]]
+
+        # Trailing 30 days from the clock covers both rows.
+        trailing = sorted(_ips("days=30"))
+        assert trailing == ["10.0.0.1", "10.0.0.2"]
+        # An impossible start with a valid end must serve the SAME trailing
+        # window, not a custom [end - 30d, end] interval that excludes 10.0.0.1.
+        assert sorted(_ips("start=2026-02-31&end=2026-11-10")) == trailing
+        # Symmetrically for an impossible end.
+        assert sorted(_ips("start=2026-11-08&end=2026-02-31")) == trailing
+    finally:
+        if _saved_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = _saved_tz
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+
 def test_insights_traffic_whole_end_day_spans_dst_transitions(monkeypatch, tmp_path):
     """A date-valued `end` must cover the WHOLE local day, across DST.
 
