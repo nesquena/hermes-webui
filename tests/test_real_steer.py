@@ -170,7 +170,7 @@ class TestHandleChatSteerTombstoneContract:
         monkeypatch.setattr("api.streaming.get_session", lambda _sid: sess)
         monkeypatch.setattr(
             "api.streaming._deliver_gateway_steer",
-            lambda _sid, _result, _text: {"accepted": True, "fallback": None},
+            lambda _sid, _result, _text, *, session_id=None, steer_id=None: {"accepted": True, "fallback": None},
         )
         result = _deliver_steer_with_tombstone("sid_contract", {}, "same text", steer_id="steer-3")
         assert result["accepted"] is True
@@ -184,7 +184,7 @@ class TestHandleChatSteerTombstoneContract:
         monkeypatch.setattr("api.streaming.get_session", lambda _sid: sess)
         monkeypatch.setattr(
             "api.streaming._deliver_gateway_steer",
-            lambda _sid, _result, _text: {"accepted": False, "fallback": "not_running"},
+            lambda _sid, _result, _text, *, session_id=None, steer_id=None: {"accepted": False, "fallback": "not_running"},
         )
         result = _deliver_steer_with_tombstone("sid_contract", {}, "same text", steer_id="steer-3")
         assert result["accepted"] is False
@@ -198,7 +198,7 @@ class TestHandleChatSteerTombstoneContract:
         monkeypatch.setattr("api.streaming.get_session", lambda _sid: sess)
         monkeypatch.setattr(
             "api.streaming._deliver_gateway_steer",
-            lambda _sid, _result, _text: {"accepted": True, "fallback": None},
+            lambda _sid, _result, _text, *, session_id=None, steer_id=None: {"accepted": True, "fallback": None},
         )
         result = _deliver_steer_with_tombstone(
             "sid_contract", {}, "same text", steer_id=None

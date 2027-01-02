@@ -3217,7 +3217,6 @@ def _settle_result_messages(
         source=source,
         verification_nudge_provenance=verification_nudge_provenance,
         deleted_steers=getattr(session, 'deleted_steers', None),
-        steer_ids=getattr(session, 'steer_ids', None),
         session_id=getattr(session, 'session_id', None),
     )
     trusted_agent_input = (
@@ -12140,7 +12139,6 @@ def _merge_display_messages_after_agent_result(
     source: str = "webui",
     verification_nudge_provenance=None,
     deleted_steers=None,
-    steer_ids=None,
     session_id=None,
 ):
     """Keep UI transcript durable while allowing model context to compact.
@@ -14952,8 +14950,10 @@ def _steer_part_with_identity(part, session_id, steer_id, clear_ticket=False):
 def _convert_legacy_pending_steers(agent, session_id, requested_ids=None):
     """Convert only pending entries, stamping the complete session/ID pair.
 
-    ``requested_ids`` maps queue indices to browser-chosen IDs.  Existing
-    non-numeric IDs are retained, while missing/numeric IDs receive a fresh ID.
+    ``requested_ids`` maps validated queue indices to browser-chosen IDs.  The
+    import endpoint permits only its single-occurrence case; arbitrary browser
+    list positions are not queue identities. Existing non-numeric IDs are retained,
+    while missing/numeric IDs receive a fresh ID.
     A part explicitly owned by another session is preserved without a response
     record; no transcript row or gateway ticket is used as display identity.
     """
@@ -14967,9 +14967,13 @@ def _convert_legacy_pending_steers(agent, session_id, requested_ids=None):
         return []
     if requested_ids is not None:
         requested_ids = dict(requested_ids)
+        if len(requested_ids) != 1 or set(requested_ids) != {0}:
+            return []
     try:
         with _ic_lock(agent, '_pending_steer_lock'):
             parts = _steer_parts(agent)
+            if requested_ids is not None and len(parts) != 1:
+                return []
             converted = list(parts)
             records = []
             changed = False
@@ -14977,7 +14981,10 @@ def _convert_legacy_pending_steers(agent, session_id, requested_ids=None):
                 if requested_ids is not None and index not in requested_ids:
                     continue
                 part_session = _steer_part_session_id(part)
-                if part_session is not None and str(part_session).strip() != expected_session:
+                if part_session is None:
+                    # Never adopt an unowned queue part into a browser session.
+                    continue
+                if str(part_session).strip() != expected_session:
                     continue
                 old_id = _steer_part_steer_id(part, expected_session)
                 if old_id is not None and not old_id.isdigit():
@@ -15005,31 +15012,6 @@ def _convert_legacy_pending_steers(agent, session_id, requested_ids=None):
     except Exception:
         logger.debug('Failed to convert legacy pending steers for session %s', expected_session, exc_info=True)
         return []
-
-
-def _agent_has_convertible_legacy_steers(agent, session_id, requested_ids):
-    """Return whether *agent* has an unambiguous legacy entry to import."""
-    if session_id is None or isinstance(session_id, bool) or not str(session_id).strip():
-        return False
-    try:
-        from agent.interrupt_control import _steer_parts
-        parts = _steer_parts(agent) or []
-    except Exception:
-        return False
-    expected_session = str(session_id).strip()
-    for index, part in enumerate(parts):
-        if requested_ids is not None and index not in requested_ids:
-            continue
-        part_session = _steer_part_session_id(part)
-        if part_session is not None and str(part_session).strip() != expected_session:
-            continue
-        old_id = _steer_part_steer_id(part, expected_session)
-        if old_id is not None and not old_id.isdigit():
-            # Complete identities need no import; an unowned nonnumeric ID is
-            # ambiguous and must not be adopted by this session.
-            continue
-        return True
-    return False
 
 
 def _enqueue_webui_steer(agent, text, session_id, steer_id, ticket=None, voice=None):
@@ -20586,73 +20568,86 @@ def _deliver_steer_with_tombstone(session_id: str, result: dict, text: str, stee
 
 
 def _handle_legacy_pending_steer_import(handler, body: dict, session_id):
-    """Convert legacy pending queue entries at session open.
+    """Convert only a provably single, explicitly owned current-stream occurrence.
 
-    The browser supplies one new ID per legacy pending entry and its queue
-    index.  The response is authoritative: the browser uses those exact IDs
-    for subsequent drain, persistence, and display operations.  This endpoint
-    never loads or rewrites handled transcript messages.
+    Browser list positions are not Agent queue identities.  A legacy import is
+    therefore allowed only when the browser and Agent each have exactly one
+    non-permanent pending occurrence, both explicitly belong to this session,
+    and the current stream matches.  Every other shape returns ``ambiguous``
+    without changing either side; text is never used as a fallback identity.
     """
     from api.helpers import j, bad
     from api import config as cfg
 
-    body_sid = str((body or {}).get('session_id', '') or '').strip()
+    body = body or {}
+    body_sid = str(body.get('session_id', '') or '').strip()
     sid = str(session_id or '').strip()
     if not sid or not body_sid or body_sid != sid:
         return bad(handler, 'session_id required or mismatched')
     try:
-        get_session(sid)
+        current = get_session(sid)
     except KeyError:
         return bad(handler, 'Session not found', 404)
 
-    requested_ids = {}
-    for item in (body or {}).get('pending', []) or []:
-        if not isinstance(item, dict):
-            continue
-        try:
-            index = int(item.get('index'))
-        except (TypeError, ValueError):
-            continue
-        steer_id = str(item.get('steer_id', '') or '').strip()
-        if index >= 0 and steer_id:
-            requested_ids[index] = steer_id
-
-    agents = []
-    stream_id = None
+    ambiguous = {'ok': True, 'pending_steers': [], 'ambiguous': True}
+    raw_pending = body.get('pending', []) or []
+    if not raw_pending:
+        return j(handler, {'ok': True, 'pending_steers': []})
+    if not isinstance(raw_pending, list) or len(raw_pending) != 1:
+        return j(handler, ambiguous)
+    item = raw_pending[0]
+    if not isinstance(item, dict):
+        return j(handler, ambiguous)
     try:
-        stream_id = getattr(get_session(sid), 'active_stream_id', None)
-    except KeyError:
-        pass
-    if stream_id:
-        agent = cfg.AGENT_INSTANCES.get(str(stream_id))
-        if agent is not None:
-            agents.append(agent)
+        index = int(item.get('index'))
+    except (TypeError, ValueError):
+        return j(handler, ambiguous)
+    steer_id = str(item.get('steer_id', '') or '').strip()
+    if index != 0 or not steer_id or steer_id.isdigit():
+        return j(handler, ambiguous)
+
+    stream_id = str(body.get('stream_id', '') or '').strip()
+    active_stream = getattr(current, 'active_stream_id', None)
+    if not stream_id or not active_stream or stream_id != str(active_stream):
+        return j(handler, ambiguous)
+
+    # Only the current stream's Agent can be authoritative.  A different cached
+    # Agent is ambiguous even when its session label happens to match.
+    agent = cfg.AGENT_INSTANCES.get(str(active_stream))
+    if agent is None:
+        return j(handler, ambiguous)
     with cfg.SESSION_AGENT_CACHE_LOCK:
         cached = cfg.SESSION_AGENT_CACHE.get(sid)
-    if cached and _cached_agent_matches_session(cached[0], sid) and all(cached[0] is not a for a in agents):
-        agents.append(cached[0])
+    if cached and cached[0] is not agent:
+        return j(handler, ambiguous)
 
-    # Queue indices are only meaningful within one agent. If active and cached
-    # agents both have candidates, importing both could assign different IDs to
-    # the same browser entry. Fail closed and leave every entry for a later retry.
-    agents = [
-        agent for agent in agents
-        if _agent_has_convertible_legacy_steers(agent, sid, requested_ids)
-    ]
-    if len(agents) > 1:
-        logger.warning('Ambiguous legacy pending-steer import for session %s', sid)
-        return j(handler, {'ok': True, 'pending_steers': [], 'ambiguous': True})
-    if not agents:
-        return j(handler, {'ok': True, 'pending_steers': []})
+    try:
+        from agent.interrupt_control import _set_steer_parts, _steer_parts
+        parts = _steer_parts(agent) or []
+    except Exception:
+        return j(handler, ambiguous)
+    if len(parts) != 1:
+        return j(handler, ambiguous)
+    part = parts[0]
+    part_session = _steer_part_session_id(part)
+    if part_session is None or str(part_session).strip() != sid:
+        return j(handler, ambiguous)
+    old_id = _steer_part_steer_id(part, sid)
+    if old_id is not None and not old_id.isdigit():
+        return j(handler, ambiguous)
 
-    records = []
-    seen = set()
-    for agent in agents:
-        for record in _convert_legacy_pending_steers(agent, sid, requested_ids):
-            key = (record['session_id'], record['index'], record['steer_id'])
-            if key not in seen:
-                seen.add(key)
-                records.append(record)
+    records = _convert_legacy_pending_steers(agent, sid, {0: steer_id})
+    expected = {
+        'index': 0, 'session_id': sid, 'steer_id': steer_id, 'converted': True,
+    }
+    if records != [expected]:
+        # Do not leave a partially converted queue if the helper returned an
+        # unexpected result.  Restore the already validated occurrence list.
+        try:
+            _set_steer_parts(agent, parts)
+        except Exception:
+            logger.debug('Could not restore ambiguous pending-steer import', exc_info=True)
+        return j(handler, ambiguous)
     return j(handler, {'ok': True, 'pending_steers': records})
 
 

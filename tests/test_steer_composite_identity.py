@@ -144,8 +144,11 @@ class _QueueAgent:
 
 def test_pending_conversion_requires_session_and_keeps_gateway_ticket_separate():
     _require_agent_steer_parts()
-    agent = _QueueAgent([_Part("legacy", ticket="gateway-ticket")])
+    unowned = _QueueAgent([_Part("legacy", ticket="gateway-ticket")])
+    assert _convert_legacy_pending_steers(unowned, "session-a", {0: "new-steer"}) == []
+    assert unowned._pending_steer_parts[0].steer_id is None
 
+    agent = _QueueAgent([_Part("legacy", ticket="gateway-ticket", session_id="session-a")])
     records = _convert_legacy_pending_steers(agent, "session-a", {0: "new-steer"})
 
     assert records == [{
@@ -193,20 +196,16 @@ def test_pending_conversion_preserves_unowned_nonnumeric_identity():
     assert agent._pending_steer_parts[0].steer_id == "non-numeric"
 
 
-def test_pending_conversion_with_requested_ids_only_touches_requested_entries():
+def test_pending_conversion_refuses_multiple_queue_parts():
     _require_agent_steer_parts()
-    first = _Part("first")
-    second = _Part("second")
+    first = _Part("first", session_id="session-a")
+    second = _Part("second", session_id="session-a")
     agent = _QueueAgent([first, second])
 
-    records = _convert_legacy_pending_steers(agent, "session-a", {0: "new-first"})
-
-    assert records == [{
-        "index": 0, "session_id": "session-a", "steer_id": "new-first", "converted": True,
-    }]
-    assert agent._pending_steer_parts[0].steer_id == "new-first"
+    assert _convert_legacy_pending_steers(agent, "session-a", {0: "new-first"}) == []
+    assert [part.steer_id for part in agent._pending_steer_parts] == [None, None]
+    assert agent._pending_steer_parts[0] is first
     assert agent._pending_steer_parts[1] is second
-    assert second.session_id is None and second.steer_id is None
 
 
 def test_import_endpoint_refuses_ambiguous_active_and_cached_agents(monkeypatch):
@@ -235,6 +234,103 @@ def test_import_endpoint_refuses_ambiguous_active_and_cached_agents(monkeypatch)
     }
     assert active._pending_steer_parts[0].steer_id is None
     assert cached._pending_steer_parts[0].steer_id is None
+
+
+def test_import_endpoint_refuses_multiple_queue_parts(monkeypatch):
+    _require_agent_steer_parts()
+    from types import SimpleNamespace
+    from api import config, streaming
+    from tests.test_real_steer import _captured_response, _make_handler
+
+    agent = _QueueAgent([
+        _Part("first", session_id="session-a"),
+        _Part("second", session_id="session-a"),
+    ])
+    monkeypatch.setattr(
+        streaming, "get_session",
+        lambda sid: SimpleNamespace(active_stream_id="run"),
+    )
+    monkeypatch.setattr(config, "AGENT_INSTANCES", {"run": agent})
+    monkeypatch.setattr(config, "SESSION_AGENT_CACHE", {})
+    handler = _make_handler()
+
+    streaming._handle_legacy_pending_steer_import(
+        handler,
+        {"session_id": "session-a", "stream_id": "run", "pending": [
+            {"index": 0, "steer_id": "new-steer"},
+        ]},
+        "session-a",
+    )
+
+    assert _captured_response(handler) == {
+        "ok": True, "pending_steers": [], "ambiguous": True,
+    }
+    assert [part.steer_id for part in agent._pending_steer_parts] == [None, None]
+
+
+@pytest.mark.parametrize("part_session,stream_id", [(None, "run"), ("session-a", "other-run")])
+def test_import_endpoint_refuses_ambiguous_owner_or_stream(monkeypatch, part_session, stream_id):
+    _require_agent_steer_parts()
+    from types import SimpleNamespace
+    from api import config, streaming
+    from tests.test_real_steer import _captured_response, _make_handler
+
+    part = _Part("legacy", session_id=part_session)
+    agent = _QueueAgent([part])
+    monkeypatch.setattr(
+        streaming, "get_session",
+        lambda sid: SimpleNamespace(active_stream_id="run"),
+    )
+    monkeypatch.setattr(config, "AGENT_INSTANCES", {"run": agent})
+    monkeypatch.setattr(config, "SESSION_AGENT_CACHE", {})
+    handler = _make_handler()
+
+    streaming._handle_legacy_pending_steer_import(
+        handler,
+        {"session_id": "session-a", "stream_id": stream_id, "pending": [
+            {"index": 0, "steer_id": "new-steer"},
+        ]},
+        "session-a",
+    )
+
+    assert _captured_response(handler) == {
+        "ok": True, "pending_steers": [], "ambiguous": True,
+    }
+    assert part.steer_id is None and part.session_id == part_session
+
+
+def test_import_endpoint_converts_one_explicit_current_stream_occurrence(monkeypatch):
+    _require_agent_steer_parts()
+    from types import SimpleNamespace
+    from api import config, streaming
+    from tests.test_real_steer import _captured_response, _make_handler
+
+    part = _Part("legacy", session_id="session-a")
+    agent = _QueueAgent([part])
+    monkeypatch.setattr(
+        streaming, "get_session",
+        lambda sid: SimpleNamespace(active_stream_id="run"),
+    )
+    monkeypatch.setattr(config, "AGENT_INSTANCES", {"run": agent})
+    monkeypatch.setattr(config, "SESSION_AGENT_CACHE", {})
+    handler = _make_handler()
+
+    streaming._handle_legacy_pending_steer_import(
+        handler,
+        {"session_id": "session-a", "stream_id": "run", "pending": [
+            {"index": 0, "steer_id": "new-steer"},
+        ]},
+        "session-a",
+    )
+
+    assert _captured_response(handler) == {
+        "ok": True,
+        "pending_steers": [{
+            "index": 0, "session_id": "session-a", "steer_id": "new-steer", "converted": True,
+        }],
+    }
+    converted = agent._pending_steer_parts[0]
+    assert converted.session_id == "session-a" and converted.steer_id == "new-steer"
 
 
 def test_enqueue_passes_session_steer_and_gateway_identity_explicitly():
@@ -287,3 +383,57 @@ console.log(JSON.stringify(rows.map(_messageIdentityKey)));
         "",
         "user|1|same",
     ]
+
+
+def test_browser_legacy_import_requires_one_current_stream_occurrence():
+    import subprocess
+    from pathlib import Path
+    import pytest
+    from tests._jsfn import function_body, node_config
+
+    root = Path(__file__).resolve().parents[1]
+    node, available = node_config()
+    if not available:
+        pytest.skip("node is required for the browser import harness")
+    commands = (root / "static" / "commands.js").read_text(encoding="utf-8")
+    script = r"""
+globalThis.window = globalThis;
+window._steerPending = [];
+function _steerPendingList(){ return window._steerPending; }
+function _newSteerId(){ return 'new-id'; }
+function _currentStreamId(){ return 'run-a'; }
+function _renderPendingSteerArea(){}
+const calls = [];
+async function api(url, opts){
+  calls.push({url, body:JSON.parse(opts.body)});
+  return {pending_steers:[{index:0,session_id:'sid',steer_id:'new-id'}]};
+}
+""" + function_body(commands, "_isLegacySteerId") + "\n" + function_body(commands, "_importLegacyPendingSteers") + r"""
+(async () => {
+  window._steerPending = [
+    {id:'1',text:'other',sessionId:null,streamId:'run-a'},
+    {id:'2',text:'target',sessionId:'sid',streamId:'run-a'},
+  ];
+  await _importLegacyPendingSteers('sid');
+  const multiple = {calls:[...calls], pending:window._steerPending};
+  calls.length = 0;
+  window._steerPending = [{id:'3',text:'only',sessionId:'sid',streamId:'run-a'}];
+  await _importLegacyPendingSteers('sid');
+  const single = {calls:[...calls], pending:window._steerPending};
+  console.log(JSON.stringify({multiple, single}));
+})();
+"""
+    result = subprocess.run([node, "-e", script], text=True, capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    output = json.loads(result.stdout.strip().splitlines()[-1])
+    assert output["multiple"]["calls"] == []
+    assert [entry["id"] for entry in output["multiple"]["pending"]] == ["1", "2"]
+    assert output["single"]["calls"] == [{
+        "url": "/api/session/import-pending-steers",
+        "body": {
+            "session_id": "sid", "stream_id": "run-a",
+            "pending": [{"index": 0, "steer_id": "new-id"}],
+        },
+    }]
+    assert output["single"]["pending"][0]["id"] == "new-id"
+    assert output["single"]["pending"][0]["sessionId"] == "sid"

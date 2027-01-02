@@ -325,7 +325,6 @@ def test_repeated_prompt_keeps_previous_steer_in_its_original_turn():
         result_messages,
         "Continue",
         deleted_steers=[],
-        steer_ids=[],
         session_id="session",
     )
 
@@ -334,10 +333,10 @@ def test_repeated_prompt_keeps_previous_steer_in_its_original_turn():
     ], [m.get("id") for m in merged]
 
 
-def test_settlement_merge_callers_forward_steer_metadata():
+def test_settlement_merge_callers_do_not_forward_acceptance_ids():
     import ast
 
-    for relative in ("api/routes.py", "api/gateway_chat.py"):
+    for relative in ("api/routes.py", "api/gateway_chat.py", "api/streaming.py"):
         source = (REPO_ROOT / relative).read_text(encoding="utf-8")
         tree = ast.parse(source)
         calls = [
@@ -348,9 +347,8 @@ def test_settlement_merge_callers_forward_steer_metadata():
         ]
         assert calls, relative
         keywords = {kw.arg for kw in calls[0].keywords}
-        assert {"deleted_steers", "steer_ids", "session_id"} <= keywords, (
-            relative, keywords
-        )
+        assert {"deleted_steers", "session_id"} <= keywords, (relative, keywords)
+        assert "steer_ids" not in keywords, (relative, keywords)
 
 
 def test_done_does_not_blanket_promote_restored_leftovers():

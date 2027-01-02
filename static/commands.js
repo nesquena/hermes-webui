@@ -1883,36 +1883,32 @@ function _newSteerId(){
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 function _isLegacySteerId(id){ return !id||/^\d+$/.test(String(id)); }
-// The only legacy compatibility path: convert pending entries at session open.
-// The server returns the exact queue ticket for each converted entry; no handled
-// transcript row is consulted and no text key is sent for identity matching.
+// Legacy import is deliberately narrow. A page-wide list index is not an Agent
+// queue occurrence, so only one explicitly owned current-stream entry is eligible.
+// All other shapes remain unchanged and are retried only if new ownership metadata
+// becomes available; normalized text is never used as an identity fallback.
 async function _importLegacyPendingSteers(sid){
   if(!sid||typeof api!=='function') return;
-  const list=_steerPendingList();
-  const requested=list.map((entry,index)=>({entry,index})).filter(item=>{
-    const entry=item.entry;
-    if(!entry||entry.permanent||!_isLegacySteerId(entry.id)) return false;
-    // Missing ownership is allowed only for the legacy import boundary. The
-    // backend verifies the queue part and returns the exact converted ID;
-    // explicitly other-session-owned entries are never adopted here.
-    return !entry.sessionId||entry.sessionId===sid;
-  }).map(item=>({...item,newId:_newSteerId()}));
-  if(!requested.length) return;
+  const pending=_steerPendingList().filter(s=>s&&!s.permanent);
+  if(pending.length!==1) return;
+  const entry=pending[0];
+  const streamId=_currentStreamId();
+  if(!streamId||entry.sessionId!==sid||entry.streamId!==streamId||!_isLegacySteerId(entry.id)) return;
+  const newId=_newSteerId();
   try{
     const data=await api('/api/session/import-pending-steers',{
       method:'POST',retries:0,
-      body:JSON.stringify({session_id:sid,pending:requested.map(item=>({index:item.index,steer_id:item.newId}))}),
+      body:JSON.stringify({session_id:sid,stream_id:streamId,pending:[{index:0,steer_id:newId}]}),
     });
+    if(!data||data.ambiguous) return;
     const records=data&&Array.isArray(data.pending_steers)?data.pending_steers:[];
-    for(const record of records){
-      if(!record||record.session_id!==sid||!record.steer_id) continue;
-      const item=requested.find(candidate=>candidate.index===Number(record.index));
-      if(item&&record.steer_id){
-        item.entry.id=String(record.steer_id);
-        item.entry.sessionId=sid;
-      }
+    if(records.length!==1) return;
+    const record=records[0];
+    if(record&&record.session_id===sid&&Number(record.index)===0&&record.steer_id===newId){
+      entry.id=String(record.steer_id);
+      entry.sessionId=sid;
     }
-  }catch(_){ /* A later session open can retry the import. */ }
+  }catch(_){ /* A later session open can retry only when ownership is explicit. */ }
   if(typeof _renderPendingSteerArea==='function') _renderPendingSteerArea();
 }
 if(typeof window!=='undefined') window._importLegacyPendingSteers=_importLegacyPendingSteers;

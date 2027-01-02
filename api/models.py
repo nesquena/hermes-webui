@@ -1977,9 +1977,10 @@ class Session:
         # machine that loads this session. Replaces the frontend-only
         # localStorage tombstone (per-browser, never synced).
         self.deleted_steers = kwargs.get('deleted_steers') or []
-        # Steer acceptance records (sessionId:steerId dual key). Restored from
-        # persisted metadata so the UI can seed its per-session counter and the
-        # settlement merge can stamp IDs after a reload.
+        # Steer acceptance records (sessionId:steerId dual key), restored from
+        # persisted metadata for acceptance/deletion/replay tracking. Durable rows
+        # carry their own display_metadata.steer_id; settlement never infers IDs
+        # from transcript text after a reload.
         self.steer_ids = kwargs.get('steer_ids') or []
         # Processing heartbeat log (Prompt/Steer processing lines). Durable
         # session state, NOT a message — the model never sees it; the UI

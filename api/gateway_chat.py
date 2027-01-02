@@ -3766,7 +3766,6 @@ def _run_gateway_chat_streaming(
                         "active_turn_identity": active_turn_identity,
                     },
                     deleted_steers=getattr(s, "deleted_steers", None),
-                    steer_ids=getattr(s, "steer_ids", None),
                     session_id=getattr(s, "session_id", None),
                 )
             except Exception:

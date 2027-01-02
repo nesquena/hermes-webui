@@ -226,6 +226,38 @@ def test_clarification_control_matches_canonical_parameter_shape(monkeypatch, ba
     assert client.calls[-1] == expected
 
 
+def test_steer_control_forwards_composite_identity_and_rejects_bad_pair():
+    instance, _, _ = relay()
+    client = Client()
+    client.status = "started"
+    instance.client, instance.receipt = client, {"admission_id": "one-admission"}
+
+    asyncio.run(instance.control(
+        "steer", text="go left", session_id="same-session", steer_id="steer-42",
+    ))
+    assert client.calls[-1] == ("session.steer", {
+        "session_id": "same-session",
+        "execution_generation": 3,
+        "text": "go left",
+        "steer_id": "steer-42",
+    })
+
+    for params in (
+        {"text": "missing owner", "steer_id": "steer-42"},
+        {"text": "foreign owner", "session_id": "other", "steer_id": "steer-42"},
+        {"text": "empty id", "session_id": "same-session", "steer_id": ""},
+    ):
+        with pytest.raises(sessions.SessionTransportError):
+            asyncio.run(instance.control("steer", **params))
+    assert len([method for method, _ in client.calls if method == "session.steer"]) == 1
+
+    # Native text-only callers keep their existing behavior when no steer ID is
+    # explicitly supplied; the session must still match the relay owner.
+    asyncio.run(instance.control("steer", text="native", session_id="same-session"))
+    assert client.calls[-1][1]["text"] == "native"
+    assert "steer_id" not in client.calls[-1][1]
+
+
 def test_only_own_admission_is_relayed_and_replayed_deltas_are_deduplicated(monkeypatch):
     from api import gateway_chat
     monkeypatch.setattr(gateway_chat, "_append_gateway_stream_text", lambda _, old, delta: old + delta)

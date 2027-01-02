@@ -38,7 +38,7 @@ The steer lifecycle and scroll system below are the most complex parts; the dura
 
 ### Backend (Python)
 
-- `api/routes.py` — HTTP endpoints: `/api/session` (message list), `/api/sessions` (list), `/api/chat` (send), `/api/chat/steer` (mid-turn steer injection), `/api/session/delete-steer` (persist a steer deletion in `session.deleted_steers`), `/api/session/import-pending-steers` (convert pending legacy entries at session open using browser-supplied queue indices and new IDs), `/api/session/heartbeat` (persist the steer-test `processing_log`)
+- `api/routes.py` — HTTP endpoints: `/api/session` (message list), `/api/sessions` (list), `/api/chat` (send), `/api/chat/steer` (mid-turn steer injection), `/api/session/delete-steer` (persist a steer deletion in `session.deleted_steers`), `/api/session/import-pending-steers` (convert only one explicitly owned current-stream pending occurrence; return `ambiguous` without mutation for multiple entries, missing ownership, or queue/stream drift), `/api/session/heartbeat` (persist the steer-test `processing_log`)
 - `api/streaming.py` — SSE streaming, steer delivery to the agent, OOB marker unwrapping; emits `steer_delivered` (acceptance and post-append activation phases) and `pending_steer_leftover` (one per unhandled steer at terminal settlement)
 - SQLite session store — messages persisted with `role`, `content`, `display_kind`, `display_content`, and `display_metadata`; steer rows store `steer_id` and `session_id` in `display_metadata` and are projected back as a complete pair on reads
 
@@ -245,18 +245,20 @@ composite identity: preserve the row and do not fall back to text matching.
 Fresh sends use UUID attempt IDs (with a random fallback) so independent tabs do
 not allocate the same attempt ID from a shared counter. That does not make a bare
 ID globally unique: legacy numeric IDs can restart at 1 in another session, and
-fresh UUIDs still need their session context when records are compared. Pending
-legacy entries are converted to the new ID style at session open; handled
-transcript rows are not rewritten or matched through legacy text.
+fresh UUIDs still need their session context when records are compared. A pending
+legacy entry is converted only when the browser and Agent each have one explicitly
+owned current-stream occurrence; all other index/ownership shapes remain ambiguous
+and unchanged. Handled transcript rows are not rewritten or matched through legacy text.
 
 Every **fresh send** creates a new pending entry with its own attempt `steer_id`,
 even when its normalized prompt text matches an earlier send. Acceptance and
 drain notifications for that attempt are deduped by `sessionId:steerId`; they do
-not create another pending row. The backend records the ID on acceptance
-(`session.steer_ids`, capped at 50) and the settlement merge stamps it onto the
-persisted steer row. Durable deletion, settlement/replay matching, ordering, and
-pending-row hiding all require the same composite identity. Identical text or a
-different stamped row with a bare matching ID never satisfies the lookup.
+not create another pending row. Acceptance supplies the explicit ID and records it in
+`session.steer_ids` (capped at 50). Settlement preserves an identity already present on the
+durable row (`display_metadata.steer_id`); it never infers an ID from transcript text.
+Durable deletion, settlement/replay matching, ordering, and pending-row hiding all require
+the same composite identity. Identical text or a different row with a bare matching ID never
+satisfies the lookup.
 
 Inline DOM and stream ownership keys may additionally carry `streamId` for
 cleanup, but `streamId` is not a substitute for the session half of steer

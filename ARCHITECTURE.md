@@ -1936,8 +1936,8 @@ Complete list of all HTTP endpoints as of Sprint 1 (v0.3).
                                -> {"accepted", "fallback", "stream_id"}; both identity fields are required.
     /api/session/delete-steer {"session_id", "steer_id"}
                                -> removes only that session's durable steer row and records the composite tombstone.
-    /api/session/import-pending-steers {"session_id", "pending":[{"index","steer_id"}...]}
-                               -> converts only requested pending queue entries at session open; handled transcript rows are not rewritten.
+    /api/session/import-pending-steers {"session_id", "stream_id", "pending":[{"index":0,"steer_id"}]}
+                               -> converts one explicitly owned current-stream occurrence only; multiple entries, missing ownership, or queue/stream drift return `ambiguous` without mutation. Handled transcript rows are not rewritten.
 
 ### GET Endpoints Added in Sprint 3
 
