@@ -9,6 +9,7 @@ links do not leak local workspace paths, profile details, or raw tool payloads.
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
 import html
 import io
@@ -18,6 +19,7 @@ import mimetypes
 import os
 import re
 import secrets
+import sys
 import tempfile
 import threading
 import time
@@ -34,6 +36,217 @@ from api.helpers import _json_response_body, redact_session_data, split_media_to
 from api.helpers import _redact_fn_cached as _force_redact_credentials
 
 logger = logging.getLogger(__name__)
+
+
+def _registry(scrub, read_values, marker, default_marker: str) -> tuple:
+    """``(marker, holds)`` for one of the Agent's exact-value registries.
+
+    ``holds(text)`` is True when a value registered for the profile bound now
+    occurs in ``text``, matched as the Agent matches it: a plain substring, so
+    no pattern built from a value is compiled or cached. An Agent with the
+    scrubber but not the value list has the scrubber decide, called directly
+    (never through WebUI's redaction memo): it changes a text exactly when a
+    value occurs in it, and also on marker text that holds one (fail closed).
+    """
+    marker = marker if isinstance(marker, str) and marker else default_marker
+    if read_values is None:
+        return marker, lambda text: scrub(text) != text
+    return marker, lambda text: any(isinstance(v, str) and v and v in text for v in read_values())
+
+
+def _vault_registry():
+    try:
+        from agent.redact import redact_registered_vault_values as scrub
+    except ImportError:
+        return None
+    module = sys.modules.get(getattr(scrub, "__module__", "") or "")
+    values, scope = getattr(module, "vault_values", None), getattr(module, "vault_scope", None)
+    read = (lambda: values(scope())) if callable(values) and callable(scope) else None
+    return _registry(scrub, read, getattr(module, "REDACTED_VAULT_VALUE", None), "«redacted-vault-secret»")
+
+
+def _secret_source_registry():
+    try:
+        from agent.redact_secret_sources import redact_secret_source_values as scrub
+    except ImportError:
+        return None
+    module = sys.modules.get(getattr(scrub, "__module__", "") or "")
+    values = getattr(module, "secret_source_values", None)
+    try:
+        from hermes_constants import hermes_home_key
+    except ImportError:
+        values = None
+    read = (lambda: values(hermes_home_key())) if callable(values) else None
+    return _registry(scrub, read, getattr(module, "REDACTED_SECRET_SOURCE_VALUE", None), "«redacted:secret-source»")
+
+
+def _bind_registries() -> tuple:
+    """The Agent's exact-value registries, in the order ``redact_sensitive_text`` scrubs them.
+
+    They hold exact values the Agent registers at runtime, per profile home
+    (``browser_vault`` fills, values applied from external secret sources).
+    Such a value has no fixed shape, and it can be registered after a string
+    was memoized or a snapshot was written. The value list and the marker are
+    read from the module that defines the scrubber. An Agent without one of
+    the registries skips it.
+    """
+    return tuple(r for r in (_vault_registry(), _secret_source_registry()) if r is not None)
+
+
+_VALUE_REGISTRIES = _bind_registries()
+
+
+def _registry_marker(text):
+    """The marker of the first registry with a value in ``text``, or None."""
+    if isinstance(text, str) and text:
+        for marker, holds in _VALUE_REGISTRIES:
+            if holds(text):
+                return marker
+    return None
+
+
+def _withheld_if_holding(text):
+    """``text``, or the marker that withholds all of it when a registered value occurs in it.
+
+    A text that is a marker alone was withheld already and stays as it is.
+    """
+    if any(text == marker for marker, _ in _VALUE_REGISTRIES):
+        return text
+    return _registry_marker(text) or text
+
+
+def _with_source_schema(walked, source):
+    """``walked`` with the schema fields a share reads taken back from ``source``.
+
+    redact_session_data walks every message value, and when it sends a role or
+    a part type through the Agent redactor a registered value such as "user"
+    masks it. A share keeps only the walked prose.
+    """
+    if not isinstance(walked, dict) or not isinstance(source, dict):
+        return walked
+    out = {**walked, **{k: source[k] for k in ("role", "timestamp", "_source") if k in source}}
+    parts, source_parts = walked.get("content"), source.get("content")
+    if isinstance(parts, list) and isinstance(source_parts, list) and len(parts) == len(source_parts):
+        out["content"] = [
+            {**p, "type": sp["type"]} if isinstance(p, dict) and isinstance(sp, dict) and "type" in sp else p
+            for p, sp in zip(parts, source_parts, strict=True)
+        ]
+    return out
+
+
+def _share_rows(walked, originals) -> list:
+    """``(message, marker)`` for each message the walk returned; the marker withholds its text, or is None.
+
+    Whether a message holds a registered value is decided on its original
+    text, before any pass: its text parts joined as a share joins them, so a
+    value split across parts counts (each part is a substring of that text).
+    A walked row is paired with its original by position. When the rows can't
+    be paired and an original holds a value, every row is withheld.
+    """
+    walked = list(walked)
+    originals = list(originals) if isinstance(originals, (list, tuple)) else []
+    held = [_registry_marker(_share_message_text(m, strip=False)) for m in originals]
+    if len(held) == len(walked):
+        return [(_with_source_schema(w, s), h) for w, s, h in zip(walked, originals, held, strict=True)]
+    first = next((h for h in held if h), None)
+    return [(w, first) for w in walked]
+
+
+# The Agent keeps registered values per profile home and finds the home with
+# hermes_constants.get_hermes_home(): a context-local override, else the
+# process's HERMES_HOME, which names whichever profile WebUI last pointed it
+# at. A share is checked against its owner's registries: the build's checks
+# for a registered value bind the owner's home (its other passes don't), and
+# the snapshot records the owner so that an anonymous read binds it again.
+# The recorded owner is internal; the public view omits it.
+SHARE_OWNER_PROFILE_KEY = "owner_profile"
+SHARE_OWNER_UNRESOLVED_MESSAGE = "This conversation can't be shared because its profile could not be determined."
+
+
+class ShareOwnerUnresolved(ValueError):
+    """The profile that owns a share cannot be determined, so it is not published or served."""
+
+
+def _share_owner(session) -> tuple[str, Path]:
+    """``(profile, home)`` of the profile that owns a share of ``session``.
+
+    The session's own profile, the one its turns run under. A session that
+    records none (a messaging session keeps it in state.db) belongs to the
+    request's active profile, which the share route checked it is visible to.
+    The root profile is recorded as "default" whatever it is called. A value
+    that is not a profile name raises ShareOwnerUnresolved: resolving it would
+    silently fall back to the root profile's home.
+    """
+    from api import profiles
+
+    name = getattr(session, "profile", None)
+    from_request = name is None or name == ""
+    if from_request:
+        name = profiles.get_active_profile_name()
+    try:
+        if isinstance(name, str) and name:
+            owner = "default" if profiles._is_root_profile(name) else name
+            if profiles._PROFILE_ID_RE.fullmatch(owner):
+                home = profiles.get_active_hermes_home() if from_request else profiles.get_hermes_home_for_profile(owner)
+                return owner, Path(home)
+    except Exception as exc:
+        raise ShareOwnerUnresolved(SHARE_OWNER_UNRESOLVED_MESSAGE) from exc
+    raise ShareOwnerUnresolved(SHARE_OWNER_UNRESOLVED_MESSAGE)
+
+
+def _stored_owner_home(payload: dict) -> Path | None:
+    """The home whose registries a stored snapshot is checked against, or None to leave the process's own.
+
+    A snapshot written before snapshots recorded an owner has no owner key
+    and keeps the process's registries. A recorded owner that is not a
+    profile name raises ShareOwnerUnresolved.
+    """
+    if SHARE_OWNER_PROFILE_KEY not in payload:
+        return None
+    from api import profiles
+
+    owner = payload[SHARE_OWNER_PROFILE_KEY]
+    if not (isinstance(owner, str) and profiles._PROFILE_ID_RE.fullmatch(owner)):
+        raise ShareOwnerUnresolved(SHARE_OWNER_UNRESOLVED_MESSAGE)
+    if not _VALUE_REGISTRIES:
+        return None  # no registries to read
+    try:
+        return Path(profiles.get_hermes_home_for_profile(owner))
+    except Exception as exc:
+        raise ShareOwnerUnresolved(SHARE_OWNER_UNRESOLVED_MESSAGE) from exc
+
+
+def _hermes_home_override_api():
+    """``(set, reset)`` of the Agent's context-local Hermes home override, or None."""
+    try:
+        import hermes_constants
+    except ImportError:
+        return None
+    setter = getattr(hermes_constants, "set_hermes_home_override", None)
+    resetter = getattr(hermes_constants, "reset_hermes_home_override", None)
+    return (setter, resetter) if callable(setter) and callable(resetter) else None
+
+
+@contextlib.contextmanager
+def _registries_of(home):
+    """Run the block with the Agent's registries read for the profile home ``home``.
+
+    The override is context-local and reset on exit, so no other request sees
+    it. ``home`` None, or no registries, binds nothing. An Agent with the
+    registries but without the override (none ships: the override predates the
+    registries) keeps reading the process's home.
+    """
+    api = _hermes_home_override_api() if home is not None and _VALUE_REGISTRIES else None
+    if api is None:
+        yield
+        return
+    setter, resetter = api
+    token = setter(str(home))
+    try:
+        yield
+    finally:
+        resetter(token)
+
 
 SHARES_DIR = STATE_DIR / "shares"
 _SHARE_LOCK = threading.Lock()
@@ -74,7 +287,7 @@ def _write_json_atomic(path: Path, payload: dict) -> None:
         raise
 
 
-def _share_message_text(message: dict) -> str:
+def _share_message_text(message: dict, *, strip: bool = True) -> str:
     content = message.get("content") if isinstance(message, dict) else ""
     if isinstance(content, list):
         parts = []
@@ -90,9 +303,9 @@ def _share_message_text(message: dict) -> str:
                 _t = item.get("text")
                 if isinstance(_t, str):
                     parts.append(_t)
-        return "".join(parts).strip()
+        return "".join(parts).strip() if strip else "".join(parts)
     if isinstance(content, str):
-        return content.strip()
+        return content.strip() if strip else content
     # A dict/other structured content (e.g. a tool-result object) is NOT shareable
     # text — do NOT str() it (that would publish raw structured/tool payload).
     return ""
@@ -1010,11 +1223,32 @@ def _sanitize_message(
 
 
 def _public_share_payload(payload: dict) -> dict:
+    """The public view of a stored snapshot, checked against its owner's registries.
+
+    Raises ShareOwnerUnresolved when the snapshot's recorded owner is not a
+    profile name. The owner itself is never part of the view.
+    """
+    with _registries_of(_stored_owner_home(payload)):
+        return _public_share_view(payload)
+
+
+def _public_share_view(payload: dict) -> dict:
     messages = payload.get("messages")
     if not isinstance(messages, list):
         messages = []
+    # A snapshot is written once, so a value registered after it was published
+    # withholds, when the snapshot is served, the title or the whole text of a
+    # message it occurs in, embedded images included. A value registered later
+    # that a pattern had already shortened at build time no longer occurs, and
+    # can't be found.
+    messages = [
+        {**m, "content": _withheld_if_holding(m["content"])}
+        if isinstance(m, dict) and isinstance(m.get("content"), str)
+        else m
+        for m in messages
+    ]
     public = {
-        "title": str(payload.get("title") or "Untitled"),
+        "title": _withheld_if_holding(str(payload.get("title") or "Untitled")),
         "messages": messages,
         "message_count": int(payload.get("message_count") or len(messages)),
     }
@@ -1028,6 +1262,23 @@ def _public_share_payload(payload: dict) -> dict:
 
 
 def build_share_snapshot(session) -> dict:
+    """The public snapshot of ``session``, checked against its owner's registries.
+
+    Raises ValueError when nothing is shareable, or ShareOwnerUnresolved (a
+    ValueError) when the owning profile cannot be determined. The snapshot
+    records the owner under SHARE_OWNER_PROFILE_KEY for write_share_snapshot.
+    """
+    owner, home = _share_owner(session)
+    snapshot = _build_share_snapshot(session, owner_home=home)
+    snapshot[SHARE_OWNER_PROFILE_KEY] = owner
+    return snapshot
+
+
+def _build_share_snapshot(session, owner_home=None) -> dict:
+    # Only the checks for a registered value bind the owner's home
+    # (owner_home). Every other pass runs under the home it runs under on
+    # master, so a field holding no owner value is published as master
+    # publishes it, the server profile's values masked in place included.
     raw_dict = getattr(session, "__dict__", {}) or {}
     # redact_session_data respects the api_redact_enabled setting; keep it as a
     # first pass, but the per-message sanitizer below applies ALWAYS-ON credential
@@ -1068,12 +1319,19 @@ def build_share_snapshot(session) -> dict:
         pass
     _allowed_roots_tuple: tuple[Path, ...] = tuple(_allowed_roots)
     safe_messages = []
-    for raw in safe_session.get("messages") or []:
+    with _registries_of(owner_home):
+        rows = _share_rows(safe_session.get("messages") or [], raw_dict.get("messages"))
+    for raw, withhold in rows:
         sanitized = _sanitize_message(
             raw, redact_paths=redact_paths, allowed_roots=_allowed_roots_tuple,
             trusted_roots=_trusted_roots,
         )
         if sanitized:
+            # A text whose original held a registered value is published as the
+            # marker alone. Any other text is checked once more as published:
+            # the embed or a path marker can complete a value.
+            with _registries_of(owner_home):
+                sanitized["content"] = withhold or _withheld_if_holding(sanitized["content"])
             safe_messages.append(sanitized)
     if not safe_messages:
         raise ValueError("This conversation has no shareable messages yet.")
@@ -1084,6 +1342,11 @@ def build_share_snapshot(session) -> dict:
     title = _force_redact_credentials(_raw_title or "Untitled")
     title = _placeholder_inline_data_uris(title)
     title = _redact_share_paths(title, redact_paths) or "Untitled"
+    # Withheld when the original title, or the fallback, holds a registered value.
+    original_title = raw_dict.get("title")
+    original_title = original_title if isinstance(original_title, str) and original_title else "Untitled"
+    with _registries_of(owner_home):
+        title = _registry_marker(original_title) or _withheld_if_holding(title)
     return {
         "title": title,
         "messages": safe_messages,
@@ -1190,6 +1453,10 @@ def write_share_snapshot(snapshot: dict, *, token: str = "", source_session_id: 
             "updated_at": now,
             "revoked_at": None,
         }
+        # Internal: whose registries a read checks the snapshot against. Never
+        # part of the public view (_public_share_view picks its own fields).
+        if SHARE_OWNER_PROFILE_KEY in snapshot:
+            payload[SHARE_OWNER_PROFILE_KEY] = snapshot[SHARE_OWNER_PROFILE_KEY]
         if isinstance(existing, dict):
             payload["created_at"] = existing.get("created_at") or now
         _write_json_atomic(path, payload)
@@ -1260,7 +1527,11 @@ def load_share(token: str) -> dict | None:
         return None
     if not _share_owner_exists(payload):
         return None
-    return _public_share_payload(payload)
+    try:
+        return _public_share_payload(payload)
+    except ShareOwnerUnresolved:
+        logger.warning("Share snapshot %s records no valid owner profile; not serving it", path)
+        return None
 
 
 def revoke_share_owned_by(token: str, session_id: str) -> bool:
